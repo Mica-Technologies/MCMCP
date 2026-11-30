@@ -269,7 +269,7 @@ public final class JobManager {
         File into = folder;
         try {
             JsonObject merged = SurfaceMerge.merge(job.pageContents());
-            File dir = new File(into == null ? new File(".") : into, "mcmcp-surveys");
+            File dir = new File(into == null ? new File(".") : into, "mcmcp-surveys").getCanonicalFile();
             if (!dir.isDirectory() && !dir.mkdirs()) {
                 throw new java.io.IOException("could not make " + dir);
             }

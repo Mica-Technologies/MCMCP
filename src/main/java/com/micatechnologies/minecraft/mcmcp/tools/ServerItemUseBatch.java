@@ -469,10 +469,14 @@ public final class ServerItemUseBatch {
         boolean changed = world.getBlockState(use.pos) != before
             || besideLoaded && world.getBlockState(beside) != beforeBeside;
         result.addProperty("changed", changed);
-        if (beforeBeside != null && ServerInteractTools.placedOnto(beforeBeside, world.getBlockState(beside))) {
-            // The item put a block on the face instead of acting on the block clicked (#232).
+        // The item put a block on the face, or into the clicked cell when that was air or grass, instead of
+        // acting on the block clicked (#232).
+        BlockPos placedAt = beforeBeside != null && ServerInteractTools.placedOnto(beforeBeside, world.getBlockState(beside))
+            ? beside : ServerInteractTools.placedOnto(before, world.getBlockState(use.pos)) ? use.pos : null;
+        if (placedAt != null) {
             result.addProperty("placed", ServerRegionTools.describe(
-                net.minecraft.block.Block.getStateId(world.getBlockState(beside))));
+                net.minecraft.block.Block.getStateId(world.getBlockState(placedAt))));
+            result.add("placedAt", GameJson.blockPos(placedAt));
         }
         if (recorder != null && wasAt != null && world.getBlockState(use.pos) != wasAt.state) {
             recorder.record(use.pos, wasAt, world.getBlockState(use.pos));

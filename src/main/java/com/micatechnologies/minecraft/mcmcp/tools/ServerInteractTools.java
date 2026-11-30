@@ -245,6 +245,7 @@ public final class ServerInteractTools {
                     EnumActionResult outcomeResult;
                     ItemStack setAside = ItemStack.EMPTY;
                     IBlockState besideBefore = besideLoaded ? world.getBlockState(beside) : null;
+                    IBlockState atBefore = world.getBlockState(pos);
                     PlayerChatCapture capture = fake ? null : PlayerChatCapture.attach(player);
                     if (capture != null) {
                         capture.watch(told);
@@ -319,9 +320,13 @@ public final class ServerInteractTools {
                     }
                     // A block put on the clicked face: what an item does when the block it was meant for
                     // refuses it (#232: elevator doors placed on span-wire anchors went unnoticed for weeks).
-                    if (besideBefore != null && placedOnto(besideBefore, world.getBlockState(beside))) {
+                    // Or into the clicked cell itself, when that was air or grass: an item places there.
+                    BlockPos placedAt = besideBefore != null && placedOnto(besideBefore, world.getBlockState(beside))
+                        ? beside : placedOnto(atBefore, world.getBlockState(pos)) ? pos : null;
+                    if (placedAt != null) {
                         result.addProperty("placed", ServerRegionTools.describe(
-                            net.minecraft.block.Block.getStateId(world.getBlockState(beside))));
+                            net.minecraft.block.Block.getStateId(world.getBlockState(placedAt))));
+                        result.add("placedAt", GameJson.blockPos(placedAt));
                     }
                     // Whether anything visible changed, beside 'activated': a button's press or a
                     // controller's request often changes no block state.
