@@ -1561,6 +1561,34 @@ case "$GOLD_BODY" in
      echo "    a test cancelled mid-sleep ended cancelled and still put its block back" ;;
 esac
 
+echo "==> Surveys (#230, #226): a buried pocket found, a surface job merged into a file, a plan drawn as a job"
+VX=$((LX + 40)); VZ=$((LZ + 40)); VTOP=$((LY - 2))
+mcp_call 620 server_run_commands "{\"commands\":[\"fill $((VX - 4)) $((LY - 8)) $((VZ - 4)) $((VX + 4)) ${VTOP} $((VZ + 4)) minecraft:stone\",\"fill ${VX} $((LY - 6)) ${VZ} $((VX + 1)) $((LY - 5)) $((VZ + 1)) minecraft:air\"]}" > /dev/null \
+  || mcp_failure "building the buried pocket failed"
+VOID_BODY="$(mcp_call 621 server_find_voids "{\"x\":$((VX - 4)),\"y\":$((LY - 8)),\"z\":$((VZ - 4)),\"toX\":$((VX + 4)),\"toY\":${VTOP},\"toZ\":$((VZ + 4)),\"fillPlan\":true}")" \
+  || mcp_failure "server_find_voids failed: ${VOID_BODY}"
+case "$VOID_BODY" in
+  *'"bodiesFound":1'*'"cells":8'*'"thinnestCover":3'*'"touchesOpenAir":false'*'"fill":[['*) echo "    a sealed 2 x 2 x 2 pocket three blocks down, with its fill box" ;;
+  *) mcp_failure "server_find_voids did not find the pocket: ${VOID_BODY}" ;;
+esac
+for VKIND in surface plan_view; do
+  if [ "$VKIND" = surface ]; then
+    VARGS="{\"x\":$((VX - 4)),\"y\":0,\"z\":$((VZ - 4)),\"toX\":$((VX + 4)),\"toY\":255,\"toZ\":$((VZ + 4)),\"ignore\":[\"@vegetation\"]}"
+  else
+    VARGS="{\"x\":$((VX - 4)),\"z\":$((VZ - 4)),\"toX\":$((VX + 4)),\"toZ\":$((VZ + 4))}"
+  fi
+  VJOB_BODY="$(mcp_call 622 server_job_submit "{\"kind\":\"${VKIND}\",\"args\":${VARGS}}")" || mcp_failure "a ${VKIND} job failed to start: ${VJOB_BODY}"
+  VJOB_ID="$(printf '%s' "$VJOB_BODY" | grep -o '"id":"j[0-9a-z]*"' | head -1 | cut -d'"' -f4)"
+  for _ in $(seq 1 6); do
+    VJOB_STATE="$(mcp_call 623 server_job_status "{\"id\":\"${VJOB_ID}\",\"wait\":20}")" || mcp_failure "status failed: ${VJOB_STATE}"
+    case "$VJOB_STATE" in *'"state":"running"'*|*'"state":"queued"'*) ;; *) break ;; esac
+  done
+  case "$VJOB_STATE" in
+    *'"state":"done"'*'"result":{'*'"path":'*) echo "    a ${VKIND} job finished with its file's path" ;;
+    *) mcp_failure "the ${VKIND} job did not finish with a path: ${VJOB_STATE}" ;;
+  esac
+done
+
 echo "==> Emergency stop: an agent can set it, and then nothing writes"
 ESTOP_BODY="$(mcp_call 65 server_estop '{"reason":"smoke test"}')" || mcp_failure "server_estop failed: ${ESTOP_BODY}"
 STOPPED_BODY="$(mcp_call 66 server_set_block "{\"x\":${BX},\"y\":$((BY + 2)),\"z\":${BZ},\"block\":\"minecraft:stone\"}")" \
