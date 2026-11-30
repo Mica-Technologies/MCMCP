@@ -96,6 +96,56 @@ public final class ClientOptionsTools {
         OPTIONS.put(option.option.name().toLowerCase(Locale.ROOT), option);
     }
 
+    /** The game's language (#225): a locale code such as de_de, set as the Language screen sets it. */
+    static final String LANGUAGE = "language";
+
+    static {
+        OPTIONS.put(LANGUAGE, LANGUAGE);
+    }
+
+    /**
+     * Client thread. Switches the game's language the way the Language screen does: the setting, the
+     * language manager, a reload of the language files only (not every resource), and the font's
+     * unicode and right-to-left flags. A whole-resource reload here took the game a minute.
+     */
+    private static void setLanguage(GameSettings settings, String code) {
+        Minecraft mc = Minecraft.getMinecraft();
+        net.minecraft.client.resources.Language language = languageOf(code);
+        if (language == null || language.getLanguageCode().equals(settings.language)) {
+            return;
+        }
+        mc.getLanguageManager().setCurrentLanguage(language);
+        settings.language = language.getLanguageCode();
+        net.minecraftforge.fml.client.FMLClientHandler.instance().refreshResources(
+            net.minecraftforge.client.resource.VanillaResourceType.LANGUAGES);
+        mc.fontRenderer.setUnicodeFlag(mc.getLanguageManager().isCurrentLocaleUnicode() || settings.forceUnicodeFont);
+        mc.fontRenderer.setBidiFlag(mc.getLanguageManager().isCurrentLanguageBidirectional());
+        // The open screen's text was laid out in the old language.
+        reinitialiseScreen();
+    }
+
+    /** Client thread. The language a code names, ignoring case, or null. */
+    @javax.annotation.Nullable
+    private static net.minecraft.client.resources.Language languageOf(String code) {
+        for (net.minecraft.client.resources.Language language : Minecraft.getMinecraft().getLanguageManager()
+            .getLanguages()) {
+            if (language.getLanguageCode().equalsIgnoreCase(code.trim())) {
+                return language;
+            }
+        }
+        return null;
+    }
+
+    /** Client thread. Every language code this game has, in order. */
+    private static JsonArray languageCodes() {
+        JsonArray codes = new JsonArray();
+        for (net.minecraft.client.resources.Language language : Minecraft.getMinecraft().getLanguageManager()
+            .getLanguages()) {
+            codes.add(language.getLanguageCode());
+        }
+        return codes;
+    }
+
     private ClientOptionsTools() {
     }
 
@@ -125,6 +175,8 @@ public final class ClientOptionsTools {
                 + "3 large; re-initialises the open screen), attack_indicator (off, crosshair, "
                 + "hotbar), graphics, render_clouds, ambient_occlusion, particles, chat_visibility, "
                 + "main_hand, narrator. The listing shows them as [index, label, [labels]].\n\n"
+                + "language takes a locale code (de_de, sv_se) and reloads only the language files, as the "
+                + "Language screen does; the listing shows [current, [codes]].\n\n"
                 + "A change applies at once and lasts until the game restarts, unless 'persist' is "
                 + "true or something else saves options first, as the Options screens do.")
             .schema(JsonSchema.object()
@@ -170,6 +222,14 @@ public final class ClientOptionsTools {
                             json.add("options", all);
                             return json;
                         }
+                        // Checked here, where the game's language list is read safely, before anything
+                        // changes: an unknown code leaves every option as it was.
+                        if (changes.containsKey(LANGUAGE)
+                            && languageOf(changes.get(LANGUAGE).getAsString()) == null) {
+                            json.addProperty("refused", "No language '" + changes.get(LANGUAGE).getAsString()
+                                + "' in this game. Its codes: " + languageCodes() + ". Nothing was changed.");
+                            return json;
+                        }
                         JsonObject changed = new JsonObject();
                         for (Map.Entry<String, JsonElement> change : changes.entrySet()) {
                             Object option = OPTIONS.get(change.getKey());
@@ -195,6 +255,9 @@ public final class ClientOptionsTools {
                         return json;
                     }
                 });
+                if (result.has("refused")) {
+                    return ToolResult.error(result.get("refused").getAsString());
+                }
                 return ToolResult.structured(result);
             })
             .build());
@@ -207,6 +270,10 @@ public final class ClientOptionsTools {
             String closest = ArgumentNames.closest(name, OPTIONS.keySet());
             return "No option '" + name + "'" + (closest == null ? "." : "; did you mean '" + closest
                 + "'?") + " Call client_options with no arguments to list them.";
+        }
+        if (LANGUAGE.equals(option)) {
+            return value != null && value.isJsonPrimitive() && !value.getAsString().trim().isEmpty() ? null
+                : "'language' needs a locale code such as de_de; client_options with no arguments lists them.";
         }
         if (value == null || !value.isJsonPrimitive()) {
             return "'" + name + "' needs a " + (isBoolean(option) ? "boolean."
@@ -267,6 +334,10 @@ public final class ClientOptionsTools {
     }
 
     private static void apply(GameSettings settings, Object option, JsonElement value) {
+        if (LANGUAGE.equals(option)) {
+            setLanguage(settings, value.getAsString());
+            return;
+        }
         if (option instanceof Cycled) {
             Cycled cycled = (Cycled) option;
             int wanted = cycledIndex(cycled.labels, value.getAsString());
@@ -315,6 +386,9 @@ public final class ClientOptionsTools {
     }
 
     private static JsonElement value(GameSettings settings, Object option) {
+        if (LANGUAGE.equals(option)) {
+            return new JsonPrimitive(settings.language);
+        }
         if (option instanceof Cycled) {
             Cycled cycled = (Cycled) option;
             int index = cycled.reader.applyAsInt(settings);
@@ -335,6 +409,13 @@ public final class ClientOptionsTools {
 
     /** A boolean as its value; a number as [value, min, max], which is all a caller needs to set it. */
     private static JsonElement describe(GameSettings settings, Object option) {
+        if (LANGUAGE.equals(option)) {
+            // [current, [every code]], as a cycled option lists its labels.
+            JsonArray json = new JsonArray();
+            json.add(settings.language);
+            json.add(languageCodes());
+            return json;
+        }
         if (isBoolean(option)) {
             return value(settings, option);
         }
