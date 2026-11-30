@@ -328,14 +328,18 @@ public final class ClientInputScheduler {
             }
             if (direct) {
                 KeyBindingPress.press(binding);
-                return;
             }
-            int keyCode = binding.getKeyCode();
-            KeyBinding.setKeyBindState(keyCode, true);
-            // onTick increments the binding's press counter, which is what isPressed() consumes.
-            // Without it, click-style bindings (attack, use) register as "held" but never as
-            // "clicked", so Minecraft.runTick never calls clickMouse and nothing happens.
-            KeyBinding.onTick(keyCode);
+            else {
+                int keyCode = binding.getKeyCode();
+                KeyBinding.setKeyBindState(keyCode, true);
+                // onTick increments the binding's press counter, which is what isPressed() consumes.
+                // Without it, click-style bindings (attack, use) register as "held" but never as
+                // "clicked", so Minecraft.runTick never calls clickMouse and nothing happens.
+                KeyBinding.onTick(keyCode);
+            }
+            // Then Forge's KeyInputEvent, once a press, as runTickKeyboard posts it after a real key
+            // (#223): mods that open their screens from it saw the press count and never ran.
+            KeyInputEvents.fire(binding);
         }
 
         void release() {

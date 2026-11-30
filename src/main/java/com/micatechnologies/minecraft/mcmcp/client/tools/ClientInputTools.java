@@ -413,7 +413,9 @@ public final class ClientInputTools {
             }
         });
         String text = "Held " + String.join(" + ", ids) + (keys.isEmpty() ? "" : " with '"
-            + String.join("' + '", keys) + "'") + " for " + ticks + " tick(s).";
+            + String.join("' + '", keys) + "'") + " for " + ticks + " tick(s), posting Forge's KeyInputEvent "
+            + "for each press as a real key does.";
+        result.addProperty("keyInputEvent", true);
         if (result.getAsJsonArray("pressedUnread").size() > 0) {
             text += " Nothing called isPressed() on " + result.getAsJsonArray("pressedUnread")
                 + " during the hold; a binding read only with isKeyDown(), or only in another "
@@ -918,8 +920,10 @@ public final class ClientInputTools {
                 + "'bindings' presses any registered keybinding by its id, a mod's included (such as "
                 + "key.jei.showRecipe): the binding itself goes down, whatever key it is bound to or "
                 + "whether it is bound at all, so both isKeyDown and isPressed see it, and nothing "
-                + "sharing its key is pressed. 'listBindings' lists the ids with their category and "
-                + "current key.")
+                + "sharing its key is pressed. Each press of a binding or a named key also posts Forge's "
+                + "KeyInputEvent, with Keyboard.getEventKey() its key, as a real press does, so a mod that "
+                + "opens its screen from that event opens it. 'listBindings' lists the ids with their "
+                + "category and current key.")
             .schema(JsonSchema.object()
                 .enumeration("key", "Which keybinding to press.", KEY_NAMES)
                 .array("keys", "Several keybindings to hold together, instead of 'key'.",
