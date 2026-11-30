@@ -825,8 +825,13 @@ public final class ServerBulkTools {
                 .string(ServerPlayerLeaseTools.LEASE_TOKEN, ServerPlayerLeaseTools.LEASE_TOKEN_DESCRIPTION)
                 .bool("stopOnError", "Stop at the first command that does not succeed. Default false.")
                 .bool("allResults", "List every command's result, not just the ones that failed. Default false.")
-                .integer("maxOutputLines", "Output lines kept per listed command. Default 20; a command "
-                    + "with more says how many were dropped in outputTruncated.", 1, 500)
+                .integer("maxOutputLines", "Output lines kept per listed command. Default 20, at most "
+                    + CommandBatch.OutputCut.MAX_LINES + ", and " + CommandBatch.OutputCut.TOTAL_CHARS / 1024
+                    + " KB across the call; a command with more says how many were dropped in outputTruncated.",
+                    1, CommandBatch.OutputCut.MAX_LINES)
+                .stringArray("filter", "Keep only output lines containing one of these texts (ignoring case), "
+                    + "before maxOutputLines is applied; outputFiltered counts the rest. Every line is still "
+                    + "read for 'unloaded'.")
                 .bool("load", "Default true. Load the chunks the commands' coordinates name, and release them "
                     + "afterwards; false runs the commands on whatever is loaded. "
                     + "Vanilla build commands are read exactly; another mod's command by the shape of its "
@@ -910,7 +915,13 @@ public final class ServerBulkTools {
         }
         final boolean stopOnError = context.getBoolean("stopOnError", false);
         final boolean allResults = context.getBoolean("allResults", false);
-        final int maxOutputLines = context.getBoundedInt("maxOutputLines", 20, 1, 500);
+        List<String> filter = Json.getStringList(context.getArguments(), "filter");
+        if (filter.isEmpty() && context.has("filter")) {
+            // One text given bare rather than as a list.
+            filter = java.util.Collections.singletonList(context.getString("filter", ""));
+        }
+        final CommandBatch.OutputCut maxOutputLines = new CommandBatch.OutputCut(
+            Math.max(1, context.getInt("maxOutputLines", 20)), filter);
         final int loadMargin = context.getBoundedInt("loadMargin", 0, 0, CommandBatch.MAX_LOAD_MARGIN);
         if (CommandBatch.anyAt(entries) && (asPlayer == null || asPlayer.trim().isEmpty())) {
             return ToolResult.error("'at' moves the player the commands run as, so it needs asPlayer. The "
@@ -996,7 +1007,8 @@ public final class ServerBulkTools {
     private static ToolResult runCommandsOnLoaded(final ToolContext context, final List<String> commands,
                                                   final List<CommandBatch.Entry> entries,
                                                   final String asPlayer, final boolean stopOnError,
-                                                  final boolean allResults, final int maxOutputLines,
+                                                  final boolean allResults,
+                                                  final CommandBatch.OutputCut maxOutputLines,
                                                   final boolean load, final int unreadCommands,
                                                   @Nullable final ChunkLoadGovernor.Outcome outcome,
                                                   @Nullable final CommandProfiling profiling) throws Exception {
@@ -1195,11 +1207,7 @@ public final class ServerBulkTools {
                 if (!listed.isEmpty()) {
                     // Cut at five lines without a word, a builder's 18-line report read as a command that
                     // stopped after its first step (#103).
-                    item.add("output", Json.arrayOfStrings(listed.size() > maxOutputLines
-                        ? listed.subList(0, maxOutputLines) : listed));
-                    if (listed.size() > maxOutputLines) {
-                        item.addProperty("outputTruncated", listed.size() - maxOutputLines);
-                    }
+                    maxOutputLines.apply(item, listed);
                 }
                 if (results.size() < 2000) {
                     results.add(item);
@@ -1275,6 +1283,7 @@ public final class ServerBulkTools {
         if (unloadedReplies[0] > 0) {
             warnings.add(CommandBatch.unloadedWarning(unloadedReplies[0], unloadedSucceeded[0], unloadedLines, load));
         }
+        maxOutputLines.describe(json, warnings);
         if (!warnings.isEmpty()) {
             json.addProperty("warning", String.join(" ", warnings));
         }

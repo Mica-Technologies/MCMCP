@@ -115,6 +115,68 @@ class CommandBatchTest {
     }
 
     @Test
+    void aLineCapPastTheCeilingIsCutThereAndSaidRatherThanSilentlyLowered() {
+        List<String> lines = new java.util.ArrayList<>();
+        for (int i = 0; i < CommandBatch.OutputCut.MAX_LINES + 15; i++) {
+            lines.add("marker " + i);
+        }
+        CommandBatch.OutputCut cut = new CommandBatch.OutputCut(100_000, java.util.Collections.<String>emptyList());
+        com.google.gson.JsonObject item = new com.google.gson.JsonObject();
+        cut.apply(item, lines);
+        assertEquals(CommandBatch.OutputCut.MAX_LINES, item.getAsJsonArray("output").size());
+        assertEquals(15, item.get("outputTruncated").getAsInt());
+        com.google.gson.JsonObject reply = new com.google.gson.JsonObject();
+        List<String> warnings = new java.util.ArrayList<>();
+        cut.describe(reply, warnings);
+        assertEquals(CommandBatch.OutputCut.MAX_LINES, reply.get("maxOutputLines").getAsInt());
+        assertEquals(1, warnings.size());
+    }
+
+    @Test
+    void aFilterKeepsOnlyMatchingLinesBeforeTheCapAndCountsTheRest() {
+        List<String> lines = java.util.Arrays.asList("id:mr_av_1 label:A", "id:other label:B", "id:MR_AV_2 label:C",
+            "id:mr_av_3 label:D");
+        CommandBatch.OutputCut cut = new CommandBatch.OutputCut(2, java.util.Collections.singletonList("mr_av_"));
+        com.google.gson.JsonObject item = new com.google.gson.JsonObject();
+        cut.apply(item, lines);
+        assertEquals(1, item.get("outputFiltered").getAsInt());
+        assertEquals(2, item.getAsJsonArray("output").size());
+        assertEquals("id:MR_AV_2 label:C", item.getAsJsonArray("output").get(1).getAsString());
+        assertEquals(1, item.get("outputTruncated").getAsInt());
+    }
+
+    @Test
+    void theWholeCallsOutputStaysWithinItsBudget() {
+        char[] chars = new char[1000];
+        java.util.Arrays.fill(chars, 'x');
+        String line = new String(chars);
+        List<String> lines = java.util.Collections.nCopies(600, line);
+        CommandBatch.OutputCut cut = new CommandBatch.OutputCut(CommandBatch.OutputCut.MAX_LINES,
+            java.util.Collections.<String>emptyList());
+        com.google.gson.JsonObject first = new com.google.gson.JsonObject();
+        com.google.gson.JsonObject second = new com.google.gson.JsonObject();
+        cut.apply(first, lines);
+        cut.apply(second, lines);
+        int kept = first.getAsJsonArray("output").size() + second.getAsJsonArray("output").size();
+        assertTrue(kept * 1000L <= CommandBatch.OutputCut.TOTAL_CHARS);
+        assertTrue(second.get("outputTruncated").getAsInt() > 0);
+        List<String> warnings = new java.util.ArrayList<>();
+        cut.describe(new com.google.gson.JsonObject(), warnings);
+        assertEquals(1, warnings.size());
+    }
+
+    @Test
+    void aSummaryKeyThatNamesUnloadedButHoldsNothingIsNotAWarning() {
+        assertFalse(CommandBatch.saysUnloaded("CSMTREE {\"dry\":true,\"planted\":20,\"noroom\":[],"
+            + "\"skippedUnloaded\":[],\"chunksLoaded\":0}"));
+        assertFalse(CommandBatch.saysUnloaded("{\"chunksUnloaded\": 0, \"notLoaded\": null}"));
+        // The same key with something in it still is.
+        assertTrue(CommandBatch.saysUnloaded("CSMTREE {\"skippedUnloaded\":[[1,64,2]],\"planted\":19}"));
+        assertTrue(CommandBatch.saysUnloaded("{\"chunksUnloaded\": 3}"));
+        assertTrue(CommandBatch.saysUnloaded("{\"skippedUnloaded\":[]} but chunk not loaded at 4 5"));
+    }
+
+    @Test
     void theUnloadedWarningQuotesTheFirstLinesAndSaysTheyStillCountedAsSucceeded() {
         String warning = CommandBatch.unloadedWarning(1, 1, java.util.Arrays.asList(
             "#0 doors.landing_unloaded(65, 63 65 -2719)", "#0 doors.landing_unloaded(78, 63 78 -2719)"), true);

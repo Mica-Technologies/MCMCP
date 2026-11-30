@@ -229,10 +229,125 @@ public final class CommandBatch {
     /**
      * Whether a reply line says something was not loaded: {@code doors.landing_unloaded(...)}, "chunk
      * not loaded". A command that skipped work there often still returns success.
+     *
+     * <p>A JSON key that names the word and holds nothing ({@code "skippedUnloaded":[]}, {@code
+     * "chunksUnloaded":0}) is a summary saying nothing was unloaded, so it does not count (#233): CSM's
+     * {@code /csmtree} prints one on every call, and the warning on each buried the real ones.
      */
     public static boolean saysUnloaded(String line) {
-        String lower = line.toLowerCase(java.util.Locale.ROOT);
+        String lower = EMPTY_UNLOADED_KEY.matcher(line.toLowerCase(java.util.Locale.ROOT)).replaceAll("");
         return lower.contains("unloaded") || lower.contains("not loaded");
+    }
+
+    /** A quoted key with "unloaded" or "not loaded" in it whose value is empty, zero, false or null. */
+    private static final java.util.regex.Pattern EMPTY_UNLOADED_KEY = java.util.regex.Pattern.compile(
+        "\"[^\"]{0,64}(?:unloaded|not[ _]?loaded)[^\"]{0,64}\"\\s*:\\s*(?:\\[\\s*]|\\{\\s*}|0(?![.\\d])|false|null|\"\")");
+
+    /**
+     * How the output of each listed command is cut (#227): first by {@code filter}, then to
+     * {@code maxOutputLines}, then to what is left of one budget for the whole reply.
+     *
+     * <p>The line cap used to stop silently at 500 whatever was asked, so a read-back of a 815-line
+     * marker list returned 500 and could not be paged. Now a cap past the ceiling is said in the reply,
+     * and a filter keeps only the lines a read-back needs. A filter is plain text matched anywhere in a
+     * line, ignoring case, never a pattern: nothing an agent writes is compiled and run here.
+     */
+    public static final class OutputCut {
+
+        /** The most lines kept for one command. */
+        public static final int MAX_LINES = 5000;
+
+        /** The most characters of output kept across every command of one call. */
+        public static final int TOTAL_CHARS = 1024 * 1024;
+
+        final int maxLines;
+        final int askedLines;
+        final List<String> filter;
+        private long charsLeft = TOTAL_CHARS;
+        private int budgetCut;
+
+        public OutputCut(int askedLines, List<String> filter) {
+            this.askedLines = askedLines;
+            this.maxLines = Math.max(1, Math.min(MAX_LINES, askedLines));
+            List<String> needles = new ArrayList<>();
+            for (String text : filter) {
+                if (text != null && !text.isEmpty()) {
+                    needles.add(text.toLowerCase(java.util.Locale.ROOT));
+                }
+            }
+            this.filter = needles;
+        }
+
+        /** Whether a line passes the filter: any of its texts in it, or no filter at all. */
+        boolean keeps(String line) {
+            if (filter.isEmpty()) {
+                return true;
+            }
+            String lower = line.toLowerCase(java.util.Locale.ROOT);
+            for (String needle : filter) {
+                if (lower.contains(needle)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Puts one command's lines on its result as {@code output}, saying what was cut and why. */
+        public void apply(JsonObject item, List<String> lines) {
+            List<String> kept = new ArrayList<>();
+            int filtered = 0;
+            for (String line : lines) {
+                if (keeps(line)) {
+                    kept.add(line);
+                }
+                else {
+                    filtered++;
+                }
+            }
+            if (filtered > 0) {
+                item.addProperty("outputFiltered", filtered);
+            }
+            int truncated = 0;
+            if (kept.size() > maxLines) {
+                truncated = kept.size() - maxLines;
+                kept = new ArrayList<>(kept.subList(0, maxLines));
+            }
+            int fits = 0;
+            for (String line : kept) {
+                if (charsLeft - line.length() < 0) {
+                    break;
+                }
+                charsLeft -= line.length();
+                fits++;
+            }
+            if (fits < kept.size()) {
+                budgetCut += kept.size() - fits;
+                truncated += kept.size() - fits;
+                kept = new ArrayList<>(kept.subList(0, fits));
+            }
+            if (!kept.isEmpty() || truncated > 0) {
+                item.add("output", Json.arrayOfStrings(kept));
+            }
+            if (truncated > 0) {
+                item.addProperty("outputTruncated", truncated);
+            }
+        }
+
+        /** Says on the reply when the cap asked for was more than is kept, or the budget ran out. */
+        public void describe(JsonObject json, List<String> warnings) {
+            if (askedLines > MAX_LINES) {
+                json.addProperty("maxOutputLines", maxLines);
+                warnings.add("maxOutputLines " + askedLines + " is past the most kept, " + MAX_LINES
+                    + "; each command's output was cut there (outputTruncated says how much). Use 'filter' "
+                    + "to keep only the lines you need.");
+            }
+            if (budgetCut > 0) {
+                json.addProperty("outputBudgetCut", budgetCut);
+                warnings.add("The commands' output passed " + TOTAL_CHARS / 1024 + " KB for the call, so "
+                    + budgetCut + " later line(s) were dropped (outputTruncated per command). Use 'filter', or "
+                    + "fewer commands a call.");
+            }
+        }
     }
 
     /** How many lines {@link #unloadedWarning} quotes, and how long each may be. */
