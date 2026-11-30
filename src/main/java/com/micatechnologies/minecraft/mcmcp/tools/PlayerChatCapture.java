@@ -96,6 +96,35 @@ final class PlayerChatCapture {
         });
     }
 
+    /** A message a watched player was sent: its kind and its text. */
+    static final class Seen {
+        /** "chat", "system" or "actionbar". */
+        final String type;
+        final String text;
+
+        Seen(String type, String text) {
+            this.type = type;
+            this.text = text;
+        }
+
+        com.google.gson.JsonObject toJson() {
+            com.google.gson.JsonObject json = new com.google.gson.JsonObject();
+            json.addProperty("type", type);
+            json.addProperty("text", text);
+            return json;
+        }
+    }
+
+    /**
+     * From here on, in packet order, every message the player is sent — chat, system and action bar —
+     * is also noted in {@code into}, and still delivered (#232): an item use a mod refuses says so to
+     * the player and nowhere else. Null stops noting. Call it from the game thread, between the steps
+     * whose messages are to be told apart; {@code into} is complete once {@link #detach} completes.
+     */
+    void watch(@Nullable java.util.List<Seen> into) {
+        channel.eventLoop().execute(() -> handler.watched = into);
+    }
+
     /** Stops capturing once every packet sent so far has passed; completes when it has. */
     CompletableFuture<Void> detach() {
         CompletableFuture<Void> done = new CompletableFuture<>();
@@ -144,9 +173,21 @@ final class PlayerChatCapture {
         CapturingCommandSender collector;
         /** Whether a recorded message is also sent on. Event loop only. */
         boolean deliver;
+        /** Where watched messages are noted, or null. Event loop only. */
+        @Nullable
+        java.util.List<Seen> watched;
 
         @Override
         public void write(ChannelHandlerContext context, Object message, ChannelPromise promise) throws Exception {
+            java.util.List<Seen> noting = watched;
+            if (noting != null && message instanceof SPacketChat) {
+                ITextComponent component = componentOf((SPacketChat) message);
+                if (component != null) {
+                    ChatType type = ((SPacketChat) message).getType();
+                    noting.add(new Seen(type == ChatType.GAME_INFO ? "actionbar" : type == ChatType.SYSTEM ? "system"
+                        : "chat", component.getUnformattedText()));
+                }
+            }
             CapturingCommandSender into = collector;
             if (into != null && message instanceof SPacketChat && ((SPacketChat) message).getType() != ChatType.GAME_INFO) {
                 ITextComponent component = componentOf((SPacketChat) message);

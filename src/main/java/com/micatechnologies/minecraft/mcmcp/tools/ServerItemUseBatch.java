@@ -81,8 +81,11 @@ public final class ServerItemUseBatch {
                 + "distance: tree tools, linking tools, configuration tools. 'item' lends the player an item "
                 + "for the call without touching their inventory, or 'slot' uses one already in their hotbar; "
                 + "a use may give its own 'item'. The lent stack lasts the whole call, so a linking tool keeps "
-                + "what its first click stored. Returns each use's result and, with readBack, the block after "
-                + "it. Runs the game's own right-click path, so protection mods still decide.")
+                + "what its first click stored. Returns each use's result, 'placed' when it put a block on the "
+                + "clicked face, the 'messages' the player was sent during it (a mod's refusal is often only "
+                + "there) and, with readBack, the block after it. 'expect': 'no_place' or 'stopOnMessage' stop "
+                + "the batch at the first use that does the wrong thing. Runs the game's own right-click path, "
+                + "so protection mods still decide.")
             .schema(JsonSchema.object()
                 .string("player", "The player who clicks. Through the companion, always you.")
                 .property("item", itemSchema)
@@ -105,6 +108,10 @@ public final class ServerItemUseBatch {
                 .array("readBackKeys", "With readBack, also these tile-entity NBT fields (dot paths).",
                     Json.obj("type", "string"))
                 .bool("stopOnError", "Stop at the first use that fails or is refused. Default false.")
+                .enumeration("expect", "'no_place': stop at the first use that puts a block on the clicked face "
+                    + "(a tool the block refused, placing its own block instead).", "no_place")
+                .stringArray("stopOnMessage", "Stop at the first use whose messages to the player contain one of "
+                    + "these texts (ignoring case), e.g. a mod's refusal. The uses then run one at a time.")
                 .bool("load", "Load the chunks the uses need for this call: each clicked block's, and the one "
                     + "its clicked face opens onto.")
                 .string(ServerPlayerLeaseTools.LEASE_TOKEN, ServerPlayerLeaseTools.LEASE_TOKEN_DESCRIPTION)
@@ -232,6 +239,14 @@ public final class ServerItemUseBatch {
         final boolean readBack = context.getBoolean("readBack", false);
         final List<String> readBackKeys = Json.getStringList(context.getArguments(), "readBackKeys");
         final boolean stopOnError = context.getBoolean("stopOnError", false);
+        final boolean noPlace = "no_place".equals(context.getString("expect", null));
+        if (context.has("expect") && !noPlace) {
+            return ToolResult.error("'expect' is 'no_place'. Nothing was used.");
+        }
+        final List<String> stopOnMessage = Json.getStringList(context.getArguments(), "stopOnMessage");
+        // A message reaches the result only once the task that caused it has finished, so stopping at
+        // the right use means one use a task.
+        final int perTask = stopOnMessage.isEmpty() ? USES_PER_TASK : 1;
         final boolean companion = context.getPrincipal().isCompanion();
 
         final int dimension = context.onGameThread(() -> {
@@ -248,21 +263,38 @@ public final class ServerItemUseBatch {
             final JsonArray results = new JsonArray();
             final int[] counts = new int[5];  // succeeded, changed, failed, refused, refused for an unloaded chunk
             final boolean[] stopped = {false};
+            final String[] stopReason = {null};
             // A cancel, a timeout or a throw between two tasks leaves the earlier clicks in the world;
             // what they changed still gets its undo point on the way out (#219).
             boolean undoSaved = false;
             try {
-            for (int from = 0; from < uses.size() && !stopped[0]; from += USES_PER_TASK) {
+            for (int from = 0; from < uses.size() && !stopped[0]; from += perTask) {
                 final int start = from;
-                final int end = Math.min(uses.size(), from + USES_PER_TASK);
+                final int end = Math.min(uses.size(), from + perTask);
+                // Each use's messages to the player, told apart in packet order (#232).
+                final List<List<PlayerChatCapture.Seen>> told = new ArrayList<>();
+                final List<JsonObject> sliceResults = new ArrayList<>();
+                final java.util.concurrent.CompletableFuture<?>[] detached = {null};
                 context.onGameThread(() -> {
                     EntityPlayerMP player = requirePlayer(playerName);
                     WorldServer world = player.getServerWorld();
+                    PlayerChatCapture capture = PlayerChatCapture.attach(player);
+                    try {
                     for (int i = start; i < end && !stopped[0]; i++) {
+                        List<PlayerChatCapture.Seen> seen = java.util.Collections.synchronizedList(new ArrayList<>());
+                        if (capture != null) {
+                            capture.watch(seen);
+                        }
                         JsonObject result = useOnce(server(), world, player, uses.get(i), slot, lent, recorder,
                             readBack, readBackKeys);
                         result.addProperty("i", i);
                         results.add(result);
+                        told.add(seen);
+                        sliceResults.add(result);
+                        if (noPlace && result.has("placed")) {
+                            stopped[0] = true;
+                            stopReason[0] = "expect no_place: use " + i + " placed " + result.get("placed").getAsString();
+                        }
                         String state = result.get("result").getAsString();
                         if (result.has("refused")) {
                             counts[3]++;
@@ -279,12 +311,29 @@ public final class ServerItemUseBatch {
                         if (Json.getBoolean(result, "changed", false)) {
                             counts[1]++;
                         }
-                        if (stopOnError && (result.has("refused") || "fail".equals(state))) {
+                        if (stopOnError && (result.has("refused") || "fail".equals(state)) && !stopped[0]) {
                             stopped[0] = true;
+                            stopReason[0] = "stopOnError: use " + i + " " + (result.has("refused") ? "was refused" : "failed");
+                        }
+                    }
+                    }
+                    finally {
+                        if (capture != null) {
+                            detached[0] = capture.detach();
                         }
                     }
                     return null;
                 });
+                PlayerChatCapture.await(detached[0]);
+                for (int k = 0; k < sliceResults.size(); k++) {
+                    ServerInteractTools.addMessages(sliceResults.get(k), told.get(k));
+                    String matched = stopped[0] ? null : ServerInteractTools.firstMatching(told.get(k), stopOnMessage);
+                    if (matched != null) {
+                        stopped[0] = true;
+                        stopReason[0] = "stopOnMessage: use " + sliceResults.get(k).get("i").getAsInt() + " was told \""
+                            + matched + "\"";
+                    }
+                }
                 context.noteWriteProgress(end, uses.size());
                 if (uses.size() > USES_PER_TASK) {
                     context.reportProgress(end, uses.size(), "Used " + end + " of " + uses.size());
@@ -307,6 +356,9 @@ public final class ServerItemUseBatch {
             }
             if (stopped[0]) {
                 json.addProperty("stoppedAt", results.size() - 1);
+                if (stopReason[0] != null) {
+                    json.addProperty("stopReason", stopReason[0]);
+                }
             }
             json.add("uses", results);
             if (!lent.isEmpty()) {
@@ -417,6 +469,11 @@ public final class ServerItemUseBatch {
         boolean changed = world.getBlockState(use.pos) != before
             || besideLoaded && world.getBlockState(beside) != beforeBeside;
         result.addProperty("changed", changed);
+        if (beforeBeside != null && ServerInteractTools.placedOnto(beforeBeside, world.getBlockState(beside))) {
+            // The item put a block on the face instead of acting on the block clicked (#232).
+            result.addProperty("placed", ServerRegionTools.describe(
+                net.minecraft.block.Block.getStateId(world.getBlockState(beside))));
+        }
         if (recorder != null && wasAt != null && world.getBlockState(use.pos) != wasAt.state) {
             recorder.record(use.pos, wasAt, world.getBlockState(use.pos));
         }

@@ -12,8 +12,11 @@ import com.micatechnologies.minecraft.mcmcp.mcp.McpRegistry;
 import com.micatechnologies.minecraft.mcmcp.mcp.McpTool;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolContext;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolResult;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import javax.annotation.Nullable;
 import java.util.Set;
 import java.util.UUID;
 import net.minecraft.block.state.IBlockState;
@@ -66,8 +69,10 @@ public final class ServerInteractTools {
                 + "span-wire tool, a track tool or a door needs. Runs the game's own right-click path, so "
                 + "protection mods still decide and a placement is a real placement; only reach is lifted. "
                 + "The item must already be in the player's hotbar; to press a button or a lever with an empty "
-                + "hand, use server_activate_block. Returns the block before and after, the block on the "
-                + "clicked face after, and the item afterwards.", true);
+                + "hand, use server_activate_block. Returns 'result' (success, pass or fail), the block before "
+                + "and after, the block on the clicked face after, 'placed' when the click put a block there "
+                + "rather than using the item on the block, 'messages' the player was sent during the click "
+                + "(a mod's refusal is often only there), and the item afterwards.", true);
         register("server_activate_block", "Activate a block",
             "Right-click a block with an empty hand, as that player and from any distance: press a button, "
                 + "open a controller, flip a lever, open a container. The player's selected slot moves to an "
@@ -183,6 +188,9 @@ public final class ServerInteractTools {
         }
         return ServerChunkTools.withChunks(context, dimension, chunks, hold, outcome -> {
                 final UndoPoints.Recorder recorder = ServerUndoTools.start(context, true);
+                // What the player is told during the click: a refusal a mod says only in chat (#232).
+                final List<PlayerChatCapture.Seen> told = java.util.Collections.synchronizedList(new ArrayList<>());
+                final java.util.concurrent.CompletableFuture<?>[] detached = {null};
                 JsonObject json = context.onGameThread(() -> {
                     EntityPlayerMP player = fake ? fakeClicker(ServerWorldTools.requireWorld(dimension), pos, face)
                         : requirePlayer(playerName);
@@ -236,6 +244,11 @@ public final class ServerInteractTools {
                     boolean previousSneak = player.isSneaking();
                     EnumActionResult outcomeResult;
                     ItemStack setAside = ItemStack.EMPTY;
+                    IBlockState besideBefore = besideLoaded ? world.getBlockState(beside) : null;
+                    PlayerChatCapture capture = fake ? null : PlayerChatCapture.attach(player);
+                    if (capture != null) {
+                        capture.watch(told);
+                    }
                     try {
                         if (withItem && slot >= 0) {
                             player.inventory.currentItem = slot;
@@ -300,6 +313,15 @@ public final class ServerInteractTools {
                         }
                         player.inventory.currentItem = previousSlot;
                         player.setSneaking(previousSneak);
+                        if (capture != null) {
+                            detached[0] = capture.detach();
+                        }
+                    }
+                    // A block put on the clicked face: what an item does when the block it was meant for
+                    // refuses it (#232: elevator doors placed on span-wire anchors went unnoticed for weeks).
+                    if (besideBefore != null && placedOnto(besideBefore, world.getBlockState(beside))) {
+                        result.addProperty("placed", ServerRegionTools.describe(
+                            net.minecraft.block.Block.getStateId(world.getBlockState(beside))));
                     }
                     // Whether anything visible changed, beside 'activated': a button's press or a
                     // controller's request often changes no block state.
@@ -325,6 +347,8 @@ public final class ServerInteractTools {
                     clickedAt[0] = world.getTotalWorldTime();
                     return result;
                 });
+                PlayerChatCapture.await(detached[0]);
+                addMessages(json, told);
                 if (json.has("refused")) {
                     return ToolResult.error(json.get("message").getAsString()).withStructured(json);
                 }
@@ -347,6 +371,50 @@ public final class ServerInteractTools {
                 }
                 return ToolResult.structured(json);
             });
+    }
+
+    /** Whether a cell went from something a block can go into (air, grass, water) to a block. */
+    static boolean placedOnto(IBlockState before, IBlockState after) {
+        return after != before && before.getMaterial().isReplaceable() && !after.getMaterial().isReplaceable();
+    }
+
+    /** The most messages one click reports. */
+    static final int MAX_MESSAGES = 20;
+
+    /**
+     * Puts the messages the player was sent during a click on its result, as {@code messages: [{type,
+     * text}]}: chat, system or actionbar (#232). Nothing when there were none.
+     */
+    static void addMessages(JsonObject result, List<PlayerChatCapture.Seen> told) {
+        synchronized (told) {
+            if (told.isEmpty()) {
+                return;
+            }
+            JsonArray messages = new JsonArray();
+            for (int i = 0; i < told.size() && i < MAX_MESSAGES; i++) {
+                messages.add(told.get(i).toJson());
+            }
+            result.add("messages", messages);
+            if (told.size() > MAX_MESSAGES) {
+                result.addProperty("messagesDropped", told.size() - MAX_MESSAGES);
+            }
+        }
+    }
+
+    /** Whether any message the player was sent contains one of {@code texts}, ignoring case. */
+    @Nullable
+    static String firstMatching(List<PlayerChatCapture.Seen> told, List<String> texts) {
+        synchronized (told) {
+            for (PlayerChatCapture.Seen seen : told) {
+                String lower = seen.text.toLowerCase(Locale.ROOT);
+                for (String text : texts) {
+                    if (!text.isEmpty() && lower.contains(text.toLowerCase(Locale.ROOT))) {
+                        return seen.text;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /** The longest a click's settle waits, in ticks: ten seconds. */
