@@ -262,8 +262,8 @@ public final class Job {
         if (part.lastOp >= 0) {
             lastOp = part.lastOp;
         }
-        if (result != null && "test".equals(kind)) {
-            // A test's result is its verdict, not counts to add up.
+        if (result != null && JobParts.keepsWhole(kind)) {
+            // A test's verdict, a plan's reply: kept as they are, not counts to add up.
             verdict = result;
         }
         else if (result != null) {
@@ -397,7 +397,7 @@ public final class Job {
             json.addProperty("undoWarning", undoWarning);
         }
         if (verdict != null) {
-            json.add("verdict", verdict);
+            json.add("test".equals(kind) ? "verdict" : "result", verdict);
         }
         if (full && lists.size() > 0) {
             json.add("refused", lists);

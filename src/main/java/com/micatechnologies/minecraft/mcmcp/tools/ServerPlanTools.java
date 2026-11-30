@@ -45,6 +45,11 @@ public final class ServerPlanTools {
     private static final long SLICE_NANOS = 25_000_000L;
     /** A long plan says how far it is this often, so the orchestrator's no-progress limit does not end it. */
     private static final long REPORT_NANOS = 2_000_000_000L;
+    /**
+     * The most unloaded chunks one call loads before it is pointed at a job instead: about five minutes
+     * at the default 400 loads a minute per caller, half the time any one call is given.
+     */
+    static final int MAX_CALL_LOADS = 2000;
     /** What a differing column is painted. */
     static final int DIFF_RGB = 0xE02020;
 
@@ -62,7 +67,8 @@ public final class ServerPlanTools {
                 + "server_verify judges it, within y_max), over the plan: where a storey is unfinished or "
                 + "wrong, in one picture. 'highlight' paints matching blocks magenta. Needs no player and no "
                 + "render distance; 'load' reads unloaded chunks, a piece at a time when the box is more than you "
-                + "may hold. 'heightRange' gives the lowest and highest top; 'heights' every column's. Costs about width x height / 750 tokens: "
+                + "may hold; past " + MAX_CALL_LOADS + " to load, run it as server_job_submit kind 'plan_view'. "
+                + "'heightRange' gives the lowest and highest top; 'heights' every column's. Costs about width x height / 750 tokens: "
                 + "'max_dimension' (default " + DEFAULT_MAX_DIMENSION + ") caps the long edge.")
             .schema(ServerChunkTools.loadArgument(JsonSchema.object()
                 .integer("x", "X of one corner.")
@@ -168,6 +174,37 @@ public final class ServerPlanTools {
         // Out to the last pixel's sample point, which can be past the box's edge (scale > 1).
         final int walkMaxX = Math.max(minX + spanX - 1, ReadTiles.lastSamplePoint(minX, scale, pixelsX));
         final int walkMaxZ = Math.max(minZ + spanZ - 1, ReadTiles.lastSamplePoint(minZ, scale, pixelsZ));
+        if (context.getBoolean("load", false) && !context.isJob()) {
+            // A district's plan loads thousands of chunks at the server's pace, and ran past the 600 s any
+            // one call is given, for nothing (#226). Said before a chunk is loaded.
+            final int fromChunkX = minX >> 4;
+            final int fromChunkZ = minZ >> 4;
+            final int toChunkX = walkMaxX >> 4;
+            final int toChunkZ = walkMaxZ >> 4;
+            int unloaded = context.onGameThread(() -> {
+                WorldServer world = ServerWorldTools.requireWorld(dim);
+                int count = 0;
+                for (int cx = fromChunkX; cx <= toChunkX; cx++) {
+                    for (int cz = fromChunkZ; cz <= toChunkZ; cz++) {
+                        if (world.getChunkProvider().getLoadedChunk(cx, cz) == null) {
+                            count++;
+                        }
+                    }
+                }
+                return count;
+            });
+            if (unloaded > MAX_CALL_LOADS) {
+                JsonObject refusal = new JsonObject();
+                refusal.addProperty("error", "Drawing that box loads " + String.format(java.util.Locale.ROOT, "%,d", unloaded)
+                    + " chunks that are not loaded, more than one call has the time for (it is stopped at 600 s). "
+                    + "Run it as a job, which has no such limit and can be cancelled: server_job_submit kind "
+                    + "'plan_view' with these arguments, then server_job_status (wait) for the image's path. Or "
+                    + "draw a smaller box. Nothing was loaded.");
+                refusal.addProperty("unloadedChunks", unloaded);
+                refusal.addProperty("limit", MAX_CALL_LOADS);
+                return ToolResult.error(refusal.get("error").getAsString()).withStructured(refusal);
+            }
+        }
         return ServerChunkTools.walk(context, dim, minX, minZ, walkMaxX, walkMaxZ, 0, tile -> {
                 if (diffTarget != null) {
                     // Only the sections over this piece: the rest are judged with their own piece.

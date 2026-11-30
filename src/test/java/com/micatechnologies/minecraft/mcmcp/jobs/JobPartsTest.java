@@ -22,6 +22,18 @@ class JobPartsTest {
     }
 
     @Test
+    void aPlanIsOneDrawingWhoseReplyIsKeptWholeAndWhoseImageStaysInItsFile() {
+        JsonObject plan = args("{\"x\":-1860,\"z\":-3110,\"toX\":-550,\"toZ\":-2330,\"load\":true,\"inline\":true}");
+        List<JobParts.Part> parts = JobParts.split("plan_view", plan, LIMITS);
+        assertEquals(1, parts.size());
+        assertFalse(parts.get(0).args.get("inline").getAsBoolean(), "a job holds no image in memory");
+        assertTrue(plan.get("inline").getAsBoolean(), "the submitted arguments are left as they were");
+        assertEquals("server_plan_view", JobParts.toolFor("plan_view"));
+        assertTrue(JobParts.keepsWhole("plan_view"));
+        assertFalse(JobParts.keepsPages("plan_view"));
+    }
+
+    @Test
     void anOpReplayIsCutWhereTheNextOpWouldPassTheCellCapAndRemembersItsLastOp() {
         JsonObject ops = args("{\"ops\":[\"fill 0 0 0 9 0 9 a:b\",\"setblock 1 1 1 a:c\",\"fill 0 0 0 4 0 4 a:d\","
             + "\"fill 0 0 0 9 0 9 a:e\",\"say hi\"]}");

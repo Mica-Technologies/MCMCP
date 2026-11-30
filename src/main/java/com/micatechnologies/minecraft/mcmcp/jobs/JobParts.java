@@ -38,6 +38,8 @@ public final class JobParts {
         {"relight", "server_relight"},
         {"test", "server_run_test"},
         {"pregen", "server_pregen_chunks"},
+        // A plan too wide to draw within one call's time (#226): one part, drawn at the server's pace.
+        {"plan_view", "server_plan_view"},
         // Expanded to ops when submitted (it needs the world's components), then run as an op replay.
         {"build", "server_apply_ops"},
     };
@@ -120,11 +122,26 @@ public final class JobParts {
             case "test":
                 // A script is one run: its own steps are its pace, and it restores as a whole.
                 return Collections.singletonList(new Part(0, args, 0, -1, null));
+            case "plan_view": {
+                // One picture, drawn whole: its own walk loads a piece at a time. The image goes to its
+                // file; a job keeps no image in memory, only the reply with the file's path.
+                JsonObject plan = copy(args);
+                plan.addProperty("inline", false);
+                return Collections.singletonList(new Part(0, plan, 0, -1, null));
+            }
             case "pregen":
                 return splitPregen(args);
             default:
                 throw new IllegalArgumentException("'kind' is one of " + kindList() + ".");
         }
+    }
+
+    /**
+     * Whether a kind is one call whose reply is kept whole, rather than counts summed over parts: a
+     * test's verdict, a plan's path and legend.
+     */
+    public static boolean keepsWhole(String kind) {
+        return "test".equals(kind) || "plan_view".equals(kind);
     }
 
     /** Whether a kind's part results are kept as pages to read back, each with its region. */

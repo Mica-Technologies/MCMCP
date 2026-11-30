@@ -46,14 +46,16 @@ public final class ServerJobTools {
                 + "tools' box arguments over an area of any width, with load: true; a page per 256 x 256 "
                 + "blocks), 'relight', 'test' (server_run_test's "
                 + "arguments; its verdict is in server_job_status), or 'pregen' (server_pregen_chunks' "
-                + "arguments over an area of any size; submit it again to resume), or 'build' (server_build's spec of any "
+                + "arguments over an area of any size; submit it again to resume), 'plan_view' (server_plan_view's "
+                + "arguments, for a plan too wide to draw in one call; the image goes to the file named in the "
+                + "status's result.path), or 'build' (server_build's spec of any "
                 + "size, expanded on submit and replayed as ops). The server splits it into "
                 + "ordinary calls and works through them at its own pace, pausing while it struggles. Poll "
                 + "server_job_status; the job survives your script or client restarting, and its chunk holds are "
                 + "its own.")
             .schema(JsonSchema.object()
                 .enumeration("kind", "What to run.", "apply_ops", "set_blocks", "get_blocks", "find_blocks",
-                    "count_blocks", "relight", "test", "pregen", "build")
+                    "count_blocks", "relight", "test", "pregen", "plan_view", "build")
                 .property("args", Json.obj("type", "object"))
                 .string("label", "A name to know it by in lists and the orchestrator.")
                 .integer("waitForSlot", "Seconds to wait for a free job slot (4 per agent, 8 per player, 16 per "
