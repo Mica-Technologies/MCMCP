@@ -135,15 +135,27 @@ public final class VoxelGrid {
      */
     private byte[] tops;
 
-    /** Records a solid cell whose collision stops short of the cell's top, in sixteenths (1..15). */
+    /** The highest top a cell's collision is taken to reach, in sixteenths: a fence's or a wall's 1.5 blocks and a little. */
+    public static final int MAX_TOP = 32;
+
+    /**
+     * Records a solid cell whose collision stops short of the cell's top, in sixteenths (1..15), or
+     * reaches past it (17..{@link #MAX_TOP}): a fence or a wall is 24, a block and a half, which nobody
+     * steps or jumps onto from the floor beside it (#228).
+     */
     public void setTop(int x, int y, int z, int sixteenths) {
-        if (sixteenths >= 16 || !contains(x, y, z)) {
+        if (sixteenths == 16 || !contains(x, y, z)) {
             return;
         }
         if (tops == null) {
             tops = new byte[cells.length];
         }
-        tops[index(x, y, z)] = (byte) Math.max(1, sixteenths);
+        tops[index(x, y, z)] = (byte) Math.max(1, Math.min(MAX_TOP, sixteenths));
+    }
+
+    /** Whether a cell's collision reaches past its top: something taller than a block, a fence or a wall. */
+    public boolean tall(int x, int y, int z) {
+        return top(x, y, z) > 16;
     }
 
     /** The top of a cell's collision in sixteenths: 16 unless {@link #setTop} said otherwise. */
@@ -217,18 +229,21 @@ public final class VoxelGrid {
                     top = Math.max(top, box[4]);
                 }
             }
-            tops[q] = top < 0.0D ? whole : Math.max(1, Math.min(16, (int) Math.ceil(top * 16.0D - 1e-6D)));
+            tops[q] = top < 0.0D ? whole : Math.max(1, Math.min(MAX_TOP, (int) Math.ceil(top * 16.0D - 1e-6D)));
         }
         return tops;
     }
 
-    /** The highest top among collision boxes in the cell's 0..1 space, in sixteenths rounded up. */
+    /**
+     * The highest top among collision boxes in the cell's own space (0 its bottom, 1 its top), in
+     * sixteenths rounded up; past 16 for a box that reaches into the cell above, up to {@link #MAX_TOP}.
+     */
     public static int topOf(java.util.List<double[]> boxes) {
         double top = 0.0D;
         for (double[] box : boxes) {
             top = Math.max(top, box[4]);
         }
-        return Math.max(1, Math.min(16, (int) Math.ceil(top * 16.0D - 1e-6D)));
+        return Math.max(1, Math.min(MAX_TOP, (int) Math.ceil(top * 16.0D - 1e-6D)));
     }
 
     public long count(byte kind) {

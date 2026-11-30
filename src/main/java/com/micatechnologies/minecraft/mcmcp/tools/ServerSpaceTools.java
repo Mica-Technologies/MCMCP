@@ -465,16 +465,21 @@ public final class ServerSpaceTools {
             // that holds one stays walkable in game, and counted solid every floor above the first of a
             // house with guarded stairs read as unreachable (#186).
             java.util.List<net.minecraft.util.math.AxisAlignedBB> boxes = new java.util.ArrayList<>(4);
-            state.addCollisionBoxToList(world, pos, new net.minecraft.util.math.AxisAlignedBB(pos), boxes, null, false);
+            // The drawn state (a fence's connections) is worked out from the neighbours, and reading a
+            // neighbour in a chunk that is not loaded loads it: by the box's edge, the stored state.
+            state.addCollisionBoxToList(world, pos, new net.minecraft.util.math.AxisAlignedBB(pos), boxes, null,
+                !neighboursLoaded(world, pos));
             if (boxes.isEmpty()) {
                 return VoxelGrid.OPEN;
             }
             java.util.List<double[]> inCell = new java.util.ArrayList<>(boxes.size());
             for (net.minecraft.util.math.AxisAlignedBB box : boxes) {
+                // The top is kept past 1 (#228): a fence or a wall is a block and a half, and cut to one
+                // block it read as a step the walk climbed onto and over, through a closed railing line.
                 inCell.add(new double[] {
                     Math.max(0.0D, box.minX - pos.getX()), Math.max(0.0D, box.minY - pos.getY()),
                     Math.max(0.0D, box.minZ - pos.getZ()), Math.min(1.0D, box.maxX - pos.getX()),
-                    Math.min(1.0D, box.maxY - pos.getY()), Math.min(1.0D, box.maxZ - pos.getZ())});
+                    Math.min(VoxelGrid.MAX_TOP / 16.0D, box.maxY - pos.getY()), Math.min(1.0D, box.maxZ - pos.getZ())});
             }
             top[0] = VoxelGrid.topOf(inCell);
             if (top.length >= 5) {
@@ -486,6 +491,13 @@ public final class ServerSpaceTools {
         catch (RuntimeException e) {
             return VoxelGrid.SOLID;
         }
+    }
+
+    /** Whether every chunk within {@link ServerBuildTools#ACTUAL_REACH} blocks of {@code pos} is loaded. */
+    private static boolean neighboursLoaded(WorldServer world, BlockPos pos) {
+        int reach = ServerBuildTools.ACTUAL_REACH;
+        return GameJson.isLoaded(world, pos.add(-reach, 0, -reach)) && GameJson.isLoaded(world, pos.add(reach, 0, -reach))
+            && GameJson.isLoaded(world, pos.add(-reach, 0, reach)) && GameJson.isLoaded(world, pos.add(reach, 0, reach));
     }
 
     private static JsonObject described(String type, String description) {

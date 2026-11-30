@@ -111,6 +111,10 @@ public final class ServerBuildTools {
                 .bool("states", "Add each palette entry's stored block-state properties as the blockstate "
                     + "JSON names them, with 'stateToString' where an enum's toString differs. Default "
                     + "false. For a block's states without a world, see game_block_states.")
+                .bool("actualStates", "Read each cell's state as it is drawn and collides "
+                    + "(getActualState): a fence's, a wall's or a pane's connections, which are never stored and "
+                    + "read as unconnected otherwise. Cells that differ get their own palette entry, marked "
+                    + "'actual', with its properties. encoding 'json' only. Default false.")
                 .bool("includeAir", "Include air in the palette and counts. Defaults to true for "
                     + "'palette' (the index array needs it) and false for 'summary' and 'list'.")
                 .bool("load", "Load the chunks this read needs that are not loaded, and release them "
@@ -132,7 +136,13 @@ public final class ServerBuildTools {
             .serverOnly()
             .readOnly()
             .handler(context -> {
+                final boolean actualStates = context.getBoolean("actualStates", false);
                 if (ServerRegionTools.handles(context)) {
+                    if (actualStates) {
+                        return ToolResult.error("actualStates works with encoding 'json' and mode 'blocks': a "
+                            + "packed or surface read keeps one palette entry per stored state. Read the cells "
+                            + "you need the connections of with encoding 'json'. Nothing was read.");
+                    }
                     return ServerRegionTools.read(context);
                 }
                 final int x1 = context.requireInt("x");
@@ -196,6 +206,7 @@ public final class ServerBuildTools {
                         List<Integer> indices = new ArrayList<>();
                         JsonArray blockList = new JsonArray();
                         int unloaded = 0;
+                        final int[] actualSkipped = {0};
 
                         // y outermost, then z, then x: the documented ordering, and it also matches
                         // how a builder thinks about a structure — layer by layer from the bottom.
@@ -207,6 +218,7 @@ public final class ServerBuildTools {
                                     BlockPos pos = new BlockPos(x, y, z);
                                     String id;
                                     int metadata = 0;
+                                    IBlockState actual = null;
 
                                     if (!world.isBlockLoaded(pos)) {
                                         // A distinct marker, not air. Reporting an unloaded chunk as
@@ -222,16 +234,25 @@ public final class ServerBuildTools {
                                         if (metadata != 0) {
                                             id = id + ":" + metadata;
                                         }
+                                        if (actualStates) {
+                                            actual = actualOf(world, pos, state, actualSkipped);
+                                        }
                                     }
 
                                     boolean isAir = "minecraft:air".equals(id);
-                                    PaletteEntry entry = palette.get(id);
+                                    // A cell drawn differently from what is stored is its own entry (#228).
+                                    String key = actual == null ? id : id + "|" + actual;
+                                    PaletteEntry entry = palette.get(key);
                                     if (entry == null) {
                                         entry = new PaletteEntry(palette.size(), id, metadata);
-                                        if (states && !"mcmcp:unloaded".equals(id)) {
+                                        entry.actual = actual != null;
+                                        if (actual != null) {
+                                            entry.state = actual;
+                                        }
+                                        else if (states && !"mcmcp:unloaded".equals(id)) {
                                             entry.state = world.getBlockState(pos);
                                         }
-                                        palette.put(id, entry);
+                                        palette.put(key, entry);
                                     }
                                     entry.count++;
 
@@ -257,6 +278,13 @@ public final class ServerBuildTools {
                         if (unloaded > 0) {
                             json.addProperty("unloadedBlocks", unloaded);
                         }
+                        if (actualSkipped[0] > 0) {
+                            json.addProperty("actualSkipped", actualSkipped[0]);
+                            json.addProperty("actualSkippedWhy", "cells within " + ACTUAL_REACH + " blocks of a chunk "
+                                + "that is not loaded keep their stored state: working out the drawn one reads "
+                                + "the neighbours, which would load that chunk. Read with load: true, or a box "
+                                + "with a margin.");
+                        }
 
                         JsonArray paletteArray = new JsonArray();
                         for (PaletteEntry entry : palette.values()) {
@@ -267,6 +295,9 @@ public final class ServerBuildTools {
                             paletteJson.addProperty("index", entry.index);
                             paletteJson.addProperty("block", entry.id);
                             paletteJson.addProperty("count", entry.count);
+                            if (entry.actual) {
+                                paletteJson.addProperty("actual", true);
+                            }
                             if (entry.state != null) {
                                 GameJson.addStateNames(paletteJson, entry.state);
                             }
@@ -1131,6 +1162,34 @@ public final class ServerBuildTools {
         }
     }
 
+    /** How far a block's getActualState is taken to read around it: vanilla one block, CSM's railings three. */
+    static final int ACTUAL_REACH = 3;
+
+    /**
+     * The state a cell is drawn and collides with, or null when it is the stored one (#228). Only where
+     * every chunk within {@link #ACTUAL_REACH} is loaded: getActualState reads the neighbours, and a read
+     * of an unloaded chunk loads or generates it. Elsewhere it counts in {@code skipped} and stays stored.
+     */
+    @Nullable
+    static IBlockState actualOf(WorldServer world, BlockPos pos, IBlockState state, int[] skipped) {
+        for (int dx = -ACTUAL_REACH; dx <= ACTUAL_REACH; dx += 2 * ACTUAL_REACH) {
+            for (int dz = -ACTUAL_REACH; dz <= ACTUAL_REACH; dz += 2 * ACTUAL_REACH) {
+                if (!GameJson.isLoaded(world, pos.add(dx, 0, dz))) {
+                    skipped[0]++;
+                    return null;
+                }
+            }
+        }
+        try {
+            IBlockState actual = state.getActualState(world, pos);
+            return actual == state ? null : actual;
+        }
+        catch (RuntimeException e) {
+            // A mod's getActualState is third-party code: one that throws keeps its stored state.
+            return null;
+        }
+    }
+
     private static final class PaletteEntry {
 
         final int index;
@@ -1138,9 +1197,11 @@ public final class ServerBuildTools {
         final int metadata;
 
         int count;
-        /** The stored state, kept only when the read asked for states. */
+        /** The stored state, kept only when the read asked for states; the drawn one when {@link #actual}. */
         @Nullable
         IBlockState state;
+        /** Whether {@link #state} is the drawn state, which differs from the stored one (actualStates). */
+        boolean actual;
 
         PaletteEntry(int index, String id, int metadata) {
             this.index = index;

@@ -235,7 +235,8 @@ public final class SpaceChecks {
                         continue;
                     }
                     if (standable(grid, x, y, z, headroom, doorsOpen)
-                        && (!measured || stepFits(grid, cell[0], cell[1], cell[2], x, y, z, d[0], d[1], limit))
+                        && (measured ? stepFits(grid, cell[0], cell[1], cell[2], x, y, z, d[0], d[1], limit)
+                            : !overTall(grid, cell, x, y, z, step))
                         && !edgeBlocks(grid, cell[0], cell[1], cell[2], x, y, z, d[0], d[1], headroom)) {
                         seen.set(at);
                         queue.add(new int[] {x, y, z});
@@ -245,6 +246,19 @@ public final class SpaceChecks {
             }
         }
         return seen;
+    }
+
+    /**
+     * For a whole-block step: whether the move climbs onto something taller than a block (a fence, a
+     * wall) by more than the step. Whole steps count cells, so a fence beside the floor read as a rise of
+     * one and the walk went up onto the railing and down the other side (#228); in game a block and a half
+     * is past any step or jump.
+     */
+    static boolean overTall(VoxelGrid grid, int[] from, int x, int y, int z, int step) {
+        if (!grid.tall(x, y - 1, z)) {
+            return false;
+        }
+        return grid.floor(x, y, z) - grid.floor(from[0], from[1], from[2]) > step * 16 + LEVEL_SIXTEENTHS;
     }
 
     /**

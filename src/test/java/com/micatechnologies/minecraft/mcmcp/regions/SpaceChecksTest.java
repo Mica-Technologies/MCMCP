@@ -1,6 +1,7 @@
 package com.micatechnologies.minecraft.mcmcp.regions;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.gson.JsonArray;
@@ -37,6 +38,46 @@ class SpaceChecksTest {
         }
         grid.set(2, 1, 2, VoxelGrid.SOLID);
         return grid;
+    }
+
+    /** A 5 x 7 floor at y 0 with a line of blocks across it at z 3, each {@code top} sixteenths high. */
+    private static VoxelGrid railingLine(int top) {
+        VoxelGrid grid = new VoxelGrid(0, 0, 0, 4, 4, 6);
+        for (int x = 0; x <= 4; x++) {
+            for (int y = 1; y <= 4; y++) {
+                for (int z = 0; z <= 6; z++) {
+                    grid.set(x, y, z, VoxelGrid.OPEN);
+                }
+            }
+            grid.set(x, 1, 3, VoxelGrid.SOLID);
+            grid.setTop(x, 1, 3, top);
+        }
+        return grid;
+    }
+
+    @Test
+    void aFenceLineIsABlockAndAHalfThatTheWalkDoesNotClimbOver() {
+        // #228: a fare line of fence-type railings; cut to one block, the walk stepped onto it and over.
+        int[] seed = {2, 1, 1};
+        int[] probe = {2, 1, 5};
+        for (double step : new double[] {1.0D, 0.5D}) {
+            VoxelGrid fence = railingLine(24);
+            BitSet reached = SpaceChecks.walk(fence, Collections.singletonList(seed), 2, step, true);
+            assertFalse(reached.get(fence.index(probe[0], probe[1], probe[2])), "step " + step);
+            assertFalse(reached.get(fence.index(2, 2, 3)), "nor onto the railing's top, step " + step);
+        }
+        VoxelGrid block = railingLine(16);
+        BitSet overBlock = SpaceChecks.walk(block, Collections.singletonList(seed), 2, 1, true);
+        assertTrue(overBlock.get(block.index(probe[0], probe[1], probe[2])), "a one-block ledge is still a step");
+    }
+
+    @Test
+    void aFenceTopIsReachedFromLevelGroundBesideItsTop() {
+        // A full block beside the fence's top level: half a block up, as a player steps onto it in game.
+        VoxelGrid grid = railingLine(24);
+        grid.set(2, 1, 2, VoxelGrid.SOLID);
+        BitSet reached = SpaceChecks.walk(grid, Collections.singletonList(new int[] {2, 2, 2}), 2, 1, true);
+        assertTrue(reached.get(grid.index(2, 2, 3)));
     }
 
     @Test
