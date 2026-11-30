@@ -10,6 +10,7 @@ import java.util.TreeMap;
 import net.minecraft.nbt.NBTBase;
 import net.minecraft.nbt.NBTPrimitive;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NBTTagInt;
 import net.minecraft.nbt.NBTTagIntArray;
 import net.minecraft.nbt.NBTTagList;
 import net.minecraft.nbt.NBTTagLong;
@@ -33,14 +34,15 @@ import net.minecraft.util.math.BlockPos;
  *   <li>three whole-number tags in one compound whose names differ only in a final {@code x}, {@code y}
  *       and {@code z} ({@code x/y/z}, {@code linkX/linkY/linkZ}, {@code tx/ty/tz}), or the {@code x} and
  *       {@code z} of such a set with no {@code y};</li>
- *   <li>an int array of three;</li>
+ *   <li>an int array of three, or a list of three ints;</li>
  *   <li>a long that unpacks, as {@code BlockPos.toLong} packs it, to a cell.</li>
  * </ul>
  *
  * A candidate inside the source box is something that was copied, so it moves with the copy. One
  * outside it points at something that was not, and is left: the copy still refers to the original's,
- * and the report says so, since that is as likely a mistake as an intent. A long or an int array
- * outside the box is not counted at all: most longs are not positions.
+ * and the report says so, since that is as likely a mistake as an intent. A long outside the box is
+ * not counted at all: most longs are not positions. A position whose y is outside the world is not
+ * one: it is how a mod says "not linked" ({@code [0, -500, 0]}), and is neither moved nor counted.
  *
  * <p>The tile entity's own {@code x}, {@code y} and {@code z} at the root are not touched; whoever
  * places it sets them.
@@ -140,6 +142,10 @@ final class NbtPositions {
             long x = ((NBTPrimitive) tag.getTag(key)).getLong();
             long z = ((NBTPrimitive) tag.getTag(keyZ)).getLong();
             long y = hasY ? ((NBTPrimitive) tag.getTag(keyY)).getLong() : box.minY;
+            if (hasY && !inWorld(y)) {
+                // A "not linked" sentinel such as y -500 (#231): no block is there to point at.
+                continue;
+            }
             if (!inInts(x, y, z) || !(hasY ? box.contains((int) x, (int) y, (int) z) : box.containsColumn((int) x, (int) z))) {
                 Report.count(report.outside, label);
                 continue;
@@ -161,9 +167,7 @@ final class NbtPositions {
                 list(key, (NBTTagList) value, box, report);
             }
             else if (value instanceof NBTTagIntArray) {
-                if (triple(((NBTTagIntArray) value).getIntArray(), box)) {
-                    Report.count(report.moved, key + "[3]");
-                }
+                triple(((NBTTagIntArray) value).getIntArray(), box, report, key + "[3]");
             }
             else if (value instanceof NBTTagLong && !named.contains(key)) {
                 Long moved = packed(((NBTTagLong) value).getLong(), box);
@@ -176,6 +180,16 @@ final class NbtPositions {
     }
 
     private static void list(String key, NBTTagList list, QuarterTurns.Box box, Report report) {
+        if (list.tagCount() == 3 && list.getTagType() == 3) {
+            // Three ints in a list: a position kept as setTag(key, list of x, y, z) (#231).
+            int[] values = {list.getIntAt(0), list.getIntAt(1), list.getIntAt(2)};
+            if (triple(values, box, report, key + "(list of 3)")) {
+                for (int i = 0; i < 3; i++) {
+                    list.set(i, new NBTTagInt(values[i]));
+                }
+            }
+            return;
+        }
         for (int i = 0; i < list.tagCount(); i++) {
             NBTBase value = list.get(i);
             if (value instanceof NBTTagCompound) {
@@ -185,9 +199,7 @@ final class NbtPositions {
                 list(key, (NBTTagList) value, box, report);
             }
             else if (value instanceof NBTTagIntArray) {
-                if (triple(((NBTTagIntArray) value).getIntArray(), box)) {
-                    Report.count(report.moved, key + "[][3]");
-                }
+                triple(((NBTTagIntArray) value).getIntArray(), box, report, key + "[][3]");
             }
             else if (value instanceof NBTTagLong) {
                 Long moved = packed(((NBTTagLong) value).getLong(), box);
@@ -199,14 +211,37 @@ final class NbtPositions {
         }
     }
 
-    /** Moves an {@code [x, y, z]} array in place when it is a cell of the box. */
-    private static boolean triple(int[] values, QuarterTurns.Box box) {
-        if (values.length != 3 || !box.contains(values[0], values[1], values[2])) {
+    /**
+     * Moves an {@code [x, y, z]} in place when it is a cell of the box, and counts it as moved; counts it
+     * as outside when it is a place in the world that is not in the box (#231: a fire alarm pull station
+     * naming its panel two thousand blocks away was copied still pointing there, and the report said
+     * nothing). One whose y is outside the world is neither: a "not linked" sentinel such as CSM's
+     * {@code [0, -500, 0]}, or three numbers that are not a position at all.
+     *
+     * @return whether it was moved
+     */
+    static boolean triple(int[] values, QuarterTurns.Box box, Report report, String label) {
+        if (values.length != 3 || !inWorld(values[1])) {
+            return false;
+        }
+        if (!box.contains(values[0], values[1], values[2])) {
+            if (Math.abs((long) values[0]) <= MAX_HORIZONTAL && Math.abs((long) values[2]) <= MAX_HORIZONTAL) {
+                Report.count(report.outside, label);
+            }
             return false;
         }
         int[] to = box.map(values[0], values[1], values[2]);
         System.arraycopy(to, 0, values, 0, 3);
+        Report.count(report.moved, label);
         return true;
+    }
+
+    /** As far out as a block can be, as vanilla's world border. */
+    private static final long MAX_HORIZONTAL = 30_000_000L;
+
+    /** Whether a y is one a block can be at. */
+    private static boolean inWorld(long y) {
+        return y >= 0 && y <= 255;
     }
 
     /** The packed position moved, or null when {@code value} does not unpack to a cell of the box. */

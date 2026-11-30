@@ -77,6 +77,32 @@ class NbtPositionsTest {
     }
 
     @Test
+    void aPositionKeptAsThreeIntsIsReportedOutsideTheCopyByItsKeyAndMovedInsideIt() throws NBTException {
+        // A CSM fire alarm pull station's panel link (#231), as an int array and as a list of ints.
+        NBTTagCompound tag = nbt("{lp:[I;269,79,-191],near:[I;103,64,204],panel:[105,66,207],far:[2000,70,5]}");
+        NbtPositions.Report report = new NbtPositions.Report();
+        NbtPositions.move(tag, BOX, report);
+        assertArrayEquals(new int[] {269, 79, -191}, tag.getIntArray("lp"), "outside the box: left as it was");
+        assertEquals(1, (int) report.outside.get("lp[3]"));
+        assertArrayEquals(BOX.map(103, 64, 204), tag.getIntArray("near"));
+        assertEquals(1, (int) report.moved.get("near[3]"));
+        NBTTagList panel = tag.getTagList("panel", 3);
+        assertArrayEquals(BOX.map(105, 66, 207), new int[] {panel.getIntAt(0), panel.getIntAt(1), panel.getIntAt(2)});
+        assertEquals(1, (int) report.moved.get("panel(list of 3)"));
+        assertEquals(1, (int) report.outside.get("far(list of 3)"));
+    }
+
+    @Test
+    void aNotLinkedSentinelWithAYOutsideTheWorldIsNeitherMovedNorReportedOutside() throws NBTException {
+        NBTTagCompound tag = nbt("{lp:[I;0,-500,0],linkX:0,linkY:-500,linkZ:0}");
+        NbtPositions.Report report = new NbtPositions.Report();
+        NbtPositions.move(tag, BOX, report);
+        assertArrayEquals(new int[] {0, -500, 0}, tag.getIntArray("lp"));
+        assertTrue(report.outside.isEmpty(), report.outside.toString());
+        assertTrue(report.moved.isEmpty());
+    }
+
+    @Test
     void aDirectionKeptInTheTagIsReportedWhenTheCopyIsTurnedSinceNothingHereCanTurnIt() throws NBTException {
         NBTTagCompound tag = nbt("{facing:2,Rotation:\"east\",other:1}");
         NbtPositions.Report report = new NbtPositions.Report();
