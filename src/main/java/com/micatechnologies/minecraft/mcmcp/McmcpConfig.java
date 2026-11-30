@@ -98,6 +98,7 @@ public class McmcpConfig {
     // Permissions
     private static boolean allowCommands = true;
     private static boolean allowPlayerControl = true;
+    private static boolean allowRawPayloads = false;
     private static boolean allowInventoryChanges = true;
     private static boolean allowWorldEdits = false;
     private static boolean allowScreenshots = true;
@@ -603,6 +604,13 @@ public class McmcpConfig {
         allowChat = configuration.getBoolean("allowChat", CATEGORY_PERMISSIONS, true,
             "Allow sending chat messages as the player. Client endpoint only.");
 
+        allowRawPayloads = configuration.getBoolean("allowRawPayloads", CATEGORY_PERMISSIONS, false,
+            "Allow client_send_payload: send hand-made custom-payload packets on a mod's network channel "
+                + "to the server this client is on, as a modified client could, to test that mod's "
+                + "server-side checks. Client endpoint only.\n"
+                + "Off by default. A forged packet reaches whatever server the client has joined, live ones "
+                + "included; turn it on in a dev environment.");
+
         allowProcessControl = configuration.getBoolean("allowProcessControl", CATEGORY_PERMISSIONS,
             defaults.endpointProcessControl(),
             "Allow tools that end the game process: client_quit, and server_stop on the server "
@@ -819,6 +827,10 @@ public class McmcpConfig {
             name = name.substring(0, space);
         }
         return blockedCommands.contains(name.toLowerCase(java.util.Locale.ROOT));
+    }
+
+    public static boolean isAllowRawPayloads() {
+        return allowRawPayloads;
     }
 
     public static boolean isAllowPlayerControl() {
