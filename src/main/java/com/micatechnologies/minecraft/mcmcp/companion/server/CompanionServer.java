@@ -575,6 +575,19 @@ public final class CompanionServer {
             session.applyInitialize(McpProtocol.LATEST_VERSION, new JsonObject(), new JsonObject());
             session.markInitialized();
         }
+        if (McpProtocol.NOTIFICATION_CANCELLED.equals(JsonRpc.getMethod(message))) {
+            // A call still waiting for a slot is not in flight, so the dispatcher cannot find it: taken
+            // out of the queue here, and answered as cancelled, as a running one would be (#234).
+            JsonElement requestId = Json.getObjectOrEmpty(message, "params").get("requestId");
+            if (requestId != null) {
+                for (com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket ticket
+                    : peer.slots.removeWaiting(key, requestId.toString())) {
+                    peer.outbox.offer(CompanionProtocol.TYPE_MCP, CompanionHandshake.bytes(CompanionPeer.envelope(key,
+                        JsonRpc.error(requestId, JsonRpcException.REQUEST_CANCELLED,
+                            "Request cancelled while it waited for a companion call slot"))), Long.MAX_VALUE);
+                }
+            }
+        }
         if (JsonRpc.isNotification(message) || JsonRpc.isResponse(message)) {
             // In arrival order, on this thread: on the pool an 'initialized' could be overtaken by the
             // request behind it, and a 'cancelled' could wait behind the call it cancels.
@@ -661,7 +674,7 @@ public final class CompanionServer {
     }
 
     /** The most a call may ask to wait for a slot, in seconds. */
-    static final int MAX_SLOT_WAIT_SECONDS = 300;
+    static final int MAX_SLOT_WAIT_SECONDS = 100;
 
     /**
      * Gives an ordinary tool call one of its player's slots, now or when its turn comes (#234), or
@@ -680,10 +693,15 @@ public final class CompanionServer {
             McmcpConfig.getCompanionSlotWaitSeconds())));
         com.micatechnologies.minecraft.mcmcp.mcp.CallerId caller =
             com.micatechnologies.minecraft.mcmcp.mcp.CallerId.of(session, params);
+        // A companion session's id starts with the player's UUID, so a caller with no orchestrator stamp
+        // (a script on the client's own endpoint) is named by its session key instead, to be told apart.
+        String label = caller.id().startsWith("session:")
+            ? session.describeClient() + " (session " + (key.length() > 8 ? key.substring(0, 8) : key) + ")"
+            : caller.label();
         final int capacity = McmcpConfig.getCompanionMaxConcurrentCalls();
         final com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket[] self = {null};
         final com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket ticket =
-            new com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket(caller.id(), caller.label(),
+            new com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket(caller.id(), label,
                 toolName == null ? "?" : toolName, priority, System.currentTimeMillis(), waitSeconds * 1000L, () -> {
                     try {
                         pool.execute(() -> runInSlot(peer, key, message, session, handler, self[0], capacity));
@@ -693,7 +711,10 @@ public final class CompanionServer {
                     }
                 });
         self[0] = ticket;
-        ticket.refused = () -> refuse(peer, key, message, slotRefusal(peer, capacity, ticket),
+        ticket.sessionKey = key;
+        JsonElement id = JsonRpc.getId(message);
+        ticket.requestId = id == null ? null : id.toString();
+        ticket.refused =() -> refuse(peer, key, message, slotRefusal(peer, capacity, ticket),
             Json.obj("busy", slotBusy(ticket)));
         List<com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket> start =
             peer.slots.offer(ticket, capacity, System.currentTimeMillis());

@@ -120,7 +120,7 @@ player's `tools/list` shows only the tools their grants unlock.
   calls running, then to the one that has waited longest, so several agents refilling their slots
   cannot keep a slower script out. A call that arrives while others wait queues behind them. A call
   sets its priority (`high`, normal or `low`) and its own wait in its request's `_meta`:
-  `{"mcmcp/priority": "high", "mcmcp/slotWaitSeconds": 120}`. A reply that waited says how long in
+  `{"mcmcp/priority": "high", "mcmcp/slotWaitSeconds": 90}`. A reply that waited says how long in
   its result's `_meta`, as `mcmcp/slotWaitMs`. A call whose wait ends first is a tool error with
   `busy: {reason: "limit", limit: "companion.maxConcurrentCalls", retryAfterMs, waitedMs}`.
   [`server_tick_stats`](../reference/tools.md#server_tick_stats) shows who holds the slots and

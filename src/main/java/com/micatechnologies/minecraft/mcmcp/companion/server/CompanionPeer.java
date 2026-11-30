@@ -115,7 +115,9 @@ final class CompanionPeer {
             long idleSince = Long.MAX_VALUE;
             for (Map.Entry<String, McpSession> entry : sessions.entrySet()) {
                 McpSession candidate = entry.getValue();
-                if (!candidate.hasInflightRequests() && candidate.getLastActivityMillis() < idleSince) {
+                // A call waiting for a slot is not in flight yet, and its session is not idle (#234).
+                if (!candidate.hasInflightRequests() && !slots.hasWaiting(entry.getKey())
+                    && candidate.getLastActivityMillis() < idleSince) {
                     idlest = entry.getKey();
                     idleSince = candidate.getLastActivityMillis();
                 }
@@ -144,6 +146,8 @@ final class CompanionPeer {
         if (session != null) {
             session.close();
         }
+        // Its calls still waiting for a slot go with it: run later, nobody would be waiting (#234).
+        slots.removeWaiting(key, null);
     }
 
     /** Every session, with its key, for draining their notification queues. */
@@ -157,6 +161,8 @@ final class CompanionPeer {
 
     /** Closes every session, cancelling what they had running. The outbox is left to drain. */
     synchronized void closeSessions() {
+        // And what they had waiting for a slot (#234): access revoked, it must not run later.
+        slots.clearWaiting();
         for (McpSession session : sessions.values()) {
             session.close();
         }
@@ -165,6 +171,7 @@ final class CompanionPeer {
 
     /** Ends everything: running calls are cancelled, queued replies dropped. */
     synchronized void close() {
+        slots.clearWaiting();
         closeSessions();
         outbox.clear();
         principal.setClasses(Collections.emptySet());

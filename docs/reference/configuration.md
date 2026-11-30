@@ -468,13 +468,14 @@ keeps answering while long calls fill the cap.
 
 ### `slotWaitSeconds`
 
-`integer` 0–300 · default `30`
+`integer` 0–100 · default `30`
 
 How long a companion call waits for one of its player's call slots ([`maxConcurrentCalls`](#maxconcurrentcalls))
 before it is refused. `0` refuses at once. A freed slot goes to the waiting call with the highest
 priority, then to the agent or script with the fewest calls running, then to the one that waited
 longest. A call may ask for its own wait and a priority in its request's `_meta`:
-`{"mcmcp/slotWaitSeconds": 120, "mcmcp/priority": "high"}`. A reply that waited says how long in its
+`{"mcmcp/slotWaitSeconds": 90, "mcmcp/priority": "high"}` (at most 100 s, under the orchestrator's
+120 s limit for a silent call). A reply that waited says how long in its
 result's `_meta`, as `mcmcp/slotWaitMs`.
 
 ### `notifyOps`

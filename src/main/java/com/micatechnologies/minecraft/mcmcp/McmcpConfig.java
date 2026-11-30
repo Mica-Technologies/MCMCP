@@ -411,10 +411,10 @@ public class McmcpConfig {
                 + "running. Teleports, leases, releases and stops are counted apart, up to the same number, "
                 + "and so are single-position reads that load nothing (a block, a few tile entities, a "
                 + "player's state).");
-        companionSlotWaitSeconds = configuration.getInt("slotWaitSeconds", CATEGORY_COMPANION, 30, 0, 300,
+        companionSlotWaitSeconds = configuration.getInt("slotWaitSeconds", CATEGORY_COMPANION, 30, 0, 100,
             "How long a companion call waits for one of its player's call slots before it is refused "
                 + "(maxConcurrentCalls). 0 refuses at once, as before. A call may ask for its own wait, and a "
-                + "priority, in _meta: {\"mcmcp/slotWaitSeconds\": 120, \"mcmcp/priority\": \"high\"}.");
+                + "priority, in _meta: {\"mcmcp/slotWaitSeconds\": 90, \"mcmcp/priority\": \"high\"}.");
         companionNotifyOps = configuration.getBoolean("notifyOps", CATEGORY_COMPANION, true,
             "Tell online operators in chat when a player's agent changes something through the companion "
                 + "(a write, a command): at most one grey line per player every ten seconds. Every such call "

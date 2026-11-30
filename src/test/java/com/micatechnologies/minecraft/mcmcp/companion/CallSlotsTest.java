@@ -69,6 +69,31 @@ class CallSlotsTest {
     }
 
     @Test
+    void aWaitingCallThatIsCancelledOrWhoseSessionClosesNeverRunsLater() {
+        CallSlots slots = new CallSlots();
+        CallSlots.Ticket running = call("agent", CallSlots.Priority.NORMAL, 0, 30_000L);
+        slots.offer(running, 1, 0);
+        CallSlots.Ticket cancelled = call("script", CallSlots.Priority.NORMAL, 1, 30_000L);
+        cancelled.sessionKey = "s1";
+        cancelled.requestId = "7";
+        CallSlots.Ticket other = call("script", CallSlots.Priority.NORMAL, 2, 30_000L);
+        other.sessionKey = "s1";
+        other.requestId = "8";
+        CallSlots.Ticket elsewhere = call("agent", CallSlots.Priority.NORMAL, 3, 30_000L);
+        elsewhere.sessionKey = "s2";
+        slots.offer(cancelled, 1, 1);
+        slots.offer(other, 1, 2);
+        slots.offer(elsewhere, 1, 3);
+        assertTrue(slots.hasWaiting("s1"), "a session with a call waiting is not idle");
+
+        assertEquals(Collections.singletonList(cancelled), slots.removeWaiting("s1", "7"));
+        assertEquals(Collections.singletonList(other), slots.removeWaiting("s1", null), "the session closed");
+        assertFalse(slots.hasWaiting("s1"));
+        assertEquals(Collections.singletonList(elsewhere), slots.finished(running, 1, 4),
+            "the freed slot goes to what is still waiting");
+    }
+
+    @Test
     void aCallWithNoWaitIsRefusedAtOnceAndOneWhoseWaitEndsIsHandedBack() {
         CallSlots slots = new CallSlots();
         slots.offer(call("agent", CallSlots.Priority.NORMAL, 0, 0L), 1, 0);

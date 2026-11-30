@@ -62,6 +62,11 @@ public final class CallSlots {
         /** Answers the call as refused, when its wait ends without a slot. Set by whoever made it. */
         @Nullable
         public volatile Runnable refused;
+        /** The session it came on and its request id, so a cancel or a closed session can find it. */
+        @Nullable
+        public volatile String sessionKey;
+        @Nullable
+        public volatile String requestId;
 
         public Ticket(String caller, String label, String tool, Priority priority, long arrivedMillis,
                       long waitMillis, Runnable start) {
@@ -122,6 +127,33 @@ public final class CallSlots {
             }
         }
         return over;
+    }
+
+    /**
+     * The waiting calls of one session, removed: all of them, or only the request {@code requestId}.
+     * A call cancelled or whose session closed before its turn must never run later, with nobody
+     * waiting for it (#229's lesson).
+     */
+    public synchronized List<Ticket> removeWaiting(String sessionKey, @Nullable String requestId) {
+        List<Ticket> removed = new ArrayList<>();
+        for (Iterator<Ticket> it = waiting.iterator(); it.hasNext(); ) {
+            Ticket ticket = it.next();
+            if (sessionKey.equals(ticket.sessionKey) && (requestId == null || requestId.equals(ticket.requestId))) {
+                it.remove();
+                removed.add(ticket);
+            }
+        }
+        return removed;
+    }
+
+    /** Whether a session has a call waiting for a slot: it is not idle, though nothing of it runs. */
+    public synchronized boolean hasWaiting(String sessionKey) {
+        for (Ticket ticket : waiting) {
+            if (sessionKey.equals(ticket.sessionKey)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Every waiting call, removed: the player left. */
