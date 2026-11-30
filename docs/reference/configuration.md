@@ -201,6 +201,17 @@ Screen capture. Client endpoint only.
 Screenshots capture whatever is on screen, including any other window content composited into the
 game's framebuffer.
 
+### `allowRawPayloads`
+
+`boolean` · default **`false`**
+
+[`client_send_payload`](tools.md#client_send_payload): hand-made custom-payload packets on a mod's
+network channel, sent to the server the client is on, as a modified client could.
+
+Off by default because the packet reaches whatever server the client has joined, live ones included.
+Turn it on in a dev environment, to test that a mod's server refuses a forged message. Client
+endpoint only.
+
 ### `allowLogAccess`
 
 `boolean` · default `true`
@@ -446,13 +457,25 @@ naming this setting.
 
 `integer` 1–16 · default `4`
 
-Tool calls one player may have running at once, all their agents together. One more is refused
-with a tool error carrying `busy.retryAfterMs` until one of them finishes. Teleports, leases,
+Tool calls one player may have running at once, all their agents together. One more waits for a slot
+([`slotWaitSeconds`](#slotwaitseconds)), and is refused with a tool error carrying
+`busy.retryAfterMs` if none frees in time. Teleports, leases,
 releases, the emergency stop and a job's cancel or pause are counted apart, up to the same number.
 So are probes: `server_get_block`, `server_player_state`, `server_tick_stats`, `server_job_status`,
 `server_job_list`, `server_list_players`, `mcmcp_endpoint_info`, and `server_get_tile_entities` on
 at most four exact `positions`, none of them with `load: true`. A loop polling one signal therefore
 keeps answering while long calls fill the cap.
+
+### `slotWaitSeconds`
+
+`integer` 0–300 · default `30`
+
+How long a companion call waits for one of its player's call slots ([`maxConcurrentCalls`](#maxconcurrentcalls))
+before it is refused. `0` refuses at once. A freed slot goes to the waiting call with the highest
+priority, then to the agent or script with the fewest calls running, then to the one that waited
+longest. A call may ask for its own wait and a priority in its request's `_meta`:
+`{"mcmcp/slotWaitSeconds": 120, "mcmcp/priority": "high"}`. A reply that waited says how long in its
+result's `_meta`, as `mcmcp/slotWaitMs`.
 
 ### `notifyOps`
 
@@ -625,7 +648,10 @@ retryable `busy` error. When the server stops, everything still queued is droppe
 
 `boolean` · default `true`
 
-Tell operators in chat when the server's health changes: yellow when jobs are held
+Tell operators in chat when the server's health changes, while MCMCP has a call or a job going (or
+had one end within the last minute), or for a stall at any time: a server that is slow with MCMCP
+idle is not MCMCP's to report, and a "back to OK" follows only a trouble line chat was shown.
+Yellow when jobs are held
 (`throttled`), red when writes are refused (`paused`) or the server thread is stalled, green when
 it is back to OK. On a dedicated server only players who may use commands are
 told; in singleplayer, everyone. Each line has the mean tick, TPS and heap (or how long the stall
@@ -852,6 +878,7 @@ permissions {
     B:allowInventoryChanges=true
     B:allowLogAccess=true
     B:allowPlayerControl=true
+    B:allowRawPayloads=false
     B:allowProcessControl=true
     B:allowScreenshots=true
     B:allowWorldEdits=false

@@ -73,7 +73,7 @@ A player needs **both**:
 
 | Node | Unlocks | Default |
 | --- | --- | --- |
-| `mcmcp.companion.read` | `server_get_block(s)`, `server_changes_since`, `server_watch_blocks`, `server_wait_tick`, `server_get_tile_entities`, `server_count_blocks`, `server_find_blocks`, `server_nearby_entities`, `server_get_entity_nbt`, `server_world_info`, `server_list_players`, `server_player_state`, `server_player_inventory`, `server_tick_stats`, `mcmcp_endpoint_info`, `game_list_mods`, `game_health`, `game_block_states`, `server_refresh_chunks`, `server_run_test` (each step needs its own tool's class), the job tools (a job also needs the class of the tool it runs), `server_estop` | operators |
+| `mcmcp.companion.read` | `server_get_block(s)`, `server_changes_since`, `server_watch_blocks`, `server_wait_tick`, `server_get_tile_entities`, `server_count_blocks`, `server_find_blocks`, `server_find_voids`, `server_nearby_entities`, `server_get_entity_nbt`, `server_world_info`, `server_list_players`, `server_player_state`, `server_player_inventory`, `server_tick_stats`, `mcmcp_endpoint_info`, `game_list_mods`, `game_health`, `game_block_states`, `server_refresh_chunks`, `server_run_test` (each step needs its own tool's class), the job tools (a job also needs the class of the tool it runs), `server_estop` | operators |
 | `mcmcp.companion.write` | `server_set_block(s)`, `server_copy_structure`, `server_undo`, `server_relight`, `server_apply_ops`, `server_teleport_player`, `server_remove_entities`, `server_chisel_block`, `server_set_entity_nbt` | operators |
 | `mcmcp.companion.command` | `server_run_command` and `server_run_commands` as yourself, `server_tell_player` | operators |
 | `mcmcp.companion.use` | `server_use_item_on_block`, `server_use_item_on_blocks`, `server_activate_block` (as yourself, any distance; protection mods still apply) | operators |
@@ -113,9 +113,18 @@ player's `tools/list` shows only the tools their grants unlock.
   decompressed, and at most `companion.maxOpenMessages` may be partly sent at once.
 - **A broken client loses only its companion.** One that breaks either limit, or sends something
   unreadable, has its companion session dropped and logged. The player is never kicked.
-- **Calls per player are capped.** `companion.maxConcurrentCalls` (4) are allowed at once, every
-  agent of the player counted together. One more is a tool error with
-  `busy: {reason: "limit", limit: "companion.maxConcurrentCalls", retryAfterMs}`. Short calls that
+- **Calls per player are capped, and queue.** `companion.maxConcurrentCalls` (4) are allowed at once,
+  every agent of the player counted together. One more waits for a slot, up to
+  `companion.slotWaitSeconds` (30; 0 refuses at once), holding no thread while it does. A freed slot
+  goes to the waiting call with the highest priority, then to the agent or script with the fewest
+  calls running, then to the one that has waited longest, so several agents refilling their slots
+  cannot keep a slower script out. A call that arrives while others wait queues behind them. A call
+  sets its priority (`high`, normal or `low`) and its own wait in its request's `_meta`:
+  `{"mcmcp/priority": "high", "mcmcp/slotWaitSeconds": 120}`. A reply that waited says how long in
+  its result's `_meta`, as `mcmcp/slotWaitMs`. A call whose wait ends first is a tool error with
+  `busy: {reason: "limit", limit: "companion.maxConcurrentCalls", retryAfterMs, waitedMs}`.
+  [`server_tick_stats`](../reference/tools.md#server_tick_stats) shows who holds the slots and
+  who waits. Short calls that
   put something back or stop something (`server_teleport_player`, `server_player_lease`,
   `server_release_loaded`, `server_estop`, `server_job_cancel`, `server_job_pause`) are counted apart,
   with an allowance of the same size, so a full set of long calls cannot leave a player stranded

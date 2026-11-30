@@ -109,6 +109,7 @@ The `permissions` category gates whole families of tools:
 | `allowLogAccess` | on | Reading the game log |
 | `allowChat` | on | Sending chat |
 | `allowProcessControl` | on | Ending the game: `client_quit`, `server_stop` |
+| `allowRawPayloads` | **off** | `client_send_payload`: forged packets on a mod's channel to the server the client is on |
 
 Three design notes:
 

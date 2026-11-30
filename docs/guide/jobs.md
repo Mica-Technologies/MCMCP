@@ -25,6 +25,8 @@ server_job_submit {"kind": "apply_ops", "label": "Castleton block 4",
 | `test` | [`server_run_test`](../reference/tools.md#server_run_test) | Not split: one script, one run. Its status carries the `verdict`, and a cancel still restores what the script marked |
 | `build` | [`server_build`](../reference/tools.md#server_build) | Expanded to ops when submitted, then split as `apply_ops` |
 | `pregen` | [`server_pregen_chunks`](../reference/tools.md#server_pregen_chunks) | Squares of 16 × 16 chunks, rows in order. Chunks already generated are skipped, so submitting the same area again resumes an interrupted job |
+| `plan_view` | [`server_plan_view`](../reference/tools.md#server_plan_view) | Not split: one part, drawn at the server's pace with no call ceiling. The image is written to its file and the reply (`path`, legend, heights) is the status's `result` |
+| `surface` | [`server_get_blocks`](../reference/tools.md#server_get_blocks) with `mode: "surface"` | The box, in tiles, each a page. When it ends the tiles are merged into one file under `world/mcmcp-surveys/`, named by the status's `result.path` |
 
 `args` are the arguments the tool itself would take, and are checked against its schema when the job
 is submitted.
@@ -57,7 +59,9 @@ size runs at the budget's rate, a minute's worth at a time. A part refused as bu
 (chunk loads) is retried after the wait it asks for, up to eight times.
 
 **Control.** [`server_job_pause`, `server_job_resume` and `server_job_cancel`](../reference/tools.md#server_job_cancel-server_job_pause-server_job_resume)
-act on the next step. Cancelling keeps what was already written, with its undo points. Through the
+act on the next step. Cancelling keeps what was already written, with its undo points. `server_job_list` also lists the
+tool calls you have running (`calls`, ids like `call-12`), and `server_job_cancel` stops one of them
+by that id. Through the
 companion, a player sees and controls only their own jobs. Submitting a job needs the companion class
 of the tool it runs.
 

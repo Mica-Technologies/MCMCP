@@ -1,6 +1,6 @@
 # Tools
 
-124 tools ship built in. Each declares which endpoints it is available on; the registry filters both
+127 tools ship built in. Each declares which endpoints it is available on; the registry filters both
 the listing and the call path, so a tool never appears on an endpoint that cannot run it.
 
 Every tool also carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
@@ -510,7 +510,8 @@ unclickable from the side it should be clickable from.
 | `load` | boolean | Default false. Load the chunks the read needs, and release them afterwards. See [Chunk loading](#chunk-loading). |
 | `encoding` | `json` \| `packed` | Default `json`. `packed` returns the index array as one short string. |
 | `mode` | `blocks` \| `surface` | Default `blocks`. `surface` reads each column's top block. |
-| `ignore` | string array | Surface mode: blocks to see through, such as leaves or snow layers. Air always is. |
+| `ignore` | string array | Surface mode: blocks to see through, such as leaves or snow layers. Air always is. Ids, patterns (`minecraft:leaves*`, `*log*`, a bare `biomesoplenty:` for a whole mod) and presets (`@vegetation`). |
+| `actualStates` | boolean | Default false. `json` encoding, `blocks` mode only. Reads each cell's state as it is drawn. |
 
 Reads a whole cuboid in one call. **This is how to survey before building.**
 
@@ -576,7 +577,19 @@ returns the first block not in `ignore`. Pass `y: 255, toY: 0` for the whole col
 palette, packed `indices` with one entry per column (`dx + sizeX * dz`), and packed `heights`:
 the y of each top block, `-1` for a column with nothing in range, and `-2` for a column whose chunk
 isn't loaded. Up to `limits.maxSurfaceColumns` (262,144, which is 512 × 512) per call. This is the
-cheapest way to survey a district.
+cheapest way to survey a district. `ignore` takes block ids, patterns as
+[`server_find_blocks`](#server_find_blocks) reads them, and the preset `@vegetation`: leaves, logs,
+plants, crops, vines, mushroom blocks and snow layers and blocks, of every mod. A pattern that names
+no block on this server is reported, not refused, since a mod may not be installed. A district too
+wide for one call is a [`surface` job](#server_job_submit).
+
+**Drawn states.** `actualStates: true` reads each cell's state as it is drawn and collides
+(`getActualState`): a fence's, a wall's or a pane's connections, which are never stored and read as
+unconnected otherwise. A cell that differs gets its own palette entry, marked `actual: true`, with its
+properties. Working a drawn state out reads the cell's neighbours, so a cell within 3 blocks of an
+unloaded chunk keeps its stored state; `actualSkipped` counts those, with `actualSkippedWhy`. Read
+with `load: true`, or a box with a margin. A `packed` or `surface` read with `actualStates` is
+refused.
 
 #### `server_get_biomes`
 
@@ -1215,6 +1228,12 @@ block that reaches into the middle of its cell (a fence post, a pane, a slab) is
 for [`server_check_enclosure`](#server_check_enclosure) an edge-only block still closes the wall.
 `passable` is for a block that should not count at all.
 
+**Fences and walls.** A fence or a wall collides a block and a half high, so nobody steps or jumps onto
+one from the floor beside it. A whole-number `step` counts cells and used to read the floor beside a
+fence as a rise of one; it no longer climbs onto a block taller than the step and a little (the walk
+went up onto a railing and down the other side, through a closed line of them). `step: 0.5` measures
+the real height, as before.
+
 - **Furniture tops are not rooms.** Areas smaller than `minCluster` (default 6) are not listed or
   counted in `unreachedAreas`, and `smallAreas` says how many were left out. `floorY: [174]` reports
   only places at those standing heights, the floors themselves.
@@ -1255,6 +1274,10 @@ needs no player and no render distance.
   server, so a 3,700-chunk box takes several minutes.
 - The columns are sampled in slices of about 25 ms with ticks between them, however large the plan,
   and a long one reports the rows drawn every few seconds.
+
+`load: true` over more than 2,000 chunks (about five minutes at the default load rate) is refused
+before anything is loaded, with a message pointing at the `plan_view` kind of
+[`server_job_submit`](#server_job_submit), which draws any size.
 
 The PNG is also written under `mcmcp-plans/` in the game directory, and its path returned.
 
@@ -1466,10 +1489,19 @@ them. Steps that each `call` a read and `save` it, then `return` them all, bring
 Kinds `find_blocks` and `count_blocks` take those tools' box arguments over an area of any width, usually with `load: true`: the box is cut into parts 256 × 256 blocks square on the chunk grid, each loaded, read and given back in turn, and each part's result is a page with its `region`. This is where a search too wide for one call (over 512 chunks with `load: true`) goes.
 
 Starts a long write or read as a background job and returns its id at once. `kind` is `apply_ops`,
-`set_blocks`, `get_blocks`, `relight`, `test`, `pregen` or `build`. `args` are the arguments that tool takes, of any
+`set_blocks`, `get_blocks`, `relight`, `test`, `pregen`, `build`, `plan_view` or `surface`. `args` are the arguments that tool takes, of any
 size: the server splits them into ordinary calls and works through them at its own pace. A `test`
 job runs one [`server_run_test`](#server_run_test) script, and its status carries the `verdict`. A
-`pregen` job runs [`server_pregen_chunks`](#server_pregen_chunks) over an area of any size. To
+`pregen` job runs [`server_pregen_chunks`](#server_pregen_chunks) over an area of any size.
+A `plan_view` job draws a [`server_plan_view`](#server_plan_view) of any size as one part, at the
+server's pace with no call ceiling (a plan with `load: true` of some 4,000 chunks ran past the 600 s
+any one call is given); the image is written to its file, as for the tool, and the reply (`path`,
+legend, heights) is kept whole as the status's `result`. A `surface` job reads a box of any width as
+`server_get_blocks` `mode: "surface"` with the same arguments, in tiles, and when it ends writes one
+merged surface for the whole box under `world/mcmcp-surveys/` (palette, packed indices and heights,
+as one surface read returns them); the status's `result.path` names the file, with `bytes`, `origin`,
+`sizeX`, `sizeZ` and `paletteEntries`. The tiles stay readable as pages. A `surface` job takes a box
+(`x`, `z`, `toX`, `toZ`, and `y`, `toY` to bound its height) like `find_blocks`. To
 resume one that was interrupted, submit it again: chunks already generated are skipped. See
 [Background jobs](../guide/jobs.md) for how parts are split, paced and retried.
 
@@ -1512,11 +1544,19 @@ A job's `state` (`queued`, `running`, `paused`, `done`, `failed`, `cancelled` or
 Your jobs, or every job on the endpoint, each as `server_job_status` describes it without its lists.
 `estop` is present while the server is emergency-stopped.
 
+`calls` lists your tool calls still running on the server, each with an id (`call-N`), its tool, how
+long it has run and its progress. A companion player sees only their own agents' calls; the endpoint
+itself sees all. A call's temporary chunk hold in [`server_keep_loaded`](#server_keep_loaded)'s list
+names it, as `server_plan_view (call-57)`, so a hold can be traced to its call.
+
 #### `server_job_cancel`, `server_job_pause`, `server_job_resume`
 
 :material-cog: Idempotent · `id` required
 
-Act on the job's next step. A cancelled job keeps what it already wrote, with its undo points. A
+Act on the job's next step. `server_job_cancel` also takes a `call-N` id from `server_job_list`: it
+asks that running call to stop at its next step, as a client's `notifications/cancelled` would, and
+the call's temporary hold goes as it ends. This is for a call a client moved to the background and
+then dropped, which went on loading chunks. A cancelled job keeps what it already wrote, with its undo points. A
 job paused by an operator is resumed only by an operator (`/mcmcp jobs resume`). Cancel and pause also
 work during an emergency stop; resume does not.
 
@@ -1605,6 +1645,36 @@ Searching *for* air itself is refused: both shapes skip it, so use
 `["csm:toilet_*", "csm:urinal_*", "csm:toilet_partition_*"]`. An unregistered exact id is an error,
 never an empty result and never a search for air — see [Block ids](#block-ids). A namespace or
 pattern may match nothing.
+
+#### `server_find_voids`
+
+:material-eye: Read-only · `x`, `y`, `z`, `toX`, `toY`, `toZ` required · optional `groundRule`, `see`, `natural`, `minCells`, `maxBodies`, `classify`, `fillPlan`, `dimension`, `load`
+
+Finds the air and liquid buried under the ground of a box: caves and pockets under terrain, as
+connected bodies, largest first. It reads the box on the server and answers with the bodies, where
+finding the same pockets from the client meant pulling every cell of every tile across the wire.
+Set `y` below the deepest void you want found and `toY` above the highest ground.
+
+- **Ground.** A column's ground is the top of its highest run of `groundRule` solid blocks (default
+  3), looking through air, liquid and the `see` blocks, so a canopy or a pond is not ground. `see`
+  (default `["@vegetation"]`) takes ids, patterns and presets as `ignore` does in
+  [`server_get_blocks`](#server_get_blocks) surface mode.
+- **Bodies.** Buried air, liquid and see-through cells joined face to face are one body. Each has
+  `cells`, `liquidCells`, `box`, `thinnestCover` (blocks of ground over its shallowest point; 1 is
+  right under the top block), `touchesOpenAir` (a cave mouth rather than a sealed pocket),
+  `touchesBoxEdge` (it may go on past the box) and `touchesUnloaded`. Up to `maxBodies` (default 50,
+  at most 500) are listed, those of at least `minCells`; smaller ones are only counted.
+- **`classify`** adds the non-natural blocks each body touches, which is how a build's basement
+  shows among the caves. Stone, dirt, grass, gravel, sand, clay, ores, ice, snow and the like are
+  natural; `natural` adds more.
+- **`fillPlan`** adds each listed body's cells as boxes, `[x0, y0, z0, x1, y1, z1]`, at most 256 a
+  body, to fill with [`server_apply_ops`](#server_apply_ops) (dry run first, which leaves an undo
+  point) or [`server_set_blocks`](#server_set_blocks). The tool itself writes nothing.
+- **Size.** At most `limits.maxPackedReadCells` cells a call: search a large area in tiles of whole
+  columns, and a void at a tile's edge says `touchesBoxEdge`. It never touches an unloaded chunk;
+  with `load: true` the chunks are held a piece at a time.
+
+Through the companion, it is a read tool.
 
 #### `server_nearby_entities`
 
@@ -1758,6 +1828,11 @@ its machines is fast because it does nothing.
 `server_world_info` reports only a mean over 100 ticks, which cannot tell a server that is uniformly
 slow from one that hitches once a minute. A high mean is steady load; a low median with a high max
 is a hitch. Measure before and after a change to see what it cost.
+
+On a server with the [companion](../guide/companion.md) on, a `companion` block lists each connected
+player's call slots: `runningCalls`, `waitingCalls` and `callSlots`, with who holds a slot and who
+waits for one (`caller`, `tool`, `runningSeconds` or `waitingSeconds`, and `priority` when it is not
+normal). A companion caller sees their own player's; the endpoint itself sees every player's.
 
 #### `server_profile_ticking`
 
@@ -2106,7 +2181,10 @@ whole numbers named alike but for a final `x`, `y`, `z` (`x/y/z` in a nested tag
 an `x` and `z` pair with no `y`), an int array of three, or a packed position. So a copied thermostat
 runs the copied rooftop unit, not the original's. `nbt.moved` counts them by key shape. A position
 that points *outside* the box is left as it was and counted under `nbt.outside`: the copy still
-refers to the original's.
+refers to the original's. An outside position is counted by its key, `"lp[3]: 15"` for an int array or
+a list of three ints named `lp`, so a copied fire-alarm station still linked to another building's
+panel shows in a dry run. A position whose y is outside 0-255 is not one (a mod's "not linked"
+sentinel such as `[0, -500, 0]`): it is neither moved nor counted.
 
 **What is not turned, and how the reply says so.**
 
@@ -2248,7 +2326,14 @@ restored afterwards. The reply has:
 - the block on the clicked face after (where a placement lands);
 - the item left in hand;
 - `changed`, which says whether anything happened. Vanilla answers `pass` for some clicks that
-  did act, so don't rely on `result` for that.
+  did act, so don't rely on `result` for that;
+- `messages`: what the player was sent during the click, in the order it was sent, each
+  `{type, text}` with `type` `chat`, `system` or `actionbar` (still delivered to the player). A
+  mod that refuses a click says so here, where a bare `result` reads as success. A long list is cut
+  and `messagesDropped` counts the rest;
+- `placed`: the block the click put on the clicked face, or into the clicked cell itself when that
+  was air or grass, where there was air or another replaceable block before it; `placedAt` says
+  which cell. A wrong item that places a block instead of acting on the one clicked shows here.
 
 `hitX`, `hitY` and `hitZ` say where on the block the click lands, each from 0 to 1 across it: `hitX`
 west to east, `hitY` bottom to top, `hitZ` north to south. The default is the centre of the clicked
@@ -2293,6 +2378,14 @@ use's `result` and `changed`. A use outside the build limit, spawn protection or
 `beside` it on the clicked face (where a placement lands), and with
 `readBackKeys` the named tile-entity fields. `lentAfter` gives each lent stack's count at the end.
 `stopOnError` stops at the first failed or refused use. One undo point covers the call.
+
+Each use's result carries `messages` and `placed` as for
+[`server_use_item_on_block`](#server_use_item_on_block). Two more ways to stop a run that is going
+wrong: `expect: "no_place"` stops at the first use that puts a block on its clicked face (for a
+linking tool that should place nothing), and `stopOnMessage`, a list of plain texts, stops at the first
+use whose messages contain one of them, ignoring case. `stopReason` says which use stopped the call
+and why. With `stopOnMessage` the uses run one to a task, since a use's messages are known only once
+its task has finished.
 
 **Unloaded chunks.** `load: true` holds each clicked block's chunk and the chunk its clicked face
 opens onto, where the item places. A use whose chunk is not loaded when its turn comes is refused by
@@ -2363,7 +2456,9 @@ which from hundreds of blocks away hits something else. `changed` still says whe
 open container changed; a button's press often changes neither. `server_use_item_on_block` gives the
 same `why` for an item use that came back `pass` or `fail`.
 
-[`server_use_item_on_block`](#server_use_item_on_block) refuses an empty slot and points here.
+The reply has `messages`, what the player was told during the click, as for
+[`server_use_item_on_block`](#server_use_item_on_block), which
+refuses an empty slot and points here.
 
 **What happens a tick later.** `settleTicks` (up to 200; this tool and `server_use_item_on_block`)
 keeps the block's chunk held, and so ticking, for that many ticks after the click. It then reads the
@@ -2525,7 +2620,7 @@ Requires `permissions.allowChat` · `player`, `message` required
 
 #### `server_run_commands`
 
-:material-alert: Destructive · `commands` required · optional `asPlayer`, `leaseToken`, `at`, `stopOnError`, `allResults`, `maxOutputLines`, `load`, `loadBoxes`, `loadMargin`, `profile`
+:material-alert: Destructive · `commands` required · optional `asPlayer`, `leaseToken`, `at`, `stopOnError`, `allResults`, `maxOutputLines`, `filter`, `load`, `loadBoxes`, `loadMargin`, `profile`
 
 Runs up to 10,000 commands in order in one call, with nothing sent to chat in between. It replaces
 scripts that teleport a player around a region and send commands through chat in groups. The
@@ -2539,9 +2634,15 @@ result:
 - **Results.** `results` lists the commands that failed, or all of them with `allResults`. A
   command a mod cancelled is a failure with `cancelled: true`, and the top level counts them in
   `cancelled` (see [`server_run_command`](#server_run_command)).
-- **Output.** Each listed command keeps its first `maxOutputLines` lines (default 20, up to 500);
-  one with more carries `outputTruncated`, the number dropped, so a cut report never reads as a
-  command that stopped partway.
+- **Output.** Each listed command keeps its first `maxOutputLines` lines (default 20, up to 5,000),
+  and the call keeps 1 MB of output in all; one with more carries `outputTruncated`, the number
+  dropped, so a cut report never reads as a command that stopped partway. A `maxOutputLines` past
+  5,000 is cut there, and a `warning` says so; so does a call that runs out of the 1 MB
+  (`outputBudgetCut` counts the lines dropped).
+- **`filter`** is a list of plain texts, not patterns. Only the output lines containing one of them
+  (ignoring case) are kept, before `maxOutputLines` is applied, and `outputFiltered` counts the
+  rest. Use it to read back one kind of line from a command that prints a great many. Every line is
+  still read for "unloaded", whatever the filter keeps.
 - **Blocked commands.** A command on `permissions.blockedCommands` refuses the whole call before
   anything runs.
 - **Undo.** `/fill` and `/clone` leave one undo point for the call.
@@ -2575,8 +2676,9 @@ result:
   chunk: with the default its doorways there answered `doors.landing_unloaded` while the install
   still succeeded. A margin of the cab's size covers it.
 - **Unloaded replies.** Every reply is read: a command that says something was "unloaded" or "not
-  loaded" (`landing_unloaded` included) is listed with `saysUnloaded: true` even if it succeeded, and
-  the top-level `warning` says how many did, how many of those still counted as succeeded, and quotes
+  loaded" (`landing_unloaded` included) is listed with `saysUnloaded: true` even if it succeeded. A JSON key that
+  names the word and holds nothing (`"skippedUnloaded":[]`, `"chunksUnloaded":0`, false, null or
+  an empty string) is a summary saying none were, and does not count. The top-level `warning` says how many did, how many of those still counted as succeeded, and quotes
   the first three such lines, so a silent partial install shows without reading every output.
 - **Profiling.** `profile` times each command and samples the server thread while they run, to find
   the command behind a slow tick. See [Profiling a command](#profiling-a-command).
@@ -2881,6 +2983,26 @@ skipping.
     Vanilla kicks a player who is not an operator for sending more than about one message a tick,
     sustained. Operators are exempt. For anyone else, set `delay_ms`.
 
+#### `client_send_payload`
+
+:material-alert: Destructive · Requires `permissions.allowRawPayloads` (off by default) · `channel` required · optional `base64`, `hex`, `listenMs`
+
+Sends one custom-payload packet on a mod's network channel to the server this client is on, with
+exactly the bytes given, as a modified client could. A mod's server-side checks on what clients send
+(op level, an index in range, a truncated message) never fire through its own GUI, which sends only
+good messages; this tests that the server refuses a forged one. For a `SimpleNetworkWrapper` channel
+the first byte is the message's discriminator.
+
+The channel must be registered on this client, under the name the mod gave it. The payload is
+`base64` or `hex` (spaces allowed), at most 32,767 bytes, since a larger one disconnects the player.
+With no bytes the tool only listens. It then listens for `listenMs` (default 1,000, at most 10,000) for
+payloads the server sends back on that channel and returns them as `received`, each with its `bytes`,
+`base64` and `discriminator`; the reply says `sentBytes` and `listenedMs`, and at most 64 KB of replies
+are kept (`receivedDropped` counts the rest). Replies are passed on untouched.
+
+The packet reaches whatever server the client has joined, live ones included, so
+`permissions.allowRawPayloads` is off by default: turn it on in a dev environment.
+
 #### `client_command_block_run`
 
 :material-alert: Destructive · Requires `permissions.allowCommands` · `command` required · optional
@@ -3024,6 +3146,10 @@ Movement, `jump`, `sneak` and `sprint` go down one tick before any action key an
 releases. Minecraft handles clicks before it updates the player, so pressed in the same tick, sneak +
 use would right-click as a player who is not sneaking yet and open the chest it was meant to place
 against.
+
+Each press of a binding or a named key also posts Forge's `KeyInputEvent`, with
+`Keyboard.getEventKey()` set to its key, as a real press does, so a mod that opens its screen from that
+event opens it. The reply says `keyInputEvent: true`.
 
 Arbitrary key codes are not accepted for a normal hold. They are meaningless to a model, and could hit
 any key another mod has bound.
@@ -3466,6 +3592,25 @@ chat packet carries.
 Returns text only, opening with `# N of M buffered line(s)`, then which lines they are
 (`: the newest, oldest first`, or `: the newest of K matching, oldest first` under a filter). There is no structured form, for the
 reason given under [`game_read_log`](#game_read_log).
+
+#### `client_sounds`
+
+:material-eye: Read-only · optional `filter`, `recentSeconds`, `waitFor`, `timeoutMs`
+
+The sounds this client is playing now and what happened to sounds recently: `requested` (the game was
+asked to play it, even when muted), `started` and `stopped`. Each has its sound id, category, volume,
+pitch, position, whether it repeats and its class. It is how a muted client's sounds are checked:
+at `sound_master` 0 nothing is played, so vanilla and Forge sounds show only as requested, and the reply
+says so in `note`. Immersive Vehicles plays its sounds on OpenAL itself; they are read from it and show
+as playing either way (`immersiveVehicles` says whether that was possible). Other mods that drive
+OpenAL themselves are not seen.
+
+- `filter` keeps only sounds whose id contains the text, ignoring case.
+- `recentSeconds` (default 30, at most 600) is how far back events are listed, the newest 100 at
+  most (`recentDropped`).
+- `waitFor` blocks until a sound whose id contains that text is requested or starts, up to
+  `timeoutMs` (default 10,000, at most 60,000); `conditionMet` says whether it came.
+- `masterVolume` is in every reply.
 
 #### `client_runtime_info`
 
@@ -3957,6 +4102,10 @@ a boolean as its value, a number as `[value, min, max]`.
 Volumes are `sound_<category>`, 0 to 1: `master`, `music`, `record`, `weather`, `block`, `hostile`,
 `neutral`, `player`, `ambient`, `voice`. Everything else uses the game's option names in lower case
 (`fov`, `gamma`, `render_distance`, `framerate_limit`, `auto_jump`, ...).
+
+`language` is a locale code such as `de_de`. It switches the game's language as the Language screen
+does: the setting, the language manager and a reload of the language files only, not every resource,
+so it is quick. An unknown code is refused with nothing changed.
 
 Options the game only cycles through take an index or a label, and are listed as
 `[index, label, [labels]]`: `gui_scale` (`auto`, `small`, `normal`, `large`), `attack_indicator`
