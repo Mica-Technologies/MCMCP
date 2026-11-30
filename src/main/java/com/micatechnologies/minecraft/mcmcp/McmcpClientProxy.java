@@ -71,6 +71,7 @@ public class McmcpClientProxy implements McmcpProxy {
         ClientGuiTools.register();
         ClientOptionsTools.register();
         com.micatechnologies.minecraft.mcmcp.client.tools.ClientPayloadTools.register();
+        com.micatechnologies.minecraft.mcmcp.client.tools.ClientSoundTools.register();
         ClientTooltipTools.register();
         ClientMarkTools.register();
         ClientSyncTools.register();
