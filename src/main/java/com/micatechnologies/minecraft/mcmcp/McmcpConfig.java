@@ -135,6 +135,7 @@ public class McmcpConfig {
     private static int companionMaxQueuedMb = 32;
     private static int companionMaxSessionsPerPlayer = 4;
     private static int companionMaxConcurrentCalls = 4;
+    private static int companionSlotWaitSeconds = 30;
     private static boolean companionNotifyOps = true;
     private static String companionNotifyMode = "chat";
 
@@ -405,9 +406,15 @@ public class McmcpConfig {
 
         companionMaxConcurrentCalls = configuration.getInt("maxConcurrentCalls", CATEGORY_COMPANION, 4, 1, 16,
             "Tool calls one player may have running through the companion at once, all their agents "
-                + "together. A call past it is refused with a tool error until one finishes. Teleports, "
-                + "leases, releases and stops are counted apart, up to the same number, and so are "
-                + "single-position reads that load nothing (a block, a few tile entities, a player's state).");
+                + "together. A call past it waits for a slot (slotWaitSeconds), and a freed slot goes to the "
+                + "waiting call with the highest priority, then to the agent or script with the fewest calls "
+                + "running. Teleports, leases, releases and stops are counted apart, up to the same number, "
+                + "and so are single-position reads that load nothing (a block, a few tile entities, a "
+                + "player's state).");
+        companionSlotWaitSeconds = configuration.getInt("slotWaitSeconds", CATEGORY_COMPANION, 30, 0, 300,
+            "How long a companion call waits for one of its player's call slots before it is refused "
+                + "(maxConcurrentCalls). 0 refuses at once, as before. A call may ask for its own wait, and a "
+                + "priority, in _meta: {\"mcmcp/slotWaitSeconds\": 120, \"mcmcp/priority\": \"high\"}.");
         companionNotifyOps = configuration.getBoolean("notifyOps", CATEGORY_COMPANION, true,
             "Tell online operators in chat when a player's agent changes something through the companion "
                 + "(a write, a command): at most one grey line per player every ten seconds. Every such call "
@@ -977,6 +984,10 @@ public class McmcpConfig {
 
     public static int getCompanionMaxSessionsPerPlayer() {
         return companionMaxSessionsPerPlayer;
+    }
+
+    public static int getCompanionSlotWaitSeconds() {
+        return companionSlotWaitSeconds;
     }
 
     public static int getCompanionMaxConcurrentCalls() {

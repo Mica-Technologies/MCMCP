@@ -109,6 +109,29 @@ public final class CompanionServer {
      */
     private static volatile ExecutorService probers;
 
+    /** Ends companion calls' waits for a slot. */
+    @Nullable
+    private static volatile java.util.concurrent.ScheduledExecutorService slotTimer;
+
+    /** Refuses every call whose wait for one of its player's slots is over. Slot timer thread. */
+    private static void expireSlots() {
+        try {
+            long now = System.currentTimeMillis();
+            for (CompanionPeer peer : PEERS.values()) {
+                for (com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket ticket : peer.slots.expire(now)) {
+                    Runnable refused = ticket.refused;
+                    if (refused != null) {
+                        refused.run();
+                    }
+                }
+            }
+        }
+        catch (RuntimeException e) {
+            // A scheduled task that throws is never run again: keep the timer alive.
+            Mcmcp.LOGGER.debug("MCMCP companion slot timer", e);
+        }
+    }
+
     private static final Map<UUID, CompanionPeer> PEERS = new ConcurrentHashMap<>();
 
     private static int ticks;
@@ -195,6 +218,14 @@ public final class CompanionServer {
             thread.setDaemon(true);
             return thread;
         });
+        // Refuses calls whose wait for a slot is over (#234).
+        java.util.concurrent.ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "MCMCP-companion-slots");
+            thread.setDaemon(true);
+            return thread;
+        });
+        timer.scheduleAtFixedRate(CompanionServer::expireSlots, 250L, 250L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        slotTimer = timer;
         resolveAllowlist(server);
     }
 
@@ -207,6 +238,11 @@ public final class CompanionServer {
         ExecutorService pool = workers;
         ExecutorService waiting = waiters;
         ExecutorService probing = probers;
+        java.util.concurrent.ScheduledExecutorService timer = slotTimer;
+        slotTimer = null;
+        if (timer != null) {
+            timer.shutdownNow();
+        }
         workers = null;
         waiters = null;
         probers = null;
@@ -353,6 +389,8 @@ public final class CompanionServer {
     public static void drop(UUID playerId) {
         CompanionPeer peer = PEERS.remove(playerId);
         if (peer != null) {
+            // Nobody is left to answer: their waiting calls are dropped with the connection.
+            peer.slots.clearWaiting();
             peer.close();
         }
     }
@@ -371,7 +409,10 @@ public final class CompanionServer {
             entry.addProperty("player", peer.playerName);
             entry.add("classes", Json.arrayOfStrings(peer.principal.getClasses()));
             entry.addProperty("sessions", peer.sessions().size());
-            entry.addProperty("runningCalls", peer.runningCalls.get());
+            entry.addProperty("runningCalls", peer.slots.runningCount());
+            entry.addProperty("waitingCalls", peer.slots.waitingCount());
+            // Who holds the call slots and who waits for one (#234).
+            entry.add("callSlots", peer.slots.toJson(System.currentTimeMillis()));
             entry.addProperty("queuedBytes", peer.outbox.queuedBytes());
             peers.add(entry);
         }
@@ -573,9 +614,14 @@ public final class CompanionServer {
                 pool = probing;
             }
         }
+        final boolean control = toolCall && CompanionPolicy.isControlCall(toolName);
+        if (toolCall && !wait && !control && !probe) {
+            // The player's ordinary call slots, shared fairly between their agents and scripts (#234).
+            admitToSlot(peer, key, message, session, toolName, pool);
+            return;
+        }
         final java.util.concurrent.atomic.AtomicInteger running = wait ? peer.runningWaits
-            : toolCall && CompanionPolicy.isControlCall(toolName) ? peer.runningControlCalls
-            : probe ? peer.runningProbeCalls : peer.runningCalls;
+            : control ? peer.runningControlCalls : peer.runningProbeCalls;
         if (toolCall && !wait && running.incrementAndGet() > McmcpConfig.getCompanionMaxConcurrentCalls()) {
             running.decrementAndGet();
             // Said as busy with a wait, like every other refusal that passes on its own: as bare text
@@ -612,6 +658,103 @@ public final class CompanionServer {
                 running.decrementAndGet();
             }
         }
+    }
+
+    /** The most a call may ask to wait for a slot, in seconds. */
+    static final int MAX_SLOT_WAIT_SECONDS = 300;
+
+    /**
+     * Gives an ordinary tool call one of its player's slots, now or when its turn comes (#234), or
+     * refuses it when its wait ends first. Its priority and wait come from {@code _meta}
+     * ({@code "mcmcp/priority"}, {@code "mcmcp/slotWaitSeconds"}), its caller from the call as a hold's.
+     */
+    private static void admitToSlot(final CompanionPeer peer, final String key, final JsonObject message,
+                                    final McpSession session, final String toolName, final ExecutorService pool) {
+        final McpDispatcher handler = dispatcher;
+        JsonObject params = Json.getObjectOrEmpty(message, "params");
+        JsonObject meta = Json.getObjectOrEmpty(params, "_meta");
+        com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Priority priority =
+            com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Priority.parse(
+                Json.getString(meta, "mcmcp/priority", null));
+        int waitSeconds = Math.max(0, Math.min(MAX_SLOT_WAIT_SECONDS, Json.getInt(meta, "mcmcp/slotWaitSeconds",
+            McmcpConfig.getCompanionSlotWaitSeconds())));
+        com.micatechnologies.minecraft.mcmcp.mcp.CallerId caller =
+            com.micatechnologies.minecraft.mcmcp.mcp.CallerId.of(session, params);
+        final int capacity = McmcpConfig.getCompanionMaxConcurrentCalls();
+        final com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket[] self = {null};
+        final com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket ticket =
+            new com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket(caller.id(), caller.label(),
+                toolName == null ? "?" : toolName, priority, System.currentTimeMillis(), waitSeconds * 1000L, () -> {
+                    try {
+                        pool.execute(() -> runInSlot(peer, key, message, session, handler, self[0], capacity));
+                    }
+                    catch (RejectedExecutionException e) {
+                        startAll(peer.slots.finished(self[0], capacity, System.currentTimeMillis()));
+                    }
+                });
+        self[0] = ticket;
+        ticket.refused = () -> refuse(peer, key, message, slotRefusal(peer, capacity, ticket),
+            Json.obj("busy", slotBusy(ticket)));
+        List<com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket> start =
+            peer.slots.offer(ticket, capacity, System.currentTimeMillis());
+        startAll(start);
+        if (!start.contains(ticket) && !peer.slots.isWaiting(ticket)) {
+            ticket.refused.run();
+        }
+    }
+
+    private static void startAll(List<com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket> tickets) {
+        for (com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket ticket : tickets) {
+            ticket.start.run();
+        }
+    }
+
+    /** Worker thread: one slotted call, its slot handed on when it ends. */
+    private static void runInSlot(CompanionPeer peer, String key, JsonObject message, McpSession session,
+                                  McpDispatcher handler,
+                                  com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket ticket,
+                                  int capacity) {
+        try {
+            JsonObject response = handler.dispatch(session, message);
+            if (response != null) {
+                long waited = ticket.waitedMillis(System.currentTimeMillis());
+                JsonObject result = Json.getObject(response, "result");
+                if (result != null && waited >= 50L) {
+                    // How long it waited for its slot, where any MCP client keeps a result's extras.
+                    JsonObject resultMeta = Json.getObject(result, "_meta");
+                    if (resultMeta == null) {
+                        resultMeta = new JsonObject();
+                        result.add("_meta", resultMeta);
+                    }
+                    resultMeta.addProperty("mcmcp/slotWaitMs", waited);
+                }
+                reply(peer, key, response, session);
+                audit(peer, message, response);
+            }
+        }
+        finally {
+            startAll(peer.slots.finished(ticket, capacity, System.currentTimeMillis()));
+        }
+    }
+
+    private static JsonObject slotBusy(com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket ticket) {
+        JsonObject busy = new JsonObject();
+        busy.addProperty("reason", "limit");
+        busy.addProperty("limit", CompanionPolicy.LIMIT_CONCURRENT_CALLS);
+        busy.addProperty("retryAfterMs", 1000);
+        busy.addProperty("waitedMs", ticket.waitedMillis(System.currentTimeMillis()));
+        return busy;
+    }
+
+    private static String slotRefusal(CompanionPeer peer, int capacity,
+                                      com.micatechnologies.minecraft.mcmcp.companion.CallSlots.Ticket ticket) {
+        long waited = ticket.waitedMillis(System.currentTimeMillis());
+        return "All " + capacity + " of your companion call slots on this server (companion.maxConcurrentCalls) "
+            + "are in use, every agent and script of yours counted together"
+            + (waited >= 1000L ? ", and none came free in the " + waited / 1000L + " s this call waited" : "")
+            + ". Nothing was done; retry after busy.retryAfterMs. A call waits its turn for up to "
+            + "companion.slotWaitSeconds, or its own _meta {\"mcmcp/slotWaitSeconds\": n}; {\"mcmcp/priority\": "
+            + "\"high\"} gives it the next free slot. server_tick_stats lists who holds them.";
     }
 
     private static void onBye(CompanionPeer peer, byte[] bytes) {

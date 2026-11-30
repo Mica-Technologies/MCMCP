@@ -772,6 +772,19 @@ public final class PerformanceTools {
                     : null;
                 json.add("chunkGovernor", context.onGameThread(
                     () -> com.micatechnologies.minecraft.mcmcp.chunkload.ChunkLoadGovernor.status(onlyCaller)));
+                // Who holds the companion call slots and who waits for one (#234): a companion caller sees
+                // their own player's, the endpoint every player's.
+                JsonArray companionPlayers = new JsonArray();
+                for (com.google.gson.JsonElement player : com.micatechnologies.minecraft.mcmcp.companion.server
+                    .CompanionServer.status().getAsJsonArray("players")) {
+                    if (!context.getPrincipal().isCompanion() || context.getPrincipal().getPlayerName()
+                        .equals(player.getAsJsonObject().get("player").getAsString())) {
+                        companionPlayers.add(player);
+                    }
+                }
+                if (companionPlayers.size() > 0) {
+                    json.add("companion", companionPlayers);
+                }
                 return ToolResult.structured(json);
             })
             .build());

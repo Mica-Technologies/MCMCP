@@ -34,8 +34,9 @@ final class CompanionPeer {
 
     final CompanionOutbox outbox = new CompanionOutbox(CompanionProtocol.S2C_FRAME);
 
-    /** Tool calls running now, against {@code companion.maxConcurrentCalls}. */
-    final AtomicInteger runningCalls = new AtomicInteger();
+    /** Tool calls running and waiting, against {@code companion.maxConcurrentCalls}, shared fairly (#234). */
+    final com.micatechnologies.minecraft.mcmcp.companion.CallSlots slots =
+        new com.micatechnologies.minecraft.mcmcp.companion.CallSlots();
 
     /** Control calls running now ({@code CompanionPolicy.isControlCall}), against the same number. */
     final AtomicInteger runningControlCalls = new AtomicInteger();
