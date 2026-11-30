@@ -43,6 +43,32 @@ public final class HealthAlerts {
     public synchronized void reset() {
         lastSent.clear();
         announced = ServerLoad.Level.OK;
+        chattedTrouble = false;
+    }
+
+    /** Whether a trouble line went to chat and its "back to OK" has not yet. */
+    private boolean chattedTrouble;
+
+    /**
+     * Whether an announcement goes to operators' chat as well as to MCP sessions (#222).
+     *
+     * <p>A busy server that MCMCP has nothing running on is the players' and the mods' business, and a
+     * line about it every interval was noise to the people on it. So trouble is said in chat only while
+     * MCMCP has something going ({@code mcmcpActive}), except a stall, which is worth saying whoever
+     * caused it; and "back to OK" only after a trouble line that chat was shown. MCP sessions are told
+     * every change either way.
+     */
+    public synchronized boolean toChat(ServerLoad.Level level, boolean mcmcpActive) {
+        if (level == ServerLoad.Level.OK) {
+            boolean show = chattedTrouble;
+            chattedTrouble = false;
+            return show;
+        }
+        if (level == ServerLoad.Level.STALLED || mcmcpActive) {
+            chattedTrouble = true;
+            return true;
+        }
+        return false;
     }
 
     /**

@@ -13,6 +13,19 @@ class HealthAlertsTest {
     private static final long MINUTE = 60_000L;
 
     @Test
+    void chatHearsOfTroubleOnlyWhileMcmcpHasSomethingGoingAndOfAStallAlways() {
+        HealthAlerts alerts = new HealthAlerts();
+        assertFalse(alerts.toChat(ServerLoad.Level.THROTTLED, false), "a slow server MCMCP is not using");
+        assertFalse(alerts.toChat(ServerLoad.Level.PAUSED, false));
+        assertFalse(alerts.toChat(ServerLoad.Level.OK, false), "no recovery line for trouble chat never heard of");
+        assertTrue(alerts.toChat(ServerLoad.Level.STALLED, false), "a stall is worth saying whoever caused it");
+        assertTrue(alerts.toChat(ServerLoad.Level.OK, false), "and its recovery, even once MCMCP is idle");
+        assertFalse(alerts.toChat(ServerLoad.Level.OK, true), "said once");
+        assertTrue(alerts.toChat(ServerLoad.Level.PAUSED, true));
+        assertTrue(alerts.toChat(ServerLoad.Level.OK, false));
+    }
+
+    @Test
     void nothingIsSaidWhileTheServerStaysHealthy() {
         HealthAlerts alerts = new HealthAlerts();
         assertNull(alerts.poll(ServerLoad.Level.OK, 0L, MINUTE));

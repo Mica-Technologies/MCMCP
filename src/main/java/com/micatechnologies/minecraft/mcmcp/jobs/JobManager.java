@@ -259,7 +259,29 @@ public final class JobManager {
     // Running
     // ------------------------------------------------------------------
 
+    /** Job runners at work now. Read without a lock, by the health notices on the watchdog's thread. */
+    private static final java.util.concurrent.atomic.AtomicInteger BUSY_RUNNERS = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** {@link System#currentTimeMillis()} when a job runner last stopped, or 0. */
+    private static volatile long lastRunnerEndedMillis;
+
+    /** Whether a job is running now, or stopped within {@code withinMillis}. Never blocks. */
+    public static boolean recentlyActive(long nowMillis, long withinMillis) {
+        return BUSY_RUNNERS.get() > 0 || nowMillis - lastRunnerEndedMillis < withinMillis;
+    }
+
     private static void run(Job job, McpTool tool, McpSession session, GameThreadBridge gameThread, long timeout) {
+        BUSY_RUNNERS.incrementAndGet();
+        try {
+            runParts(job, tool, session, gameThread, timeout);
+        }
+        finally {
+            BUSY_RUNNERS.decrementAndGet();
+            lastRunnerEndedMillis = System.currentTimeMillis();
+        }
+    }
+
+    private static void runParts(Job job, McpTool tool, McpSession session, GameThreadBridge gameThread, long timeout) {
         if (job.state().settled()) {
             return;
         }

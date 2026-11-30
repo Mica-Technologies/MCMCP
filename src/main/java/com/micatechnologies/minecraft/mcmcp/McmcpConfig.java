@@ -515,7 +515,8 @@ public class McmcpConfig {
                 + "A task already started always finishes, and at least one runs every tick.");
         healthNotifyOps = configuration.getBoolean("notifyOps", CATEGORY_HEALTH, true,
             "Tell online operators in chat when the server's health changes: throttled, paused or stalled, "
-                + "and back to OK.");
+                + "and back to OK. Only while MCMCP has a call or job going (or within a minute of one), or for "
+                + "a stall; MCP sessions are told every change regardless.");
         healthAlertIntervalSeconds = configuration.getInt("alertIntervalSeconds", CATEGORY_HEALTH, 60, 10, 3600,
             "At most one chat alert per health state in this many seconds, so a server hovering at a "
                 + "threshold does not flood chat.");

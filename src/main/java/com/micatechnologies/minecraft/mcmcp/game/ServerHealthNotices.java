@@ -27,7 +27,8 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
 /**
  * Tells operators in chat, and every MCP session on the server endpoint, when the server's health
  * changes (#133): throttled in yellow, paused or stalled in red, and back to OK in green, at most once
- * per level per {@code health.alertIntervalSeconds} ({@link HealthAlerts} decides when).
+ * per level per {@code health.alertIntervalSeconds} ({@link HealthAlerts} decides when). Chat hears of
+ * trouble only while MCMCP has a call or job going, or of a stall (#222); MCP sessions hear of all of it.
  *
  * <h2>Reaching ops while the server thread is stuck</h2>
  *
@@ -93,8 +94,9 @@ public final class ServerHealthNotices {
             ServerLoad.stalledForMillis() / 1000L, topCaller(nowMillis),
             level == ServerLoad.Level.STALLED ? ServerLoad.lastStallDump() : null);
         final JsonObject health = ServerLoad.toJson();
+        final boolean chat = ALERTS.toChat(level, mcmcpActive(nowMillis));
         try {
-            DELIVERY.execute(() -> deliver(level, text, health));
+            DELIVERY.execute(() -> deliver(level, text, health, chat));
         }
         catch (RejectedExecutionException e) {
             // Shutting down: nobody left to tell.
@@ -102,7 +104,7 @@ public final class ServerHealthNotices {
     }
 
     /** Delivery thread. */
-    private static void deliver(ServerLoad.Level level, String text, JsonObject health) {
+    private static void deliver(ServerLoad.Level level, String text, JsonObject health, boolean chat) {
         JsonObject data = new JsonObject();
         data.addProperty("message", text);
         data.add("health", health);
@@ -122,7 +124,7 @@ public final class ServerHealthNotices {
                 }
             }
         }
-        if (!McmcpConfig.isHealthNotifyOps()) {
+        if (!chat || !McmcpConfig.isHealthNotifyOps()) {
             return;
         }
         TextFormatting colour = level == ServerLoad.Level.OK ? TextFormatting.GREEN
@@ -137,6 +139,18 @@ public final class ServerHealthNotices {
                 // A connection closing as this ran; the others still get it.
             }
         }
+    }
+
+    /** How long after its last call or job MCMCP still counts as having something going. */
+    static final long ACTIVE_WINDOW_MILLIS = 60_000L;
+
+    /**
+     * Whether MCMCP has something going: a call running or ended within {@link #ACTIVE_WINDOW_MILLIS},
+     * or a job (#222). Reads counters only, so the watchdog can ask during a stall.
+     */
+    private static boolean mcmcpActive(long nowMillis) {
+        return ToolActivity.runningCount() > 0 || nowMillis - ToolActivity.lastEndedMillis() < ACTIVE_WINDOW_MILLIS
+            || com.micatechnologies.minecraft.mcmcp.jobs.JobManager.recentlyActive(nowMillis, ACTIVE_WINDOW_MILLIS);
     }
 
     /**
