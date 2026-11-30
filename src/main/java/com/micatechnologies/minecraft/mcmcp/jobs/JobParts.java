@@ -40,6 +40,8 @@ public final class JobParts {
         {"pregen", "server_pregen_chunks"},
         // A plan too wide to draw within one call's time (#226): one part, drawn at the server's pace.
         {"plan_view", "server_plan_view"},
+        // A surface read over an area of any size (#230), a tile at a time, merged into one file at the end.
+        {"surface", "server_get_blocks"},
         // Expanded to ops when submitted (it needs the world's components), then run as an op replay.
         {"build", "server_apply_ops"},
     };
@@ -119,6 +121,11 @@ public final class JobParts {
             case "find_blocks":
             case "count_blocks":
                 return splitColumns(args);
+            case "surface": {
+                JsonObject surface = copy(args);
+                surface.addProperty("mode", "surface");
+                return splitColumns(surface);
+            }
             case "test":
                 // A script is one run: its own steps are its pace, and it restores as a whole.
                 return Collections.singletonList(new Part(0, args, 0, -1, null));
@@ -146,7 +153,8 @@ public final class JobParts {
 
     /** Whether a kind's part results are kept as pages to read back, each with its region. */
     public static boolean keepsPages(String kind) {
-        return "get_blocks".equals(kind) || "find_blocks".equals(kind) || "count_blocks".equals(kind);
+        return "get_blocks".equals(kind) || "find_blocks".equals(kind) || "count_blocks".equals(kind)
+            || "surface".equals(kind);
     }
 
     /** The side of a search part, in blocks: 256 chunks, half of what one call may load. */
@@ -159,8 +167,8 @@ public final class JobParts {
      */
     private static List<Part> splitColumns(JsonObject args) {
         if (!args.has("x") || !args.has("z") || !args.has("toX") || !args.has("toZ")) {
-            throw new IllegalArgumentException("A find_blocks or count_blocks job is over a box: give x, z, toX and "
-                + "toZ, and y and toY to bound its height.");
+            throw new IllegalArgumentException("A find_blocks, count_blocks or surface job is over a box: give x, z, "
+                + "toX and toZ, and y and toY to bound its height.");
         }
         int x1 = Json.getInt(args, "x", 0);
         int z1 = Json.getInt(args, "z", 0);

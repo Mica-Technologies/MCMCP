@@ -85,20 +85,21 @@ public final class ServerRegionTools {
         }
 
         final Set<Block> ignore = new HashSet<>();
+        List<String> ignoreUnmatched = java.util.Collections.emptyList();
         if (surface) {
-            List<String> ignored = Json.getStringList(context.getArguments(), "ignore");
-            if (ignored.isEmpty()) {
-                ignored = java.util.Collections.singletonList("minecraft:air");
+            // Patterns and presets too (#230): '*log*', 'biomesoplenty:', '@vegetation'.
+            BlockSets.Resolved resolved = BlockSets.resolve(Json.getStringList(context.getArguments(), "ignore"));
+            if (resolved.unknown != null) {
+                return ToolResult.error(resolved.unknown.startsWith("@")
+                    ? "'ignore': no preset '" + resolved.unknown + "'. The presets are " + BlockSets.PRESETS + "."
+                    : BlockIds.describeUnknown(resolved.unknown, "ignore"));
             }
-            for (String id : ignored) {
-                Block block = BlockIds.resolve(id);
-                if (block == null) {
-                    return ToolResult.error(BlockIds.describeUnknown(id, "ignore"));
-                }
-                ignore.add(block);
-            }
+            ignore.addAll(resolved.blocks);
             ignore.add(net.minecraft.init.Blocks.AIR);
+            ignoreUnmatched = resolved.unmatched;
         }
+        final int ignoreBlocks = ignore.size();
+        final List<String> unmatchedIgnores = ignoreUnmatched;
 
         final int[] states = new int[(int) cells];
         final int[] heights = surface ? new int[(int) cells] : null;
@@ -199,6 +200,10 @@ public final class ServerRegionTools {
                 json.addProperty("heights", PackedIndices.encode(heights));
                 json.addProperty("heightsNote", "the y of each column's top block; -1 when the column has none "
                     + "in range, -2 when its chunk is not loaded");
+                json.addProperty("ignoredBlocks", ignoreBlocks);
+                if (!unmatchedIgnores.isEmpty()) {
+                    json.add("ignoreUnmatched", Json.arrayOfStrings(unmatchedIgnores));
+                }
             }
             else {
                 json.addProperty("indexOrder", "index = dx + sizeX * (dz + sizeZ * dy), relative to origin");

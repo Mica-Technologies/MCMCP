@@ -129,8 +129,11 @@ public final class ServerBuildTools {
                         + "block between y and toY that is not in 'ignore', returning palette indices and heights, "
                         + "both packed. The cheapest way to survey a large area.",
                     "blocks", "surface")
-                .array("ignore", "surface mode: blocks to see through, e.g. ['minecraft:leaves', "
-                    + "'minecraft:snow_layer']. Air is always ignored.", com.micatechnologies.minecraft.mcmcp.json.Json.obj("type", "string"))
+                .array("ignore", "surface mode: blocks to see through. Ids, patterns ('minecraft:leaves*', "
+                    + "'*log*', 'biomesoplenty:' for a whole mod) or '@vegetation' (leaves, logs, plants, mushroom "
+                    + "blocks, snow of every mod). Air is always ignored; ignoredBlocks says how many blocks the "
+                    + "list named, ignoreUnmatched which patterns named none.",
+                    com.micatechnologies.minecraft.mcmcp.json.Json.obj("type", "string"))
                 .required("x", "y", "z")
                 .build())
             .serverOnly()

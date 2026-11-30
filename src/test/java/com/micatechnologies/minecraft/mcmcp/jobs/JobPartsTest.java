@@ -34,6 +34,23 @@ class JobPartsTest {
     }
 
     @Test
+    void aSurfaceJobIsChunkAlignedTilesOfSurfaceReadsKeptAsPages() {
+        JsonObject survey = args("{\"x\":-10,\"y\":0,\"z\":0,\"toX\":300,\"toY\":255,\"toZ\":100,"
+            + "\"ignore\":[\"@vegetation\"],\"load\":true}");
+        List<JobParts.Part> parts = JobParts.split("surface", survey, LIMITS);
+        assertEquals(3, parts.size(), "x -10..300 crosses 256-block tiles at -256..-1, 0..255 and 256..511");
+        for (JobParts.Part part : parts) {
+            assertEquals("surface", part.args.get("mode").getAsString());
+            assertEquals("@vegetation", part.args.getAsJsonArray("ignore").get(0).getAsString());
+        }
+        assertEquals(-10, parts.get(0).region.get("x").getAsInt());
+        assertEquals(-1, parts.get(0).region.get("toX").getAsInt());
+        assertEquals("server_get_blocks", JobParts.toolFor("surface"));
+        assertTrue(JobParts.keepsPages("surface"));
+        assertFalse(survey.has("mode"), "the submitted arguments are left as they were");
+    }
+
+    @Test
     void anOpReplayIsCutWhereTheNextOpWouldPassTheCellCapAndRemembersItsLastOp() {
         JsonObject ops = args("{\"ops\":[\"fill 0 0 0 9 0 9 a:b\",\"setblock 1 1 1 a:c\",\"fill 0 0 0 4 0 4 a:d\","
             + "\"fill 0 0 0 9 0 9 a:e\",\"say hi\"]}");

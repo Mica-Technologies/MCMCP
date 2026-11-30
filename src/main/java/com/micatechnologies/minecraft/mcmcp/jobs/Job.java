@@ -313,6 +313,21 @@ public final class Job {
     // Reading
     // ------------------------------------------------------------------
 
+    /** Every kept page's content, in order, for a job that merges them when it ends. */
+    synchronized List<JsonObject> pageContents() {
+        List<JsonObject> contents = new ArrayList<>(pages.size());
+        for (Page page : pages) {
+            contents.add(page.content);
+        }
+        return contents;
+    }
+
+    /** Keeps one reply for the whole job, shown as 'result' in its status. */
+    synchronized void keepResult(JsonObject result) {
+        verdict = result;
+        changed();
+    }
+
     @Nullable
     public synchronized Page page(int index) {
         if (index >= 0 && index < pagesDropped) {

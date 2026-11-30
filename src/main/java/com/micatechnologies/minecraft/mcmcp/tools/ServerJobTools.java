@@ -45,7 +45,9 @@ public final class ServerJobTools {
                 + "arguments; cells, blocks or a fill of any size), 'get_blocks' (server_get_blocks' arguments "
                 + "over a box of any size; results come back as pages), 'find_blocks' and 'count_blocks' (those "
                 + "tools' box arguments over an area of any width, with load: true; a page per 256 x 256 "
-                + "blocks), 'relight', 'test' (server_run_test's "
+                + "blocks), 'surface' (server_get_blocks' box and 'ignore' for a surface read of any size; a page "
+                + "per 256 x 256 columns, and the whole merged into one file named in the status's result.path), "
+                + "'relight', 'test' (server_run_test's "
                 + "arguments; its verdict is in server_job_status), or 'pregen' (server_pregen_chunks' "
                 + "arguments over an area of any size; submit it again to resume), 'plan_view' (server_plan_view's "
                 + "arguments, for a plan too wide to draw in one call; the image goes to the file named in the "
@@ -56,7 +58,7 @@ public final class ServerJobTools {
                 + "its own.")
             .schema(JsonSchema.object()
                 .enumeration("kind", "What to run.", "apply_ops", "set_blocks", "get_blocks", "find_blocks",
-                    "count_blocks", "relight", "test", "pregen", "plan_view", "build")
+                    "count_blocks", "surface", "relight", "test", "pregen", "plan_view", "build")
                 .property("args", Json.obj("type", "object"))
                 .string("label", "A name to know it by in lists and the orchestrator.")
                 .integer("waitForSlot", "Seconds to wait for a free job slot (4 per agent, 8 per player, 16 per "
@@ -74,7 +76,7 @@ public final class ServerJobTools {
             .description("A background job's state (queued, running, paused, done, failed, cancelled, "
                 + "interrupted), parts done of parts, percent, eta, totals summed over its parts, and for an "
                 + "op replay 'lastOp', the last op finished: resume an interrupted job from lastOp + 1. A "
-                + "get_blocks, find_blocks or count_blocks job's results are pages: pass 'page' to read one. "
+                + "get_blocks, find_blocks, count_blocks or surface job's results are pages: pass 'page' to read one. "
                 + "budgetWaitMs is how long it has waited for the write budget, which is pacing and no "
                 + "fault. 'wait' holds the call until "
                 + "the job's state changes (it finishes, fails, pauses...) or that many seconds pass: one "

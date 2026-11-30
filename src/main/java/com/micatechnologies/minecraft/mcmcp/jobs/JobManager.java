@@ -259,6 +259,41 @@ public final class JobManager {
     // Running
     // ------------------------------------------------------------------
 
+    /**
+     * A finished surface job's pages, stitched into one surface and written to the world's
+     * {@code mcmcp-surveys} folder (#230): the reply names the file, its size and how many columns it
+     * covers. The pages stay readable too.
+     */
+    private static JsonObject writeSurface(Job job) {
+        JsonObject result = new JsonObject();
+        File into = folder;
+        try {
+            JsonObject merged = SurfaceMerge.merge(job.pageContents());
+            File dir = new File(into == null ? new File(".") : into, "mcmcp-surveys");
+            if (!dir.isDirectory() && !dir.mkdirs()) {
+                throw new java.io.IOException("could not make " + dir);
+            }
+            File file = new File(dir, "surface-" + job.id + ".json");
+            byte[] bytes = com.micatechnologies.minecraft.mcmcp.json.Json.write(merged)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            java.nio.file.Files.write(file.toPath(), bytes);
+            result.addProperty("path", file.getAbsolutePath());
+            result.addProperty("bytes", bytes.length);
+            result.add("origin", merged.get("origin"));
+            result.add("sizeX", merged.get("sizeX"));
+            result.add("sizeZ", merged.get("sizeZ"));
+            result.addProperty("paletteEntries", merged.getAsJsonArray("palette").size());
+            result.addProperty("note", "One surface read over the whole box, as server_get_blocks mode 'surface' "
+                + "returns one: palette, packed indices and heights. The pages are the same data by tile.");
+        }
+        catch (Exception e) {
+            Mcmcp.LOGGER.warn("MCMCP could not merge surface job " + job.id, e);
+            result.addProperty("mergeError", "The tiles were read, but merging them into one file failed: "
+                + e.getMessage() + ". Read them as pages.");
+        }
+        return result;
+    }
+
     /** Job runners at work now. Read without a lock, by the health notices on the watchdog's thread. */
     private static final java.util.concurrent.atomic.AtomicInteger BUSY_RUNNERS = new java.util.concurrent.atomic.AtomicInteger();
 
@@ -341,6 +376,9 @@ public final class JobManager {
                     job.finish(Job.State.CANCELLED, "Cancelled during part " + (part.index + 1) + " of " + count + ".");
                     return;
                 }
+            }
+            if ("surface".equals(job.kind)) {
+                job.keepResult(writeSurface(job));
             }
             job.finish(Job.State.DONE, null);
         }
