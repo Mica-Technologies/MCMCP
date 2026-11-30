@@ -1,6 +1,7 @@
 package com.micatechnologies.minecraft.mcmcp.mcp;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,6 +14,35 @@ import org.junit.jupiter.api.Test;
  * ends every call it starts, since the registry is shared across the process.
  */
 class ToolActivityTest {
+
+    @Test
+    void aCompanionPlayerCanFindAndCancelTheirOwnRunningCallAndNoOneElses() {
+        java.util.Set<String> classes = java.util.Collections.singleton(Principal.CLASS_READ);
+        Principal alex = Principal.companion("uuid-alex", "Alex", classes);
+        Principal sam = Principal.companion("uuid-sam", "Sam", classes);
+        long id = ToolActivity.callStarted(McmcpSide.SERVER, "server_plan_view");
+        try {
+            com.micatechnologies.minecraft.mcmcp.protocol.McpSession.CancellationToken token =
+                new com.micatechnologies.minecraft.mcmcp.protocol.McpSession.CancellationToken();
+            ToolActivity.own(id, alex, token);
+
+            ToolActivity.RunningCall call = ToolActivity.byHandle("call-" + id);
+            assertSame(call, ToolActivity.byHandle(call.handle()));
+            assertTrue(call.visibleTo(alex));
+            assertTrue(call.visibleTo(Principal.companion("uuid-alex", "Alex", classes)), "another of Alex's agents");
+            assertFalse(call.visibleTo(sam));
+            assertTrue(call.visibleTo(Principal.ENDPOINT), "the endpoint has the server's authority already");
+
+            assertTrue(call.cancel("cancelled by Alex"));
+            assertTrue(token.isCancelled());
+            assertTrue(call.cancelRequested());
+            assertNull(ToolActivity.byHandle("call-x"));
+            assertNull(ToolActivity.byHandle("job-1"));
+        }
+        finally {
+            ToolActivity.callEnded(id);
+        }
+    }
 
     @Test
     void theNewestRunningCallIsTheOneShownAndCarriesItsProgress() {

@@ -33,6 +33,11 @@ public final class ToolActivity {
         private volatile String who;
         @Nullable
         private volatile String sessionId;
+        /** Whose call it is and how to stop it, for a caller cancelling its own call (#229). */
+        @Nullable
+        private volatile Principal principal;
+        @Nullable
+        private volatile com.micatechnologies.minecraft.mcmcp.protocol.McpSession.CancellationToken cancellation;
 
         RunningCall(long id, McmcpSide side, String tool, long startedMillis) {
             this.id = id;
@@ -76,6 +81,69 @@ public final class ToolActivity {
 
         public McmcpSide getSide() {
             return side;
+        }
+
+        public long getId() {
+            return id;
+        }
+
+        /** The id a caller names it by: {@code call-<n>}. */
+        public String handle() {
+            return CALL_PREFIX + id;
+        }
+
+        /**
+         * Whether {@code asker} may see and stop this call: anyone on the endpoint itself, which has the
+         * server's authority already; a companion player, only their own agents' calls.
+         */
+        public boolean visibleTo(Principal asker) {
+            Principal owner = principal;
+            if (!asker.isCompanion()) {
+                return true;
+            }
+            return owner != null && owner.isCompanion() && asker.getPlayerId().equals(owner.getPlayerId());
+        }
+
+        /** Asks the call to stop at its next step. @return false when it cannot be asked (no token) */
+        public boolean cancel(String why) {
+            com.micatechnologies.minecraft.mcmcp.protocol.McpSession.CancellationToken token = cancellation;
+            if (token == null) {
+                return false;
+            }
+            token.requestCancel(why);
+            return true;
+        }
+
+        public boolean cancelRequested() {
+            com.micatechnologies.minecraft.mcmcp.protocol.McpSession.CancellationToken token = cancellation;
+            return token != null && token.isCancelled();
+        }
+    }
+
+    /** What a running call's id is prefixed with where a caller names it. */
+    public static final String CALL_PREFIX = "call-";
+
+    /** Records whose call it is and its cancellation, so its caller can stop it from another call. */
+    public static void own(long id, Principal principal,
+                           com.micatechnologies.minecraft.mcmcp.protocol.McpSession.CancellationToken cancellation) {
+        RunningCall call = RUNNING.get(id);
+        if (call != null) {
+            call.principal = principal;
+            call.cancellation = cancellation;
+        }
+    }
+
+    /** The running call named {@code handle} ({@code call-<n>}), or null. */
+    @Nullable
+    public static RunningCall byHandle(String handle) {
+        if (handle == null || !handle.startsWith(CALL_PREFIX)) {
+            return null;
+        }
+        try {
+            return RUNNING.get(Long.parseLong(handle.substring(CALL_PREFIX.length())));
+        }
+        catch (NumberFormatException e) {
+            return null;
         }
     }
 

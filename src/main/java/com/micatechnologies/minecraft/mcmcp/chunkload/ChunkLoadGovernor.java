@@ -425,7 +425,11 @@ public final class ChunkLoadGovernor {
         // A player's agents are named too: their listing shows each other's holds, and "which agent" is
         // the question it answers (#192). A job's hold is named by its job key.
         final String label = context.getHoldCaller() != null ? null : context.getCaller().label();
-        final String tool = context.getToolName();
+        // With the call's id, so a hold a call is still taking can be traced to the call and cancelled
+        // with server_job_cancel (#229).
+        final String tool = context.getToolName() == null || context.getActivityCall() == 0L ? context.getToolName()
+            : context.getToolName() + " (" + com.micatechnologies.minecraft.mcmcp.mcp.ToolActivity.CALL_PREFIX
+                + context.getActivityCall() + ")";
         final long started = System.currentTimeMillis();
         // A call's own hold has no idle timer, only a lease longer than any call runs: what ends it is the
         // call, through release(Outcome), and callEnded says when that has happened.

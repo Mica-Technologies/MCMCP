@@ -17,6 +17,7 @@ import com.micatechnologies.minecraft.mcmcp.json.JsonSchema;
 import com.micatechnologies.minecraft.mcmcp.mcp.McpRegistry;
 import com.micatechnologies.minecraft.mcmcp.mcp.McpTool;
 import com.micatechnologies.minecraft.mcmcp.mcp.Principal;
+import com.micatechnologies.minecraft.mcmcp.mcp.ToolActivity;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolContext;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolResult;
 import javax.annotation.Nullable;
@@ -94,7 +95,9 @@ public final class ServerJobTools {
         McpRegistry.registerTool(McpTool.named("server_job_list")
             .title("List jobs")
             .description("Your background jobs, newest last, with each one's state and progress. Jobs are kept "
-                + "30 minutes after they end, and interrupted ones a day.")
+                + "30 minutes after they end, and interrupted ones a day. 'calls' lists your tool calls still "
+                + "running on the server (ids call-N), including ones your client stopped waiting for: cancel "
+                + "one with server_job_cancel to free its chunk holds.")
             .schema(JsonSchema.object().build())
             .serverOnly()
             .readOnly()
@@ -106,8 +109,9 @@ public final class ServerJobTools {
             McpRegistry.registerTool(McpTool.named("server_job_" + verb)
                 .title(Character.toUpperCase(verb.charAt(0)) + verb.substring(1) + " a job")
                 .description("cancel".equals(verb)
-                    ? "Cancel a background job. It stops at its next step; what it already wrote stays, with "
-                        + "its undo points."
+                    ? "Cancel a background job, or one of your running tool calls by its call-N id from "
+                        + "server_job_list (a call your client gave up on still runs, and holds its chunks, until "
+                        + "it ends). It stops at its next step; what it already wrote stays, with its undo points."
                     : "pause".equals(verb)
                         ? "Pause a background job at its next step, keeping its place."
                         : "Resume a job you paused, or one an emergency stop paused once the stop is lifted.")
@@ -294,13 +298,70 @@ public final class ServerJobTools {
         }
         JsonObject json = new JsonObject();
         json.add("jobs", jobs);
+        // Calls too (#229): a client that backgrounds a long call and then drops it may never send a
+        // cancel, and the call goes on loading chunks on the player's budget with nothing to stop it.
+        JsonArray calls = new JsonArray();
+        long now = System.currentTimeMillis();
+        for (ToolActivity.RunningCall call : ToolActivity.running()) {
+            if (call.getSide() != McmcpSide.SERVER || call.getId() == context.getActivityCall()
+                || !call.visibleTo(context.getPrincipal())) {
+                continue;
+            }
+            JsonObject entry = new JsonObject();
+            entry.addProperty("id", call.handle());
+            entry.addProperty("tool", call.getTool());
+            entry.addProperty("runningSeconds", Math.max(0L, (now - call.getStartedMillis()) / 1000L));
+            if (call.getWho() != null) {
+                entry.addProperty("who", call.getWho());
+            }
+            if (call.getMessage() != null) {
+                entry.addProperty("progress", call.getMessage());
+            }
+            if (call.cancelRequested()) {
+                entry.addProperty("cancelRequested", true);
+            }
+            calls.add(entry);
+        }
+        if (calls.size() > 0) {
+            json.add("calls", calls);
+        }
         if (Estop.active()) {
             json.addProperty("estop", Estop.refusal());
         }
         return ToolResult.structured(json);
     }
 
+    /** Cancels a running tool call by its call-N id, if it is the asker's to cancel. */
+    private static ToolResult cancelCall(ToolContext context, String id, String verb) {
+        ToolActivity.RunningCall call = ToolActivity.byHandle(id);
+        if (call == null || call.getSide() != McmcpSide.SERVER || !call.visibleTo(context.getPrincipal())) {
+            return ToolResult.error("You have no running call '" + id + "': it has ended, or is not yours. "
+                + "server_job_list lists your running calls.");
+        }
+        if (!"cancel".equals(verb)) {
+            return ToolResult.error("A tool call can be cancelled, not paused or resumed. Run long work as a job "
+                + "(server_job_submit) to be able to pause it.");
+        }
+        if (call.getId() == context.getActivityCall()) {
+            return ToolResult.error("That is this call.");
+        }
+        if (!call.cancel("cancelled by " + context.callerLabel() + " with server_job_cancel")) {
+            return ToolResult.error("Call " + id + " (" + call.getTool() + ") cannot be cancelled from here.");
+        }
+        JsonObject json = new JsonObject();
+        json.addProperty("id", id);
+        json.addProperty("tool", call.getTool());
+        json.addProperty("cancelRequested", true);
+        json.addProperty("note", "It stops at its next step, and its temporary chunk hold is released as it "
+            + "ends; server_job_list shows it until then. What it already wrote stays, with its undo point.");
+        return ToolResult.structured(json);
+    }
+
     private static ToolResult control(ToolContext context, String verb) {
+        String id = context.getString("id", "");
+        if (id.startsWith(ToolActivity.CALL_PREFIX)) {
+            return cancelCall(context, id, verb);
+        }
         Job job = owned(context);
         if (job == null) {
             return ToolResult.error("You have no job '" + context.getString("id", "") + "'.");

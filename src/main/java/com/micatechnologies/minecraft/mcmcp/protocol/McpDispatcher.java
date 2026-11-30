@@ -462,6 +462,7 @@ public class McpDispatcher {
         context.setToolName(name);
         long activity = tool.isPassive() ? 0L : ToolActivity.callStarted(side, name);
         context.trackActivity(activity);
+        ToolActivity.own(activity, session.getPrincipal(), cancellation);
         context.setMutating(!tool.isReadOnly() && !ESTOP_EXEMPT.contains(name) && !isRelease(name, arguments));
         ToolActivity.describe(activity, session.getPrincipal().isCompanion()
             ? session.getPrincipal().getPlayerName() + " (companion)"

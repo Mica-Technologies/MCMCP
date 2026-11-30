@@ -314,6 +314,11 @@ public class ToolContext {
         this.activityCall = call;
     }
 
+    /** This call's {@link ToolActivity} id, or 0 when it has none (a passive call, a job's part). */
+    public long getActivityCall() {
+        return activityCall;
+    }
+
     public JsonObject getArguments() {
         return arguments;
     }

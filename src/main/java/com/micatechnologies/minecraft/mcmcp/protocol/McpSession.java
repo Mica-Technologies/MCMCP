@@ -399,6 +399,14 @@ public class McpSession {
             cancelled.set(true);
         }
 
+        /**
+         * Cancels from outside the session: the caller stopping its own call from another call, when the
+         * client never sent {@code notifications/cancelled} (#229).
+         */
+        public void requestCancel(@Nullable String why) {
+            cancel(why);
+        }
+
         /** Throws if cancellation has been requested; the usual way a tool aborts between steps. */
         public void throwIfCancelled() {
             if (cancelled.get()) {
