@@ -112,6 +112,7 @@ mcmcp_set_label            # rename an instance so it can be told apart
 mcmcp_compare_instances    # what differs between the connected games
 mcmcp_read_logs            # every game's log, merged in time order and tagged
 mcmcp_tasks                # keep a task list for a job, which you see live in the app
+mcmcp_pipeline             # run a whole build recipe unattended (see Pipelines)
 ```
 
 **Every result says which instance produced it**, in three places: a prefix on the text, a
@@ -499,6 +500,12 @@ and a later session can pick a job up where the last one left it. An agent may *
 has finished, which hides it but keeps the file. Only you can **delete** one, from the app, with a
 second click to confirm; the tool does not offer it.
 
+## Pipelines
+
+`mcmcp_pipeline` runs a whole build recipe without the agent in the loop: writes, verify gates,
+local scripts, steps as a leased player and screenshots, over a batch of items, with one summary at
+the end. The **Pipelines** tab shows each run live. See [Pipelines](pipelines.md).
+
 ## Pointing at things: marks
 
 Describing "the broken signal by the station" costs an agent a search; you already know where it is.
@@ -655,7 +662,7 @@ Network settings are read when the link starts, so changing them needs `/mcmcp r
 
 Holding approvals (`instances.json`), trusted folders (`trusted-roots.json`), the gating policy (`policy.json`), the event log
 (`events.jsonl`), the diagnostic log (`orchestrator.log`), the cached tool catalogue, agents' task
-lists (`tasks/`), screenshot thumbnails (`thumbnails/`), exported session reports (`reports/`),
+lists (`tasks/`), pipeline runs with their logs and copied files (`pipelines/`), screenshot thumbnails (`thumbnails/`), exported session reports (`reports/`),
 the Data tab's expiry ages (`storage.json`), and the shim's token. Approvals store a **hash** of each instance secret, never the secret — the secrets stay in
 each game's own config.
 

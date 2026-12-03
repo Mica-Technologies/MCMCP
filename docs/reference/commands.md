@@ -1,7 +1,7 @@
 # Commands
 
 ```
-/mcmcp <status|link|tools|sessions|token|reload|restart|stop|companion|chunks|estop|jobs|kill>
+/mcmcp <status|link|tools|sessions|token|reload|restart|stop|companion|chunks|estop|jobs|kill|notices|lease>
 ```
 
 One command, seven subcommands. It exists because the failure modes of an embedded network service are
@@ -221,6 +221,27 @@ holds a job until an operator resumes it.
 Closes one MCP session, or one player's companion sessions, and cancels their calls. Session ids are
 in `/mcmcp estop status`. A player's client reconnects on its next call unless you also revoke their
 access with `/mcmcp companion revoke`.
+
+## `/mcmcp lease`
+
+```
+/mcmcp lease hold <player> [minutes] [reason]
+/mcmcp lease release <player>
+/mcmcp lease status <player>
+```
+
+Takes a player away from the agents while a person uses them: no agent moves the player or uses
+their items until it is released. It works like an agent's
+[`server_player_lease`](tools.md#server_player_lease), with two differences. No agent can take it
+over, not even with `force`. And it can only be taken or ended by a person, never through a tool
+call. `hold` lasts 60 minutes unless you give a number (up to 24 hours). An agent's lease on the
+player ends at once, with its slots put back. Agents waiting for the player keep their places and go
+next after `release`. `release` also ends an agent's lease. `status` says who holds the player, for
+how long, and how many wait.
+
+A person who is simply playing is protected as well: their client tells the server when its
+keyboard or mouse is used. `server_teleport_player` and `bringPlayer` then wait until it has been
+quiet for 10 s.
 
 ## `/mcmcp restart`
 

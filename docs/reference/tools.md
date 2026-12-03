@@ -2424,7 +2424,15 @@ on a connection of its own, so the server sees it as another caller and refuses 
 agent's lease, the script passes `leaseToken` to the four tools above, and to `release` to end the
 lease. A token works only from the holder's own scope: the same companion player, or the direct
 endpoint, whose callers all hold its auth token. A token that reaches another player's agent does
-nothing.
+nothing. `client_screenshot` takes `leaseToken` too, for a `bringPlayer` trip under a lease you hold.
+
+**A person.** A person can hold a player too, with [`/mcmcp lease hold`](commands.md#mcmcp-lease). An agent waits
+for that like any other lease, but cannot take it over with `force`. A refusal's `busy` carries
+`holder`, `heldForSeconds`, and `person: true` for a person's hold.
+
+`server_teleport_player` and `bringPlayer` also wait while the player's own client has seen its
+keyboard or mouse used in the last 10 s, and a camera trip whose player a person took over is not
+moved back (`playerNotReturned`).
 
 #### `server_activate_block`
 
