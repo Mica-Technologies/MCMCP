@@ -1206,8 +1206,15 @@ case "$TILED_PLAN" in
   *'"bytes":'*'"sha256":'*) ;;
   *) mcp_failure "the plan's file had no bytes and sha256 beside its path: ${TILED_PLAN}" ;;
 esac
-PLAN_FILE="$(printf '%s' "$TILED_PLAN" | grep -o '\\\?"path\\\?":\\\?"[^"\\]*' | head -n 1 | sed 's/.*"//')"
-FETCHED="$(mcp_call 6545 game_fetch_file "{\"path\":\"${PLAN_FILE}\",\"length\":16}")" \
+# Parsed, not grepped: a Windows path's backslashes are escaped in the JSON.
+FETCH_ARGS="$(printf '%s' "$TILED_PLAN" | "$PYTHON_BIN" -c '
+import json, sys
+result = json.load(sys.stdin)["result"]
+body = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+print(json.dumps({"path": body["path"], "length": 16}))
+')" || mcp_failure "the plan named no file path: ${TILED_PLAN}"
+PLAN_FILE="$(printf '%s' "$FETCH_ARGS" | "$PYTHON_BIN" -c 'import json, sys; print(json.load(sys.stdin)["path"])')"
+FETCHED="$(mcp_call 6545 game_fetch_file "$FETCH_ARGS")" \
   || mcp_failure "game_fetch_file failed: ${FETCHED}"
 case "$FETCHED" in
   *'"isError":true'*) mcp_failure "the plan's own file could not be read back (${PLAN_FILE}): ${FETCHED}" ;;
