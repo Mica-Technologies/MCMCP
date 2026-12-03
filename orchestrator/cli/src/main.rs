@@ -227,7 +227,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum PipelineOp {
-    /// Submit a pipeline from a JSON file (its spec, or {"spec": ...}). Prints its id.
+    /// Submit a pipeline from a JSON file (its spec, or {"spec": ...}). Prints its summary, id first.
     Submit {
         /// The spec file; '-' reads stdin.
         file: String,
@@ -240,6 +240,9 @@ enum PipelineOp {
         /// With --wait: give up waiting after this many minutes (exit 5). The pipeline runs on.
         #[arg(long)]
         timeout_minutes: Option<u64>,
+        /// Who is submitting, as the person watching knows you ("UIA Agent"). Shown in the app.
+        #[arg(long)]
+        by: Option<String>,
     },
     /// Block until the pipeline stops; print its summary; exit 0 done, 1 failed, 2 paused,
     /// 3 cancelled, 4 interrupted, 5 timed out waiting.
@@ -469,6 +472,7 @@ async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> 
             dry_run,
             wait,
             timeout_minutes,
+            by,
         } => {
             let text = if file == "-" {
                 let mut text = String::new();
@@ -482,10 +486,11 @@ async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> 
             if let Some(inner) = spec.get("spec").filter(|_| spec.get("steps").is_none()) {
                 spec = inner.clone();
             }
-            (
-                json!({"op": "submit", "spec": spec, "dryRun": dry_run}),
-                (wait && !dry_run).then_some(timeout_minutes),
-            )
+            let mut arguments = json!({"op": "submit", "spec": spec, "dryRun": dry_run});
+            if let Some(by) = by {
+                arguments["by"] = json!(by);
+            }
+            (arguments, (wait && !dry_run).then_some(timeout_minutes))
         }
         PipelineOp::Wait { id, timeout_minutes } => {
             return wait_for_pipeline(call, port, &id, timeout_minutes, json).await;
@@ -893,7 +898,7 @@ fn trust_root(directory: &str) -> Result<()> {
     roots.save(&path)?;
     println!(
         "Trusted {absolute}. A new instance whose game directory is under it is approved when it \
-         first connects{}.",
+         first connects{}, and pipelines may run the scripts in it.",
         if open_store()?.lock().expect("store lock").strict_approval() {
             " — but strict approval is on, which overrides this until it is turned off"
         } else {

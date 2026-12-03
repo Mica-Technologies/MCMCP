@@ -511,8 +511,8 @@ async fn pipeline_control(
 /// The end of a log a pipeline step wrote. Only files inside the pipelines folder: the panel must
 /// not become a way to read any file on the machine.
 #[tauri::command]
-fn pipeline_log(path: String) -> Result<String, String> {
-    let file = pipeline_file(&path)?;
+fn pipeline_log(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let file = pipeline_file(&state, &path)?;
     let bytes = std::fs::read(&file).map_err(|error| format!("reading {}: {error}", file.display()))?;
     const TAIL: usize = 64 * 1024;
     let start = bytes.len().saturating_sub(TAIL);
@@ -526,8 +526,8 @@ fn pipeline_log(path: String) -> Result<String, String> {
 
 /// Opens a pipeline's folder, or a file in it, with the system's own viewer.
 #[tauri::command]
-fn pipeline_open(path: String) -> Result<(), String> {
-    let target = pipeline_file(&path)?;
+fn pipeline_open(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let target = pipeline_file(&state, &path)?;
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -542,18 +542,37 @@ fn pipeline_open(path: String) -> Result<(), String> {
         .map_err(|error| format!("could not open {}: {error}", target.display()))
 }
 
-/// `path`, if it lies inside the pipelines folder.
-fn pipeline_file(path: &str) -> Result<std::path::PathBuf, String> {
+/// `path`, if a pipeline wrote it: inside the pipelines folder, or a file a run lists as its own
+/// (screenshots it copied into an agent's folder).
+fn pipeline_file(state: &State<'_, AppState>, path: &str) -> Result<std::path::PathBuf, String> {
     let root = paths::pipelines_directory()
         .and_then(|root| Ok(root.canonicalize()?))
         .map_err(|error| error.to_string())?;
     let file = std::path::Path::new(path)
         .canonicalize()
         .map_err(|error| format!("{path}: {error}"))?;
-    if !file.starts_with(&root) {
-        return Err("only files a pipeline wrote, in its own folder, open from here".into());
+    let listed = || {
+        state.router.pipelines().all().iter().any(|run| {
+            run.files().iter().any(|listed| {
+                std::path::Path::new(listed)
+                    .canonicalize()
+                    .is_ok_and(|listed| listed == file)
+            })
+        })
+    };
+    if !file.starts_with(&root) && !listed() {
+        return Err("only files a pipeline wrote open from here".into());
     }
-    Ok(file)
+    Ok(plain_path(file))
+}
+
+/// A canonical path without Windows' `\\?\` prefix, which Explorer and most viewers do not take.
+fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => std::path::PathBuf::from(rest),
+        _ => path,
+    }
 }
 
 /// Deletes a list and its file. The one task operation a model is never offered.

@@ -880,12 +880,18 @@ impl Router {
                 Some(instance) => instance,
                 // Disconnected between resolving and fetching. Rare, and a tool error rather than a
                 // protocol one for the same reason as everything else here.
-                None => return Ok(tool_error(&format!("instance '{id}' disconnected just now"))),
+                None => {
+                    return Ok(addressing_error(
+                        &format!("instance '{id}' disconnected just now"),
+                        "disconnected",
+                    ));
+                }
             },
             FocusResolution::NoInstances => {
-                return Ok(tool_error(
+                return Ok(addressing_error(
                     "No Minecraft instance is connected to this orchestrator right now. Start a game \
                      with MCMCP installed and the orchestrator link enabled, then try again.",
+                    "none",
                 ));
             }
             FocusResolution::Ambiguous(ids) => {
@@ -907,15 +913,18 @@ impl Router {
                 let suggestion = closest_name(&name, &connected)
                     .map(|close| format!(" Did you mean '{close}'?"))
                     .unwrap_or_default();
-                return Ok(tool_error(&format!(
-                    "There is no connected instance called '{name}'.{suggestion} Connected right now: \
-                     {}.{crashed}",
-                    if connected.is_empty() {
-                        "nothing".to_string()
-                    } else {
-                        connected.join(", ")
-                    }
-                )));
+                return Ok(addressing_error(
+                    &format!(
+                        "There is no connected instance called '{name}'.{suggestion} Connected right now: \
+                         {}.{crashed}",
+                        if connected.is_empty() {
+                            "nothing".to_string()
+                        } else {
+                            connected.join(", ")
+                        }
+                    ),
+                    "unknown",
+                ));
             }
         };
 
@@ -1082,7 +1091,12 @@ impl Router {
             .await
         {
             Ok(receiver) => receiver,
-            Err(error) => return Ok(tool_error(&format!("could not reach that instance: {error}"))),
+            Err(error) => {
+                return Ok(addressing_error(
+                    &format!("could not reach that instance: {error}"),
+                    "unreachable",
+                ));
+            }
         };
 
         // Recorded once the call has reached the game: one that never got there was not activity. A
@@ -1189,7 +1203,13 @@ impl Router {
                 for note in notes.iter().rev() {
                     message = format!("{note}\n{message}");
                 }
-                let result = tool_error(&message);
+                // Only a call the link lost is marked: one the orchestrator stopped waiting for may
+                // still be running in the game.
+                let result = if !timed_out {
+                    addressing_error(&message, "incomplete")
+                } else {
+                    tool_error(&message)
+                };
                 if quiet {
                     debug!(instance = %instance.id(), tool = %name, %message, "a quiet call failed");
                     return Ok(result);
@@ -3068,6 +3088,20 @@ pub fn tool_error(message: &str) -> Value {
     json!({
         "content": [{ "type": "text", "text": message }],
         "isError": true,
+    })
+}
+
+/// A call that never reached a game, or lost it on the way: no game by that name, none connected,
+/// the link gone. Marked, so the orchestrator's own callers (pipelines) can wait for the game to come
+/// back rather than matching on words a tool's own errors could also use.
+///
+/// `reason` is `none`, `unknown`, `disconnected`, `unreachable` or `incomplete` (the link dropped
+/// while the call ran, so whether it took effect is unknown).
+pub fn addressing_error(message: &str, reason: &str) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "isError": true,
+        "structuredContent": { "addressing": { "reason": reason } },
     })
 }
 

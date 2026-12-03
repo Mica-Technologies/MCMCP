@@ -227,6 +227,7 @@ pub fn definitions() -> Vec<Value> {
                     "skip": {"type": "boolean", "description": "resume: count that step done instead."},
                     "from": {"type": "string", "description": "resume: start again at this step, as 'step' or 'item / step'."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "list: how many, newest first. Default 20."},
+                    "by": {"type": "string", "description": "submit: who you are, as the person watching knows you (e.g. 'UIA Agent'). Shown in the app."},
                 },
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false },

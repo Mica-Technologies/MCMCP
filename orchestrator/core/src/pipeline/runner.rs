@@ -56,6 +56,9 @@ pub const MAX_WAIT_SECONDS: u64 = 120;
 /// The most one `job` step sends in one submit, in bytes of ops: under the link's 4 MiB frame.
 const OPS_PER_SUBMIT_BYTES: usize = 2_500_000;
 
+/// The most ops one submit sends: under `apply_ops`' own 50,000, whatever their length.
+const OPS_PER_SUBMIT: usize = 40_000;
+
 /// How long a step keeps retrying a server that says it is busy before failing.
 const BUSY_PATIENCE: Duration = Duration::from_secs(30 * 60);
 
@@ -342,7 +345,19 @@ impl Pipelines {
             created_ms: now_millis(),
             started_ms: None,
             ended_ms: None,
-            submitted_by: submitted_by.to_string(),
+            // Who, as a person watching would know them: the agent's own name for itself, and the
+            // MCP client it came through.
+            submitted_by: match arguments
+                .get("by")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|by| !by.is_empty())
+            {
+                // The client's name when it gave one; "agent" says nothing beside an agent's own name.
+                Some(by) if submitted_by == "agent" => record::first_chars(by, 60),
+                Some(by) => format!("{} ({submitted_by})", record::first_chars(by, 60)),
+                None => submitted_by.to_string(),
+            },
             items,
             stop: None,
             activity: None,
@@ -741,8 +756,22 @@ impl Pipelines {
                             check.problems.push(format!("step '{}': {problem}", step.id));
                         }
                     }
-                    Kind::Job { kind, ops_file, .. } => {
+                    Kind::Job {
+                        kind,
+                        ops_file,
+                        instance: job_instance,
+                        ..
+                    } => {
                         planned["job"] = json!(kind);
+                        // The tools it calls go through the same policy a tool step does.
+                        if index == 0 {
+                            let instance = job_instance.clone().or_else(|| spec.instance.clone());
+                            for tool in ["server_job_submit", "server_job_status", "server_job_cancel"] {
+                                if let Some(problem) = router.would_gate(tool, instance.as_deref()) {
+                                    check.problems.push(format!("step '{}': {problem}", step.id));
+                                }
+                            }
+                        }
                         if !definitions.contains_key("server_job_submit") {
                             check.problems.push(format!(
                                 "step '{}': no connected game offers server_job_submit.",
@@ -788,8 +817,13 @@ impl Pipelines {
                                         &format!("step '{}': the folder {} does not exist.", step.id, directory.display()),
                                     ));
                                 }
-                                if let Err(problem) = trusted(&roots, &directory, &expanded) {
-                                    check.problems.push(format!("step '{}': {problem}", step.id));
+                                match trusted(&roots, &directory, &expanded) {
+                                    Ok(()) => {}
+                                    // An earlier step may write it; checked again when it runs.
+                                    Err(problem) if problem.contains("does not exist") => check
+                                        .warnings
+                                        .push(format!("step '{}': {problem} (checked again when it runs)", step.id)),
+                                    Err(problem) => check.problems.push(format!("step '{}': {problem}", step.id)),
                                 }
                             }
                             Ok(None) => check.problems.push(format!(
@@ -802,6 +836,14 @@ impl Pipelines {
                     }
                     Kind::Player { player, instance, .. } => {
                         planned["player"] = json!(player);
+                        if index == 0
+                            && let Some(problem) = router.would_gate(
+                                "server_player_lease",
+                                instance.as_deref().or(spec.instance.as_deref()),
+                            )
+                        {
+                            check.problems.push(format!("step '{}': {problem}", step.id));
+                        }
                         if !definitions.contains_key("server_player_lease") {
                             check.problems.push(format!(
                                 "step '{}': no connected game offers server_player_lease, which a player block \
@@ -974,7 +1016,9 @@ impl Pipelines {
                 message: "The orchestrator was shutting down.".into(),
             });
         };
-        let caller = Arc::new(Caller::new());
+        // The same id on every resume: a lease belongs to the caller that took it, and the game's
+        // per-agent caps should count one pipeline as one agent however often it restarts.
+        let caller = Arc::new(Caller::with_id(format!("pipeline-{id}")));
         caller.observe(&json!({
             "method": "initialize",
             "params": {"clientInfo": {"name": format!("{CLIENT_NAME} {id}")}},
@@ -998,6 +1042,7 @@ impl Pipelines {
             cancel,
             pause,
             directory: self.run_directory(id),
+            inflight: Mutex::new(None),
         };
         exec.run_items().await
     }
@@ -1152,6 +1197,8 @@ struct Exec {
     cancel: watch::Receiver<bool>,
     pause: Arc<AtomicBool>,
     directory: PathBuf,
+    /// The request id of the tool call in flight, for a timeout to cancel.
+    inflight: Mutex<Option<String>>,
 }
 
 /// The item being run and what its steps can see.
@@ -1480,14 +1527,56 @@ impl Exec {
                         String::new()
                     }
                 ));
-                let attempt = self.attempt_with_retries(step, ctx).await?;
+                let attempt = match self.attempt_with_retries(step, ctx).await {
+                    Ok(attempt) => attempt,
+                    Err(Halt::Cancelled) => {
+                        // A server job does not stop because its pipeline did.
+                        self.abandon(step, ctx, "the pipeline was cancelled").await;
+                        return Err(Halt::Cancelled);
+                    }
+                    Err(Halt::Pause {
+                        step: at,
+                        kind,
+                        message,
+                    }) => {
+                        // Resume runs a paused step again, unless whether it took effect is unknown:
+                        // that waits for rerun or skip.
+                        self.record(ctx, &step.id, |record| {
+                            record.status = if kind == "incomplete" {
+                                Status::Interrupted
+                            } else {
+                                Status::Pending
+                            };
+                            record.line = record::first_chars(&message, 300);
+                        });
+                        return Err(Halt::Pause {
+                            step: at,
+                            kind,
+                            message,
+                        });
+                    }
+                    Err(halt) => return Err(halt),
+                };
                 let passed = attempt.passed;
                 let line = attempt.line.clone();
                 self.record(ctx, &step.id, |record| {
                     record.status = if passed { Status::Ok } else { Status::Failed };
                     record.ended_ms = Some(now_millis());
                     record.line = attempt.line.clone();
+                    // A failure that carries no job ids keeps the ones already recorded: a job may
+                    // still be running, and the next attempt must find it rather than write twice.
+                    let jobs = record.result.get("jobs").cloned();
+                    let instance = record.result.get("instance").cloned();
                     record.result = keep_small(attempt.result.clone());
+                    if let Some(jobs) = jobs
+                        && record.result.get("jobs").is_none()
+                    {
+                        if !record.result.is_object() {
+                            record.result = json!({});
+                        }
+                        record.result["jobs"] = jobs;
+                        record.result["instance"] = instance.unwrap_or(Value::Null);
+                    }
                     if !attempt.files.is_empty() {
                         record.files = attempt.files.clone();
                     }
@@ -1504,6 +1593,11 @@ impl Exec {
                 if attempt_number < step.attempts {
                     if !step.repair.is_empty() {
                         self.activity(format!("{} failed ({line}); repairing", step.id));
+                        // Every pass of the repair runs, not only the first: done steps are
+                        // otherwise skipped.
+                        for repair in spec::walk(&step.repair) {
+                            self.record(ctx, &repair.id, |record| record.status = Status::Pending);
+                        }
                         self.run_steps(&step.repair, ctx, false).await?;
                     }
                     continue;
@@ -1528,17 +1622,28 @@ impl Exec {
     async fn attempt_with_retries(&self, step: &Step, ctx: &mut ItemCtx) -> Result<Attempt, Halt> {
         let mut retries = 0u32;
         loop {
-            let attempt = match tokio::time::timeout(
-                Duration::from_secs(step.timeout_seconds),
-                self.attempt(step, ctx),
-            )
-            .await
-            {
-                Ok(attempt) => attempt?,
-                Err(_) => Attempt::failed(format!(
-                    "did not finish within timeoutSeconds ({} s); it was stopped",
-                    step.timeout_seconds
-                )),
+            let attempt = if matches!(step.kind, Kind::Run { .. }) {
+                // A process keeps its own timer, which kills it and all it started and writes the
+                // log's footer; one here would only drop the future first.
+                self.attempt(step, ctx).await?
+            } else {
+                match tokio::time::timeout(Duration::from_secs(step.timeout_seconds), self.attempt(step, ctx))
+                    .await
+                {
+                    Ok(attempt) => attempt?,
+                    Err(_) => {
+                        self.abandon(step, ctx, "the pipeline step timed out").await;
+                        Attempt::failed(format!(
+                            "did not finish within timeoutSeconds ({} s); the call was cancelled{}",
+                            step.timeout_seconds,
+                            if matches!(step.kind, Kind::Job { .. }) {
+                                " and its server job told to stop"
+                            } else {
+                                ""
+                            }
+                        ))
+                    }
+                }
             };
             if attempt.passed || step.retry_on.is_empty() || retries >= step.retry_max {
                 return Ok(attempt);
@@ -1744,18 +1849,17 @@ impl Exec {
             let router = Arc::clone(&self.router);
             let caller = Arc::clone(&self.caller);
             let handled = tokio::spawn(async move { router.handle_from(Some(&caller), message).await });
+            // Known to a step timeout, which drops this future and must still stop the call.
+            *self.inflight.lock().expect("inflight lock") = Some(request_id.clone());
             let mut cancel = self.cancel.clone();
             let response = tokio::select! {
                 response = handled => response,
                 _ = wait_cancel_ref(&mut cancel) => {
-                    self.router.handle(json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/cancelled",
-                        "params": {"requestId": request_id, "reason": "the pipeline was cancelled"},
-                    })).await;
+                    self.cancel_request(&request_id, "the pipeline was cancelled").await;
                     return Err(Halt::Cancelled);
                 }
             };
+            *self.inflight.lock().expect("inflight lock") = None;
             let called = match response {
                 Ok(Some(response)) => match response.get("result") {
                     Some(result) => Called {
@@ -1802,13 +1906,26 @@ impl Exec {
                     ),
                 });
             }
-            let away = text.contains("There is no connected instance")
-                || text.contains("No Minecraft instance is connected")
-                || text.contains("could not reach that instance")
-                || text.contains("disconnected just now")
-                || text.contains("is not connected")
-                || (text.contains("did not complete that call") && self.router.tool_is_read_only(tool));
-            if away {
+            // The router marks a call that never reached a game, or lost it on the way; a tool's own
+            // "player X is not connected" is a real answer and is not waited out.
+            let addressing = called
+                .structured
+                .as_ref()
+                .and_then(|structured| structured.pointer("/addressing/reason"))
+                .and_then(Value::as_str);
+            if addressing == Some("incomplete") && !self.router.tool_is_read_only(tool) {
+                return Err(Halt::Pause {
+                    step: step.id.clone(),
+                    kind: "incomplete",
+                    message: format!(
+                        "The link to {} dropped while {tool} ran, so whether it took effect is unknown. \
+                         Check the world, then resume with rerun: true to run it again or skip: true to \
+                         count it done.",
+                        instance.unwrap_or("the game")
+                    ),
+                });
+            }
+            if addressing.is_some() {
                 let since = *away_since.get_or_insert_with(tokio::time::Instant::now);
                 let limit = Duration::from_secs(self.spec.instance_wait_seconds);
                 if since.elapsed() >= limit {
@@ -1864,6 +1981,75 @@ impl Exec {
         }
     }
 
+    /// Asks the router to stop a call it is still running for this pipeline.
+    async fn cancel_request(&self, request_id: &str, reason: &str) {
+        self.router
+            .handle(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": request_id, "reason": reason},
+            }))
+            .await;
+    }
+
+    /// Starts a call that nothing waits for and a cancel does not stop: a release, a job cancel.
+    fn fire(&self, tool: &str, mut arguments: Map<String, Value>, instance: Option<&str>) {
+        if let Some(instance) = instance {
+            arguments.insert("instance".into(), json!(instance));
+        }
+        let router = Arc::clone(&self.router);
+        let caller = Arc::clone(&self.caller);
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": format!("pipeline-{}-{}", self.id, self.pipelines.next_request.fetch_add(1, Ordering::Relaxed)),
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": Value::Object(arguments)},
+        });
+        tokio::spawn(async move {
+            router.handle_from(Some(&caller), message).await;
+        });
+    }
+
+    /// Stops what a step left running when it was given up on (a timeout, a cancel): the call in
+    /// flight, and any server job it started that has not finished.
+    async fn abandon(&self, step: &Step, ctx: &ItemCtx, reason: &str) {
+        let inflight = self.inflight.lock().expect("inflight lock").take();
+        if let Some(request_id) = inflight {
+            self.cancel_request(&request_id, reason).await;
+        }
+        if !matches!(step.kind, Kind::Job { .. }) {
+            return;
+        }
+        let Some(record) = self.record_of(ctx, &step.id) else {
+            return;
+        };
+        let instance = record.result.get("instance").and_then(Value::as_str);
+        let mut jobs = record
+            .result
+            .get("jobs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for job in &mut jobs {
+            let state = job.get("state").and_then(Value::as_str).unwrap_or("");
+            if matches!(state, "done" | "failed" | "cancelled" | "interrupted") {
+                continue;
+            }
+            if let Some(id) = job.get("id").and_then(Value::as_str) {
+                let mut arguments = Map::new();
+                arguments.insert("id".into(), json!(id));
+                self.fire("server_job_cancel", arguments, instance);
+            }
+            // So another attempt submits it again rather than waiting on a job told to stop.
+            job["state"] = json!("cancelled");
+        }
+        self.record(ctx, &step.id, |record| {
+            if record.result.is_object() {
+                record.result["jobs"] = json!(jobs);
+            }
+        });
+    }
+
     // ------------------------------------------------------------------
     // Server jobs
     // ------------------------------------------------------------------
@@ -1911,6 +2097,16 @@ impl Exec {
                     }
                     continue;
                 }
+                // One that ended without finishing is submitted again: that is what another
+                // attempt of the step means.
+                Some(job)
+                    if matches!(
+                        job.get("state").and_then(Value::as_str),
+                        Some("failed" | "cancelled" | "interrupted")
+                    ) =>
+                {
+                    String::new()
+                }
                 Some(job) => job.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
                 None => String::new(),
             };
@@ -1925,10 +2121,12 @@ impl Exec {
                     .call(step, "server_job_submit", submit, instance, true)
                     .await?;
                 if called.is_error {
-                    return Ok(Attempt::failed(format!(
+                    let mut attempt = Attempt::failed(format!(
                         "the job was not submitted: {}",
                         record::first_chars(strip_banner(&called.text), 400)
-                    )));
+                    ));
+                    attempt.result = json!({"jobs": jobs, "instance": instance});
+                    return Ok(attempt);
                 }
                 let id = called
                     .value()
@@ -1937,14 +2135,14 @@ impl Exec {
                     .unwrap_or("")
                     .to_string();
                 if id.is_empty() {
-                    return Ok(Attempt::failed(
-                        "server_job_submit returned no job id".to_string(),
-                    ));
+                    let mut attempt = Attempt::failed("server_job_submit returned no job id".to_string());
+                    attempt.result = json!({"jobs": jobs, "instance": instance});
+                    return Ok(attempt);
                 }
                 jobs.retain(|job| job.get("piece").and_then(Value::as_u64) != Some(piece_index as u64));
                 jobs.push(json!({"piece": piece_index, "id": id, "state": "queued"}));
                 // Kept before waiting, so a restart re-attaches to this job instead of writing twice.
-                let kept = json!({"jobs": jobs.clone()});
+                let kept = json!({"jobs": jobs.clone(), "instance": instance});
                 self.record(ctx, &step.id, |record| record.result = kept);
                 id
             } else {
@@ -1959,10 +2157,14 @@ impl Exec {
                     .call(step, "server_job_status", status_args, instance, true)
                     .await?;
                 if called.is_error {
-                    return Ok(Attempt::failed(format!(
+                    // The job may still be running: its id stays recorded, so another attempt or a
+                    // resume picks it up rather than writing twice.
+                    let mut attempt = Attempt::failed(format!(
                         "could not read job {job_id}: {}",
                         record::first_chars(strip_banner(&called.text), 300)
-                    )));
+                    ));
+                    attempt.result = json!({"jobs": jobs, "instance": instance});
+                    return Ok(attempt);
                 }
                 let status = called.value();
                 let state = status
@@ -1984,7 +2186,7 @@ impl Exec {
                             add_totals(&mut totals, map);
                         }
                         last_status = status;
-                        let kept = json!({"jobs": jobs.clone()});
+                        let kept = json!({"jobs": jobs.clone(), "instance": instance});
                         self.record(ctx, &step.id, |record| record.result = kept);
                         break;
                     }
@@ -1997,7 +2199,7 @@ impl Exec {
                             "job {job_id} {state}: {}",
                             record::first_chars(why, 400)
                         ));
-                        attempt.result = json!({"jobs": jobs, "status": status});
+                        attempt.result = json!({"jobs": jobs, "instance": instance, "status": status});
                         return Ok(attempt);
                     }
                     "paused" => {
@@ -2006,7 +2208,7 @@ impl Exec {
                             .and_then(Value::as_array)
                             .map(|by| by.iter().filter_map(Value::as_str).map(str::to_string).collect())
                             .unwrap_or_default();
-                        let kept = json!({"jobs": jobs.clone()});
+                        let kept = json!({"jobs": jobs.clone(), "instance": instance});
                         self.record(ctx, &step.id, |record| record.result = kept);
                         // A job paused by its owner is this pipeline's to resume; one an operator or
                         // an emergency stop paused waits for them, and so does the pipeline.
@@ -2054,6 +2256,7 @@ impl Exec {
         }
         result["totals"] = Value::Object(totals.clone());
         result["jobs"] = json!(jobs);
+        result["instance"] = json!(instance);
         result["state"] = json!("done");
         let failures = gate(&step.expect, &result, "", false);
         let passed = failures.is_empty();
@@ -2307,7 +2510,11 @@ impl Exec {
             {
                 break token.to_string();
             }
-            let text = strip_banner(&called.text).to_string();
+            // Without its closing full stop: it goes in the middle of a sentence below.
+            let text = strip_banner(&called.text)
+                .trim_end()
+                .trim_end_matches('.')
+                .to_string();
             let queued = called
                 .structured
                 .as_ref()
@@ -2637,28 +2844,82 @@ fn trusted(roots: &crate::trust::TrustedRoots, cwd: &Path, argv: &[String]) -> R
                 .into(),
         );
     }
-    let cwd_text = cwd.display().to_string();
+    // The real path where there is one: a junction or link inside a trusted folder can point out of it.
+    let real = |path: &Path| -> String {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .display()
+            .to_string()
+    };
+    let cwd_text = real(cwd);
     if roots.covering(&cwd_text).is_none() {
         return Err(format!(
-            "{cwd_text} is not under a trusted folder ({}). Ask the person to trust it with \
+            "{} is not under a trusted folder ({}). Ask the person to trust it with \
              `mcmcp-orchestrator trust-root <folder>`.",
+            cwd.display(),
             roots.roots.join(", ")
         ));
     }
-    // A program named by a path must be under one too; a bare name (py, python) is looked up on PATH.
-    if let Some(program) = argv.first()
-        && (program.contains('/') || program.contains('\\'))
-    {
-        let resolved = resolve_path(Some(cwd), program);
-        if roots.covering(&resolved.display().to_string()).is_none() {
+    let Some((program, arguments)) = argv.split_first() else {
+        return Err("'run' names no program.".into());
+    };
+    let under = |path: &str| -> Result<(), String> {
+        let resolved = resolve_path(Some(cwd), path);
+        if !resolved.is_file() {
+            return Err(format!("the script {} does not exist.", resolved.display()));
+        }
+        if roots.covering(&real(&resolved)).is_none() {
             return Err(format!(
-                "the program {} is not under a trusted folder.",
-                resolved.display()
+                "the script {} is not under a trusted folder ({}).",
+                resolved.display(),
+                roots.roots.join(", ")
             ));
         }
+        Ok(())
+    };
+    // A program named by a path is the script itself.
+    if program.contains('/') || program.contains('\\') {
+        return under(program);
     }
-    Ok(())
+    // A bare name (py, python, node) is found on PATH; what it runs is its first argument that is not
+    // an option, and that is the script that must be in a trusted folder. Code given inline instead
+    // (py -c, cmd /C, powershell -Command) is refused: a trusted folder vouches for the scripts in it,
+    // not for whatever text a step carries.
+    for argument in arguments {
+        let lower = argument.to_lowercase();
+        if INLINE_CODE_FLAGS.contains(&lower.as_str()) {
+            return Err(format!(
+                "'{argument}' runs code given inline, which run steps do not: put it in a script under \
+                 a trusted folder and run that."
+            ));
+        }
+        let is_option =
+            argument.starts_with('-') || (cfg!(windows) && argument.starts_with('/') && argument.len() <= 3);
+        if !is_option {
+            return under(argument);
+        }
+    }
+    Err(format!(
+        "'{program}' is given no script to run. A run step runs a script under a trusted folder: \
+         [\"py\", \"build.py\", ...] or [\"./build.sh\", ...]."
+    ))
 }
+
+/// Options that make an interpreter run code from the command line rather than from a file.
+const INLINE_CODE_FLAGS: &[&str] = &[
+    "-c",
+    "/c",
+    "/k",
+    "/r",
+    "-e",
+    "--eval",
+    "-p",
+    "--print",
+    "-command",
+    "-encodedcommand",
+    "-ec",
+    "-m",
+];
 
 /// Every string in a step's definition, for checking its placeholders.
 fn strings_of(step: &Step) -> Vec<String> {
@@ -2816,9 +3077,20 @@ fn tool_line(value: &Value, text: &str, copied: usize) -> String {
         .as_object()
         .map(|map| {
             map.iter()
-                .filter(|(key, value)| value.is_number() && key.as_str() != "dimension")
+                // What a result says in a word: its counts, flags and short names (a block id).
+                .filter(|(key, value)| {
+                    !matches!(key.as_str(), "dimension" | "instance")
+                        && (value.is_number()
+                            || value.is_boolean()
+                            || value
+                                .as_str()
+                                .is_some_and(|text| !text.is_empty() && text.len() <= 48))
+                })
                 .take(4)
-                .map(|(key, value)| format!("{key} {value}"))
+                .map(|(key, value)| match value {
+                    Value::String(text) => format!("{key} {text}"),
+                    other => format!("{key} {other}"),
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -2897,7 +3169,7 @@ fn chunk_ops(ops: Vec<String>) -> Vec<Vec<String>> {
     let mut bytes = 0usize;
     for op in ops {
         let size = op.len() + 4;
-        if !piece.is_empty() && bytes + size > OPS_PER_SUBMIT_BYTES {
+        if !piece.is_empty() && (bytes + size > OPS_PER_SUBMIT_BYTES || piece.len() >= OPS_PER_SUBMIT) {
             pieces.push(std::mem::take(&mut piece));
             bytes = 0;
         }
@@ -3022,6 +3294,11 @@ mod tests {
             assert!(piece.iter().map(|op| op.len() + 4).sum::<usize>() <= OPS_PER_SUBMIT_BYTES);
         }
         assert!(pieces[1][0].starts_with(&format!("{} ", pieces[0].len())));
+        // Short ops are capped by count: apply_ops takes at most 50,000.
+        let short: Vec<String> = (0..100_000).map(|n| format!("say {n}")).collect();
+        let pieces = chunk_ops(short);
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces.iter().all(|piece| piece.len() <= OPS_PER_SUBMIT));
     }
 
     #[test]
@@ -3040,24 +3317,47 @@ mod tests {
 
     #[test]
     fn a_run_step_outside_the_trusted_folders_is_refused() {
+        let base = std::env::temp_dir().join(format!("mcmcp-trusted-{}", std::process::id()));
+        let kb = base.join("kb");
+        let other = base.join("other");
+        std::fs::create_dir_all(kb.join("builds")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(kb.join("builds").join("crun.py"), "").unwrap();
+        std::fs::write(other.join("evil.py"), "").unwrap();
         let roots = crate::trust::TrustedRoots {
-            roots: vec!["E:/kb".into()],
+            roots: vec![kb.display().to_string()],
         };
-        let inside = Path::new("E:/kb/builds");
-        assert!(trusted(&roots, inside, &["py".into(), "crun.py".into()]).is_ok());
+        let inside = kb.join("builds");
+        let ok = |argv: &[&str]| {
+            trusted(
+                &roots,
+                &inside,
+                &argv.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        assert!(ok(&["py", "crun.py", "sa_blk_06"]).is_ok());
+        assert!(ok(&["py", "-3", "crun.py"]).is_ok());
+        // The script must be in a trusted folder, however it is reached.
         assert!(
-            trusted(&roots, Path::new("E:/other"), &["py".into()])
+            ok(&["py", "../../other/evil.py"])
                 .unwrap_err()
                 .contains("not under a trusted")
         );
+        assert!(ok(&["py", "missing.py"]).unwrap_err().contains("does not exist"));
+        // Code inline is not a script.
+        assert!(ok(&["py", "-c", "print(1)"]).unwrap_err().contains("inline"));
+        assert!(ok(&["cmd", "/C", "del x"]).unwrap_err().contains("inline"));
+        assert!(ok(&["py"]).unwrap_err().contains("no script"));
+        // A cwd that climbs out is out.
+        let climbed = kb.join("..").join("other");
         assert!(
-            trusted(&roots, inside, &["C:/Windows/System32/cmd.exe".into()])
+            trusted(&roots, &climbed, &["py".into(), "evil.py".into()])
                 .unwrap_err()
-                .contains("program")
+                .contains("not under a trusted")
         );
         let none = crate::trust::TrustedRoots::default();
         assert!(
-            trusted(&none, inside, &["py".into()])
+            trusted(&none, &inside, &["py".into(), "crun.py".into()])
                 .unwrap_err()
                 .contains("none is trusted")
         );
@@ -3135,16 +3435,24 @@ mod end_to_end {
         }
     }
 
-    /// A command for the platform's shell: `cmd /C` on Windows, `sh -c` elsewhere.
-    fn shell(windows: &str, unix: &str) -> Value {
-        if cfg!(windows) {
-            json!(["cmd", "/C", windows])
-        } else {
-            json!(["sh", "-c", unix])
-        }
-    }
+    static SCRIPTS: AtomicU64 = AtomicU64::new(1);
 
     impl Bench {
+        /// A script in the trusted folder running `windows` (a .cmd) or `unix` (sh), and the argv
+        /// that runs it: run steps take a script, never code inline.
+        fn shell(&self, windows: &str, unix: &str) -> Value {
+            let n = SCRIPTS.fetch_add(1, Ordering::Relaxed);
+            if cfg!(windows) {
+                let name = format!("s{n}.cmd");
+                std::fs::write(self.work.join(&name), format!("@echo off\r\n{windows}\r\n")).unwrap();
+                json!([format!(".\\{name}")])
+            } else {
+                let name = format!("s{n}.sh");
+                std::fs::write(self.work.join(&name), format!("{unix}\n")).unwrap();
+                json!(["sh", name])
+            }
+        }
+
         async fn submit(&self, mut spec: Value) -> Result<String, String> {
             spec["cwd"] = json!(self.work.display().to_string());
             let mut arguments = Map::new();
@@ -3175,27 +3483,13 @@ mod end_to_end {
     #[tokio::test]
     async fn a_batch_runs_each_item_and_passes_over_a_failed_one_when_told_to() {
         let bench = bench("batch");
-        // A script file: `cmd /C` takes the quotes of an inline JSON echo literally.
-        if cfg!(windows) {
-            std::fs::write(
-                bench.work.join("gen.cmd"),
-                "@echo building %1\r\n@echo {\"pid\": \"%1\", \"differ\": 0}\r\n",
-            )
-            .unwrap();
-        } else {
-            std::fs::write(
-                bench.work.join("gen.sh"),
-                "echo building $1\necho \"{\\\"pid\\\": \\\"$1\\\", \\\"differ\\\": 0}\"\n",
-            )
-            .unwrap();
-        }
-        let generate = if cfg!(windows) {
-            // `.\`: with NoDefaultCurrentDirectoryInExePath set, as Claude Code sets it, cmd will
-            // not run a bare name from the folder it is in.
-            json!(["cmd", "/C", ".\\gen.cmd", "${pid}"])
-        } else {
-            json!(["sh", "gen.sh", "${pid}"])
-        };
+        let generate = bench.shell(
+            "echo building %1\r\necho {\"pid\": \"%1\", \"differ\": 0}",
+            "echo building $1; echo \"{\\\"pid\\\": \\\"$1\\\", \\\"differ\\\": 0}\"",
+        );
+        // Its argument: the script reads the item as %1 / $1.
+        let mut generate = generate.as_array().unwrap().clone();
+        generate.push(json!("${pid}"));
         let id = bench
             .submit(json!({
                 "label": "wings",
@@ -3241,9 +3535,9 @@ mod end_to_end {
         let id = bench
             .submit(json!({"steps": [{
                 "id": "check",
-                "run": shell("if exist fixed.txt (echo fine) else (echo broken & exit 1)",
+                "run": bench.shell("if exist fixed.txt (echo fine) else (echo broken & exit 1)",
                              "if [ -f fixed.txt ]; then echo fine; else echo broken; exit 1; fi"),
-                "repair": [{"id": "fix", "run": shell("echo x> fixed.txt", "echo x > fixed.txt")}],
+                "repair": [{"id": "fix", "run": bench.shell("echo x> fixed.txt", "echo x > fixed.txt")}],
             }]}))
             .await
             .unwrap();
@@ -3261,7 +3555,7 @@ mod end_to_end {
         let id = bench
             .submit(json!({"steps": [{
                 "id": "flaky",
-                "run": shell(
+                "run": bench.shell(
                     "if exist once.txt (echo ok) else (echo x> once.txt & echo server overloaded & exit 1)",
                     "if [ -f once.txt ]; then echo ok; else echo x > once.txt; echo server overloaded; exit 1; fi"),
                 "retryOn": ["/overload(ed)?/"],
@@ -3278,8 +3572,8 @@ mod end_to_end {
         let bench = bench("resume");
         let id = bench
             .submit(json!({"steps": [
-                {"id": "count", "run": shell("echo x>> count.txt", "echo x >> count.txt")},
-                {"id": "need", "run": shell("if exist ready.txt (echo ready) else (echo not ready & exit 1)",
+                {"id": "count", "run": bench.shell("echo x>> count.txt", "echo x >> count.txt")},
+                {"id": "need", "run": bench.shell("if exist ready.txt (echo ready) else (echo not ready & exit 1)",
                                             "if [ -f ready.txt ]; then echo ready; else echo not ready; exit 1; fi")},
             ]}))
             .await
@@ -3301,7 +3595,7 @@ mod end_to_end {
         let bench = bench("cancel");
         let id = bench
             .submit(json!({"steps": [
-                {"id": "long", "run": shell("ping -n 120 127.0.0.1 > nul", "sleep 120")},
+                {"id": "long", "run": bench.shell("ping -n 120 127.0.0.1 > nul", "sleep 120")},
                 {"id": "after", "note": "never"},
             ]}))
             .await
@@ -3314,6 +3608,52 @@ mod end_to_end {
         assert_eq!(run.state, State::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(run.items[0].step("after").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_step_timeout_ends_the_process_and_says_so_in_its_log() {
+        let bench = bench("timeout");
+        let id = bench
+            .submit(json!({"steps": [{
+                "id": "slow",
+                "run": bench.shell("ping -n 120 127.0.0.1 > nul", "sleep 120"),
+                "timeoutSeconds": 2,
+            }]}))
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let run = bench.settle(&id).await;
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(run.state, State::Failed);
+        let record = run.items[0].step("slow").unwrap();
+        assert!(record.line.contains("timed out"), "{}", record.line);
+        // The process's own timer ran, so the log was finished with its footer.
+        let log = std::fs::read_to_string(record.log.as_ref().unwrap()).unwrap();
+        assert!(log.contains("# "), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_repair_runs_on_every_pass_not_only_the_first() {
+        let bench = bench("repairs");
+        let id = bench
+            .submit(json!({"steps": [{
+                "id": "check",
+                "run": bench.shell(
+                    "if exist fix2.txt (echo fine) else (echo broken & exit 1)",
+                    "if [ -f fix2.txt ]; then echo fine; else echo broken; exit 1; fi"),
+                "attempts": 3,
+                // The first pass writes fix1, the second fix2: only a repair that runs twice passes.
+                "repair": [{"id": "fix", "run": bench.shell(
+                    "echo x>> fixes.txt & if exist fix1.txt (echo x> fix2.txt) else (echo x> fix1.txt)",
+                    "echo x >> fixes.txt; if [ -f fix1.txt ]; then echo x > fix2.txt; else echo x > fix1.txt; fi")}],
+            }]}))
+            .await
+            .unwrap();
+        let run = bench.settle(&id).await;
+        assert_eq!(run.state, State::Done, "{}", run.summary(now_millis()));
+        assert_eq!(run.items[0].step("check").unwrap().attempts, 3);
+        let fixes = std::fs::read_to_string(bench.work.join("fixes.txt")).unwrap();
+        assert_eq!(fixes.lines().count(), 2, "the repair ran only once");
     }
 
     #[tokio::test]
@@ -3356,7 +3696,7 @@ mod end_to_end {
         let bench = bench("restart");
         let id = bench
             .submit(
-                json!({"steps": [{"id": "long", "run": shell("ping -n 120 127.0.0.1 > nul", "sleep 120")}]}),
+                json!({"steps": [{"id": "long", "run": bench.shell("ping -n 120 127.0.0.1 > nul", "sleep 120")}]}),
             )
             .await
             .unwrap();

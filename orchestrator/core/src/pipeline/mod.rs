@@ -24,6 +24,8 @@
 //! - [`runner`] — the executor, and the store that keeps runs on disk
 
 pub mod expect;
+#[cfg(test)]
+mod game_tests;
 pub mod images;
 pub mod process;
 pub mod record;

@@ -39,7 +39,15 @@ pub async fn run(
     mut cancel: watch::Receiver<bool>,
 ) -> Result<Outcome> {
     let (program, arguments) = argv.split_first().context("no program to run")?;
-    let mut command = tokio::process::Command::new(program);
+    // A relative program path means the step's folder. Left as it is, it would be found from the
+    // orchestrator's own working folder, wherever it was started.
+    let named = program;
+    let program = if (program.contains('/') || program.contains('\\')) && Path::new(program).is_relative() {
+        cwd.join(program).into_os_string()
+    } else {
+        std::ffi::OsString::from(program)
+    };
+    let mut command = tokio::process::Command::new(&program);
     command
         .args(arguments)
         .current_dir(cwd)
@@ -72,7 +80,7 @@ pub async fn run(
 
     let mut child = command.spawn().with_context(|| {
         format!(
-            "could not start '{program}' in {}. Is it installed and on PATH?",
+            "could not start '{named}' in {}. Is it installed and on PATH?",
             cwd.display()
         )
     })?;

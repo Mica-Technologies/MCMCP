@@ -36,6 +36,16 @@ impl Caller {
         }
     }
 
+    /// A caller whose id stays the same across restarts: a pipeline's, so what it holds in a game
+    /// (a lease) is still its own when it resumes. Never one of the `c<N>` ids [`Caller::new`] hands
+    /// out.
+    pub fn with_id(id: impl Into<String>) -> Self {
+        Caller {
+            id: id.into(),
+            name: OnceLock::new(),
+        }
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }

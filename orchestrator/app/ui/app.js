@@ -874,7 +874,9 @@ async function renderPipelines() {
 function paintPipelineBadge() {
   const badge = $("pipelines-badge");
   const running = pipelines.filter((run) => ACTIVE_STATES.has(run.state)).length;
-  const attention = pipelines.filter((run) => ATTENTION_STATES.has(run.state) && !run.ended).length;
+  // A failed one counts for half a day: long enough to be seen, not forever.
+  const attention = pipelines.filter((run) => ATTENTION_STATES.has(run.state) &&
+    (!run.ended || Date.now() - run.ended < 12 * 3600 * 1000)).length;
   const count = running + attention;
   badge.hidden = count === 0;
   badge.textContent = String(count);
@@ -915,7 +917,7 @@ function renderPipeline(run) {
         <div class="task-list-meta">
           <span title="The MCP client that submitted it">by ${escapeHtml(run.submittedBy || "unknown")}</span>
           <span>started ${formatAgo(run.created)}</span>
-          ${elapsed ? `<span>${run.ended ? "took" : "running"} ${formatDuration(elapsed)}</span>` : ""}
+          ${elapsed ? `<span>${run.ended ? "took" : ACTIVE_STATES.has(run.state) ? "running" : "ran"} ${formatDuration(elapsed)}</span>` : ""}
           ${keyed ? `<span>${settled}/${run.items.total} items</span>` : ""}
           ${run.items.failed ? `<span class="bad">${run.items.failed} failed</span>` : ""}
         </div>
