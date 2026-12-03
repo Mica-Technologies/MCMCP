@@ -159,6 +159,14 @@ public final class ClientCompanion {
         return result;
     }
 
+    /**
+     * Whether {@link #callServerTool} has a companion to send on: false means a call refused for that
+     * reason sent nothing.
+     */
+    public static boolean isConnectedForCalls() {
+        return forwarder != null && endpoint != null;
+    }
+
     /** A tool result's first text block, for an error message. */
     public static String textOf(JsonObject result) {
         com.google.gson.JsonArray content = Json.getArray(result, "content");

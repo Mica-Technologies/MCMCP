@@ -38,6 +38,11 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
  *
  * <p>Every MCMCP teleport, and any other jump of {@link #JUMP_BLOCKS} or more, is checked a few seconds
  * later and logged, and healed when {@code display.healChunksAfterTeleport} is on.
+ *
+ * <p>The grid's move is the usual cause, and it has a cheap cure of its own (#242):
+ * {@link #remeshStranded} queues just the sections the move left with no mesh. Those were missed by
+ * the first form of this check, which counted only sections holding blocks: a player hovering after a
+ * screenshot trip is ringed by air sections, and an unbuilt air section hides everything behind it.
  */
 public final class ChunkRenderHealth {
 
@@ -47,6 +52,21 @@ public final class ChunkRenderHealth {
     /** How long after a teleport the chunks round the player are checked. */
     static final long FIRST_CHECK_MILLIS = 6_000L;
     static final long SECOND_CHECK_MILLIS = 16_000L;
+
+    /** How long after a teleport the sections a grid move left unbuilt are first queued (#242). */
+    static final long EARLY_REMESH_MILLIS = 1_500L;
+
+    /**
+     * {@link #remeshStranded} round the render view: the player, or a detached camera while a screenshot
+     * has one up. Client thread.
+     */
+    public static int remeshAtView(Minecraft mc) {
+        net.minecraft.entity.Entity view = mc.getRenderViewEntity();
+        if (view == null) {
+            view = mc.player;
+        }
+        return view == null ? -1 : remeshStranded(mc, view.posX, view.posZ);
+    }
 
     /** Chunks each side of the player's that a teleport check looks at. */
     static final int CHECK_RADIUS = 2;
@@ -68,6 +88,11 @@ public final class ChunkRenderHealth {
         public int built;
         public int queued;
         public int unbuilt;
+        /**
+         * Sections, air included, in loaded chunks, with no mesh and nothing queued to build one: left
+         * so by a move of the renderer's grid (#242). {@link #remeshStranded} queues them.
+         */
+        public int stranded;
         public boolean frustumReadable = true;
 
         /** Enough unbuilt sections that a rebuild is due, not a few tile-entity-only ones. */
@@ -76,7 +101,7 @@ public final class ChunkRenderHealth {
         }
 
         public boolean healthy() {
-            return absent == 0 && !needsRebuild();
+            return absent == 0 && stranded == 0 && !needsRebuild();
         }
 
         public JsonObject toJson() {
@@ -87,6 +112,7 @@ public final class ChunkRenderHealth {
             json.addProperty("sectionsBuilt", built);
             json.addProperty("sectionsQueued", queued);
             json.addProperty("sectionsUnbuilt", unbuilt);
+            json.addProperty("sectionsStranded", stranded);
             if (!frustumReadable) {
                 json.addProperty("note", "The renderer's chunk grid could not be read, so only arrival was checked.");
             }
@@ -143,11 +169,17 @@ public final class ChunkRenderHealth {
                 ExtendedBlockStorage[] storage = chunk.getBlockStorageArray();
                 for (int sy = fromY; sy <= toY; sy++) {
                     ExtendedBlockStorage section = storage[sy];
+                    RenderChunk renderChunk = grid[(dx * side + dz) * 16 + sy];
+                    if (renderChunk != null && !renderChunk.needsUpdate()
+                        && renderChunk.getCompiledChunk() == CompiledChunk.DUMMY) {
+                        // Air included: an unbuilt air section stops the renderer's search as surely as
+                        // a solid one, and a player hovering is surrounded by them (#242).
+                        report.stranded++;
+                    }
                     if (section == Chunk.NULL_BLOCK_STORAGE || section.isEmpty()) {
                         continue;
                     }
                     report.sections++;
-                    RenderChunk renderChunk = grid[(dx * side + dz) * 16 + sy];
                     if (renderChunk == null || renderChunk.needsUpdate()) {
                         report.queued++;
                         continue;
@@ -168,6 +200,74 @@ public final class ChunkRenderHealth {
     /** Rebuilds every chunk mesh, as F3+A does. Client thread. */
     public static void rebuild(Minecraft mc) {
         mc.renderGlobal.loadRenderers();
+    }
+
+    /**
+     * Queues for building every render section a move of the renderer's grid left with no mesh and
+     * nothing to build it (#242): the cheap, targeted half of F3+A. Client thread.
+     *
+     * <p>When the grid follows the view a long way, {@code ViewFrustum.updateChunkPositions} gives each
+     * section that changes place a new position through {@code RenderChunk.setPosition}, which drops its
+     * mesh ({@code stopCompileTask}: {@code CompiledChunk.DUMMY}) and does not mark it for building.
+     * Vanilla counts on the chunk packet that arrives after the move to mark it. A section whose chunk
+     * the client already held, or whose packet was taken while the grid still stood at the camera, is
+     * left a {@code DUMMY} for good. {@code DUMMY} answers no to every visibility question, so the
+     * renderer's search outwards from the player stops at it: a ring of these round the player, air
+     * sections included, hides the whole world, and the player floats in a void until F3+A.
+     *
+     * <p>Only sections whose chunk is loaded here are queued; one whose chunk has not arrived is marked
+     * by its packet when it does. Sections already built, or already marked, are left alone.
+     *
+     * @param centreX where the grid should be centred: the render view's position
+     * @return how many sections were queued; -1 when the grid cannot be read, or has not yet followed
+     *         the view to {@code centreX, centreZ} (try again after a frame)
+     */
+    public static int remeshStranded(Minecraft mc, double centreX, double centreZ) {
+        if (mc.world == null) {
+            return -1;
+        }
+        ViewFrustum frustum = frustum(mc.renderGlobal);
+        if (frustum == null || frustum.renderChunks == null || frustum.renderChunks.length == 0) {
+            return -1;
+        }
+        int minX = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        int maxZ = Integer.MIN_VALUE;
+        for (RenderChunk renderChunk : frustum.renderChunks) {
+            if (renderChunk == null) {
+                continue;
+            }
+            BlockPos at = renderChunk.getPosition();
+            minX = Math.min(minX, at.getX());
+            maxX = Math.max(maxX, at.getX());
+            minZ = Math.min(minZ, at.getZ());
+            maxZ = Math.max(maxZ, at.getZ());
+        }
+        if (minX == Integer.MAX_VALUE
+            || !GridCentre.centredOn(minX, maxX, MathHelper.floor(centreX))
+            || !GridCentre.centredOn(minZ, maxZ, MathHelper.floor(centreZ))) {
+            return -1;
+        }
+        int queued = 0;
+        for (RenderChunk renderChunk : frustum.renderChunks) {
+            if (renderChunk == null || renderChunk.needsUpdate() || renderChunk.getCompiledChunk() != CompiledChunk.DUMMY) {
+                continue;
+            }
+            BlockPos at = renderChunk.getPosition();
+            Chunk chunk = mc.world.getChunkProvider().getLoadedChunk(at.getX() >> 4, at.getZ() >> 4);
+            if (chunk == null || chunk.isEmpty()) {
+                continue;
+            }
+            renderChunk.setNeedsUpdate(false);
+            queued++;
+        }
+        if (queued > 0) {
+            // The search outwards from the player is redone only when something says so; a player
+            // hovering still would otherwise keep the one that stopped at these sections.
+            mc.renderGlobal.setDisplayListEntitiesDirty();
+        }
+        return queued;
     }
 
     /**
@@ -255,6 +355,7 @@ public final class ChunkRenderHealth {
         private int checksDone;
         private boolean resentOnce;
         private boolean rebuiltOnce;
+        private boolean remeshedEarly;
 
         @SubscribeEvent
         public void onTick(TickEvent.ClientTickEvent event) {
@@ -278,6 +379,7 @@ public final class ChunkRenderHealth {
                     checksDone = 0;
                     resentOnce = false;
                     rebuiltOnce = false;
+                    remeshedEarly = false;
                 }
             }
             lastX = x;
@@ -287,6 +389,16 @@ public final class ChunkRenderHealth {
                 return;
             }
             long since = System.currentTimeMillis() - jumpedAt;
+            if (!remeshedEarly && since >= EARLY_REMESH_MILLIS && McmcpConfig.isHealChunksAfterTeleport()) {
+                // Cheap, so done at once rather than waiting for the first check: by now the grid has
+                // followed the player, and a section it left unbuilt will not be built by anything else.
+                remeshedEarly = true;
+                int queued = remeshAtView(mc);
+                if (queued > 0) {
+                    Mcmcp.LOGGER.info("MCMCP chunk check " + since / 1000L + " s after a " + Math.round(jumpBlocks)
+                        + "-block jump: queued " + queued + " render sections the move left unbuilt");
+                }
+            }
             if (since < (checksDone == 0 ? FIRST_CHECK_MILLIS : SECOND_CHECK_MILLIS)) {
                 return;
             }
@@ -302,7 +414,16 @@ public final class ChunkRenderHealth {
             json.addProperty("secondsAfter", since / 1000L);
             json.addProperty("at", System.currentTimeMillis());
             String action = "none";
-            if (heal && report.needsRebuild() && !rebuiltOnce) {
+            boolean remeshed = false;
+            if (heal && report.stranded > 0) {
+                int queued = remeshAtView(mc);
+                if (queued > 0) {
+                    action = "queued " + queued + " render sections the move left unbuilt";
+                    // Those are being built now: a full rebuild on top is not due for what they explain.
+                    remeshed = true;
+                }
+            }
+            if (heal && report.needsRebuild() && !rebuiltOnce && !remeshed) {
                 // Once per jump: a rebuild is a hitch, and one that did not help will not on a second go.
                 rebuiltOnce = true;
                 rebuild(mc);
@@ -326,7 +447,8 @@ public final class ChunkRenderHealth {
             lastTeleportCheck = json;
             String line = "MCMCP chunk check " + since / 1000L + " s after a " + Math.round(jumpBlocks)
                 + "-block jump: " + report.absent + " of " + report.columns + " chunks absent, " + report.unbuilt
-                + " of " + report.sections + " sections unbuilt, " + report.queued + " queued; " + action;
+                + " of " + report.sections + " sections unbuilt, " + report.queued + " queued, " + report.stranded
+                + " left unbuilt by the grid's move; " + action;
             if (report.healthy()) {
                 Mcmcp.LOGGER.debug(line);
             }

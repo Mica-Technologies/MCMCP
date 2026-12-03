@@ -146,6 +146,15 @@ public final class ScreenshotImages {
      * wants side by side, without a round trip and a full-size image for each.
      */
     public static BufferedImage contactSheet(List<BufferedImage> frames, int maxDimension) {
+        return contactSheet(frames, maxDimension, null);
+    }
+
+    /**
+     * {@link #contactSheet(List, int)} with each frame labelled by {@code labels} instead of its place:
+     * a view's own number, on a second sheet or after a view that failed.
+     */
+    public static BufferedImage contactSheet(List<BufferedImage> frames, int maxDimension,
+                                             @javax.annotation.Nullable List<String> labels) {
         int count = frames.size();
         int columns = sheetColumns(count);
         int rows = (count + columns - 1) / columns;
@@ -173,7 +182,7 @@ public final class ScreenshotImages {
                 int left = (i % columns) * (tileWidth + gap);
                 int top = (i / columns) * (tileHeight + gap);
                 g.drawImage(frames.get(i), left, top, tileWidth, tileHeight, null);
-                String label = String.valueOf(i + 1);
+                String label = labels != null && i < labels.size() ? labels.get(i) : String.valueOf(i + 1);
                 int labelHeight = g.getFontMetrics().getHeight();
                 int labelWidth = g.getFontMetrics().stringWidth(label) + 8;
                 g.setColor(Color.BLACK);

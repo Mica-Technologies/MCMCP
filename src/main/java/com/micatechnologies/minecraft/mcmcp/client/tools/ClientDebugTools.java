@@ -131,9 +131,14 @@ public final class ClientDebugTools {
                 + "client_sequence with a screenshot step.\n\n"
                 + "One perspective is the default. 'views' adds more: [{from, look_at | yaw/pitch, fov?, "
                 + "fullbright?}...] (up to " + MAX_VIEWS + "), each rendered as above, and with this call's own "
-                + "view as frame 1, tiled and numbered into one contact sheet under max_dimension: one image "
-                + "and one call where several would each cost a turn and a full-size image. With bringPlayer, the "
-                + "player is moved on to each view whose chunks this client lacks, and home once at the end.")
+                + "view as frame 1, tiled and numbered into contact sheets of up to " + ContactSheets.PER_SHEET
+                + " frames under max_dimension: <name>_sheet.png, or <name>_sheet_1.png, _2 ... when there are "
+                + "more frames than fit on one (sheets lists each with its frames). One call where several would "
+                + "each cost a turn and a full-size image. With bringPlayer, the player is moved on to each view "
+                + "whose chunks this client lacks, and home once at the end.\n\n"
+                + "With bringPlayer the result says where the player started (startedAt), how many moves the trip "
+                + "made (hops, the one to the first camera included), and whether they are back there "
+                + "(returnedHome).")
             .schema(JsonSchema.object()
                 .string("name", "File name for the screenshot, without a path. '.png' is appended if "
                     + "missing. Defaults to a timestamped name.")
@@ -173,7 +178,7 @@ public final class ClientDebugTools {
                     + "player block, a script's agent): the trip runs under it instead of taking its own.")
                 .string("agent", com.micatechnologies.minecraft.mcmcp.mcp.CallerId.AGENT_ARGUMENT)
                 .property("burst", Json.obj("type", "object"))
-                .property("views", Json.obj("type", "array"))
+                .property("views", viewsSchema())
                 .array("crop", "Keep only [x, y, width, height] of the frame: pixels, or fractions of it "
                     + "when all four are 0-1 ([0.25, 0.25, 0.5, 0.5] is the middle). Saved beside the full "
                     + "frame and returned as the path, at full resolution: an image costs by area, inline or "
@@ -632,7 +637,21 @@ public final class ClientDebugTools {
 
     /** Most frames one burst saves: each is a full-size PNG on disk. */
     static final int MAX_BURST = 32;
-    static final int MAX_VIEWS = 8;
+
+    /** Most extra views one call takes, so at most this plus one frames over its sheets. */
+    static final int MAX_VIEWS = ContactSheets.MAX_FRAMES - 1;
+
+    /** The 'views' schema, with its bound published: a model sends however many it is not told it cannot. */
+    private static JsonObject viewsSchema() {
+        JsonObject schema = new JsonObject();
+        schema.addProperty("type", "array");
+        schema.addProperty("description", "Extra perspectives, each {from, look_at | yaw/pitch, fov?, fullbright?, "
+            + "bringPlayer?}. Up to " + MAX_VIEWS + "; past " + (ContactSheets.PER_SHEET - 1) + " they go on "
+            + "more than one sheet.");
+        schema.addProperty("maxItems", MAX_VIEWS);
+        schema.add("items", Json.obj("type", "object"));
+        return schema;
+    }
 
     /** [x, y, z] to a hundredth of a block, or null when unknown. */
     private static JsonElement rounded(double[] at) {
@@ -666,7 +685,10 @@ public final class ClientDebugTools {
             return ToolResult.error("'views' is a list of {from, look_at | yaw/pitch, fov?, fullbright?}.");
         }
         if (raw.getAsJsonArray().size() > MAX_VIEWS) {
-            return ToolResult.error("At most " + MAX_VIEWS + " extra views. Nothing was captured.");
+            // Before anything moves the player.
+            return ToolResult.error("'views' has " + raw.getAsJsonArray().size() + " entries; one call takes at most "
+                + MAX_VIEWS + " (" + ContactSheets.MAX_FRAMES + " frames with its own view). Nothing was captured "
+                + "and the player was not moved. Split them over calls.");
         }
         if (context.has("burst")) {
             return ToolResult.error("'views' and 'burst' do not combine. Nothing was captured.");
@@ -724,8 +746,10 @@ public final class ClientDebugTools {
         JsonArray failed = new JsonArray();
         JsonArray stoodAt = new JsonArray();
         List<BufferedImage> frames = new java.util.ArrayList<>();
+        // The view each frame is of, from 1: its label on the sheet, since a failed view leaves a gap.
+        List<String> frameViews = new java.util.ArrayList<>();
         double[] standing = ownFrom;
-        int hops = 0;
+        String returnFailure = null;
         try {
             for (int i = 0; i < shots.size(); i++) {
                 JsonObject args = shots.get(i);
@@ -749,7 +773,6 @@ public final class ClientDebugTools {
                                 com.micatechnologies.minecraft.mcmcp.client.PlayerShuttle.hop(context, trip, camera);
                                 standing = camera;
                                 hopped = true;
-                                hops++;
                             }
                             catch (IllegalStateException e) {
                                 // Where they are now is unknown: the next view moves them again, and
@@ -767,7 +790,8 @@ public final class ClientDebugTools {
                     JsonObject at = new JsonObject();
                     at.addProperty("view", i + 1);
                     at.add("at", rounded(standing));
-                    if (hopped) {
+                    // The first view's camera is a move too (#235): the one bring made, out from home.
+                    if (hopped || i == 0) {
                         at.addProperty("hopped", true);
                     }
                     stoodAt.add(at);
@@ -787,47 +811,95 @@ public final class ClientDebugTools {
                 }
                 paths.add(path);
                 frames.add(frame);
+                frameViews.add(String.valueOf(i + 1));
             }
         }
         finally {
             if (trip != null) {
-                com.micatechnologies.minecraft.mcmcp.client.PlayerShuttle.back(context, trip,
-                    Double.isNaN(standing[0]) ? ownFrom : standing);
+                // Once, at the end, to the home the trip took before its first move (#235).
+                try {
+                    com.micatechnologies.minecraft.mcmcp.client.PlayerShuttle.back(context, trip,
+                        Double.isNaN(standing[0]) ? ownFrom : standing);
+                }
+                catch (IllegalStateException e) {
+                    // Said loudly below, with the frames that were taken: they are real.
+                    returnFailure = e.getMessage();
+                }
             }
         }
+        JsonObject json = new JsonObject();
+        if (failed.size() > 0) {
+            json.add("failed", failed);
+        }
+        if (trip != null) {
+            json.add("playerStoodAt", stoodAt);
+            trip.report(json);
+        }
         if (frames.isEmpty()) {
-            return ToolResult.error("No view was captured: " + failed + ".");
+            // Never a reply shaped like success with no sheet in it.
+            return ToolResult.error("No view was captured, so no sheet was made: " + failed + "."
+                + (returnFailure != null ? " " + returnFailure : "")).withStructured(json);
         }
 
         int maxDimension = context.getBoundedInt("max_dimension", ScreenshotImages.DEFAULT_MAX_DIMENSION,
             ScreenshotImages.MIN_MAX_DIMENSION, ScreenshotImages.PROVIDER_CEILING);
-        BufferedImage sheet = ScreenshotImages.contactSheet(frames, maxDimension);
-        File sheetFile = new File(new File(paths.get(0).getAsString()).getParentFile(), base + "_sheet.png");
-        byte[] png = ScreenshotImages.toPng(sheet);
-        Files.write(sheetFile.toPath(), png);
-
-        JsonObject json = new JsonObject();
-        json.addProperty("sheet", sheetFile.getAbsolutePath());
-        json.addProperty("views", frames.size());
-        json.addProperty("columns", ScreenshotImages.sheetColumns(frames.size()));
-        json.addProperty("width", sheet.getWidth());
-        json.addProperty("height", sheet.getHeight());
-        json.addProperty("approximateTokens", ScreenshotImages.approximateTokens(sheet.getWidth(), sheet.getHeight()));
-        json.add("frames", paths);
-        json.addProperty("layout", "frames numbered from 1 in reading order; 1 is this call's own view");
-        if (failed.size() > 0) {
-            json.add("failed", failed);
-            json.addProperty("warning", failed.size() + " of " + shots.size() + " views failed and are not on the "
-                + "sheet; see failed. The sheet's frames are the others, in order.");
+        File folder = new File(paths.get(0).getAsString()).getParentFile();
+        List<List<Integer>> pages = ContactSheets.pages(frames.size());
+        JsonArray sheets = new JsonArray();
+        List<byte[]> pngs = new java.util.ArrayList<>();
+        int tokens = 0;
+        for (int p = 0; p < pages.size(); p++) {
+            List<BufferedImage> pageFrames = new java.util.ArrayList<>();
+            List<String> labels = new java.util.ArrayList<>();
+            JsonArray pageViews = new JsonArray();
+            for (int index : pages.get(p)) {
+                pageFrames.add(frames.get(index));
+                labels.add(frameViews.get(index));
+                pageViews.add(Integer.parseInt(frameViews.get(index)));
+            }
+            BufferedImage sheet = ScreenshotImages.contactSheet(pageFrames, maxDimension, labels);
+            File sheetFile = new File(folder, ContactSheets.fileName(base, p, pages.size()));
+            byte[] png = ScreenshotImages.toPng(sheet);
+            Files.write(sheetFile.toPath(), png);
+            pngs.add(png);
+            int cost = ScreenshotImages.approximateTokens(sheet.getWidth(), sheet.getHeight());
+            tokens += cost;
+            JsonObject entry = new JsonObject();
+            entry.addProperty("path", sheetFile.getAbsolutePath());
+            entry.addProperty("frames", pageFrames.size());
+            entry.add("views", pageViews);
+            entry.addProperty("columns", ScreenshotImages.sheetColumns(pageFrames.size()));
+            entry.addProperty("width", sheet.getWidth());
+            entry.addProperty("height", sheet.getHeight());
+            sheets.add(entry);
+            if (p == 0) {
+                // The first sheet's shape at the top, as a one-sheet result always had it.
+                json.addProperty("sheet", sheetFile.getAbsolutePath());
+                json.addProperty("columns", ScreenshotImages.sheetColumns(pageFrames.size()));
+                json.addProperty("width", sheet.getWidth());
+                json.addProperty("height", sheet.getHeight());
+            }
         }
-        if (trip != null) {
-            json.add("playerStoodAt", stoodAt);
-            json.addProperty("hops", hops);
-            trip.report(json);
+        json.add("sheets", sheets);
+        json.addProperty("views", frames.size());
+        json.addProperty("approximateTokens", tokens);
+        json.add("frames", paths);
+        json.addProperty("layout", "each frame is labelled with its view's number, 1 being this call's own view; up to "
+            + ContactSheets.PER_SHEET + " frames a sheet, in order");
+        if (failed.size() > 0) {
+            json.addProperty("warning", failed.size() + " of " + shots.size() + " views failed and are not on the "
+                + "sheet; see failed.");
+        }
+        if (returnFailure != null) {
+            // The frames are real, so they are listed; the player is not home, which is the news.
+            return ToolResult.error(returnFailure + " The views were captured: " + sheets.size() + " sheet(s), first at "
+                + json.get("sheet").getAsString() + ".").withStructured(json);
         }
         ToolResult result = ToolResult.structured(json);
         if (context.getBoolean("inline", false)) {
-            result.withContent(McpContent.image(png, "image/png"));
+            for (byte[] png : pngs) {
+                result.withContent(McpContent.image(png, "image/png"));
+            }
         }
         return result;
     }
@@ -1146,6 +1218,12 @@ public final class ClientDebugTools {
                 // built, the renderer will not build them on its own, and the frame would be void (#207).
                 rebuilt = context.onGameThread(() -> {
                     Minecraft mc = Minecraft.getMinecraft();
+                    // The cheap cure first (#242): the sections the grid's move to the camera left unbuilt.
+                    int remeshed = ChunkRenderHealth.remeshStranded(mc, camera[0], camera[2]);
+                    if (remeshed > 0) {
+                        view.addProperty("remeshedSections", remeshed);
+                        return true;
+                    }
                     if (ChunkRenderHealth.check(mc, ChunkRenderHealth.Report.DEFAULT_RADIUS).needsRebuild()) {
                         ChunkRenderHealth.rebuild(mc);
                         return true;

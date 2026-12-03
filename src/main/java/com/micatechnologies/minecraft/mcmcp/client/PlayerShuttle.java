@@ -30,8 +30,13 @@ import org.lwjgl.opengl.Display;
  */
 public final class PlayerShuttle {
 
-    /** Where the player was, to put them back exactly. */
+    /**
+     * Where the player was, to put them back exactly. The home is taken once, before the first move,
+     * and nothing on the trip changes it (#235).
+     */
     public static final class Trip {
+        /** Home, the moves made from it, and how the trip ended. */
+        public final TripHome home;
         final double x;
         final double y;
         final double z;
@@ -45,35 +50,27 @@ public final class PlayerShuttle {
         /** When the player was taken: a person's input after it means they took the player back. */
         final long startedMillis = System.currentTimeMillis();
 
-        /** Set by {@link #back} when a person took the player over, so they were left where they are. */
-        @javax.annotation.Nullable
-        public volatile String notReturned;
-
-        /** What a result says about the return: where they went back to, or why they did not. */
+        /**
+         * What a result says about the trip: where home was ({@code startedAt}), how many moves it made
+         * ({@code hops}, the one to the first camera included), and whether the player is home again
+         * ({@code returnedHome}, with {@code playerReturnedTo} or {@code playerNotReturned}).
+         */
         public void report(JsonObject json) {
-            if (notReturned != null) {
-                json.addProperty("playerNotReturned", notReturned);
-            }
-            else {
-                json.add("playerReturnedTo", toJson());
-            }
+            home.report(json);
         }
 
-        Trip(double x, double y, double z, float yaw, float pitch, boolean flying) {
-            this.x = x;
-            this.y = y;
-            this.z = z;
-            this.yaw = yaw;
-            this.pitch = pitch;
-            this.flying = flying;
+        Trip(TripHome home) {
+            this.home = home;
+            this.x = home.x;
+            this.y = home.y;
+            this.z = home.z;
+            this.yaw = home.yaw;
+            this.pitch = home.pitch;
+            this.flying = home.flying;
         }
 
         public JsonObject toJson() {
-            JsonObject json = new JsonObject();
-            json.addProperty("x", Math.round(x * 100.0D) / 100.0D);
-            json.addProperty("y", Math.round(y * 100.0D) / 100.0D);
-            json.addProperty("z", Math.round(z * 100.0D) / 100.0D);
-            return json;
+            return home.position();
         }
     }
 
@@ -172,14 +169,27 @@ public final class PlayerShuttle {
             // Moved since: whoever moved them chose the new spot, so it is the one to come back to.
             stranded = null;
             strandedAt = null;
-            return new Trip(mc.player.posX, mc.player.posY, mc.player.posZ, mc.player.rotationYaw,
-                mc.player.rotationPitch, mc.player.capabilities.isFlying);
+            return new Trip(new TripHome(mc.player.posX, mc.player.posY, mc.player.posZ, mc.player.rotationYaw,
+                mc.player.rotationPitch, mc.player.capabilities.isFlying));
         });
         if (checked instanceof String) {
             throw new IllegalStateException((String) checked);
         }
         Trip trip = (Trip) checked;
-        teleport(context, to[0], to[1], to[2], trip.yaw, trip.pitch, true, slotWaitMillis);
+        try {
+            teleport(context, to[0], to[1], to[2], trip.yaw, trip.pitch, true, slotWaitMillis);
+        }
+        catch (TeleportUncertain e) {
+            // The move may still be made after this answer (#235): queued behind other work on the server,
+            // it used to land later with nobody to bring the player back, and the next call took the
+            // camera for home. The return goes in behind it, so it is the move that counts.
+            trip.home.moved();
+            back(context, trip, to);
+            throw new IllegalStateException(e.getMessage() + " " + (trip.home.isHome()
+                ? "The player was sent home behind it, and is there."
+                : "The return home after it did not complete: " + trip.home.why()));
+        }
+        trip.home.moved();
         try {
             waitUntilAt(context, to[0], to[1], to[2]);
         }
@@ -202,7 +212,15 @@ public final class PlayerShuttle {
      *         trip's {@link #back} still applies
      */
     public static void hop(ToolContext context, Trip trip, double[] to) throws Exception {
-        teleport(context, to[0], to[1], to[2], trip.yaw, trip.pitch, true, HOP_SLOT_WAIT_MILLIS);
+        try {
+            teleport(context, to[0], to[1], to[2], trip.yaw, trip.pitch, true, HOP_SLOT_WAIT_MILLIS);
+        }
+        catch (TeleportUncertain e) {
+            // Counted: it may yet be made. The trip's return goes in behind it either way.
+            trip.home.moved();
+            throw e;
+        }
+        trip.home.moved();
         waitUntilAt(context, to[0], to[1], to[2]);
     }
 
@@ -219,15 +237,50 @@ public final class PlayerShuttle {
     public static void back(ToolContext context, Trip trip, double[] from) throws Exception {
         try {
             returnPlayer(context, trip, from);
+            trip.home.returned();
         }
         catch (PersonTookOver e) {
             // Not a failure: the player is the person's now.
-            trip.notReturned = e.getMessage();
+            trip.home.personTookOver(e.getMessage());
+        }
+        catch (IllegalStateException e) {
+            trip.home.stranded(e.getMessage());
+            throw e;
         }
         finally {
             giveTurnBack(context, Minecraft.getMinecraft().getSession().getUsername(), trip.turn);
         }
+        if (trip.home.isHome()) {
+            trip.home.sectionsRemeshed(remeshAtHome(context, trip.x, trip.z));
+        }
     }
+
+    /**
+     * Has the renderer build the sections round home that the move back left without a mesh (#242),
+     * once its chunk grid has followed the player there. See {@link ChunkRenderHealth#remeshStranded}.
+     * Never throws: the player is home whatever this finds.
+     *
+     * @return how many sections were queued, or -1 when the grid did not come home in time to look
+     */
+    private static int remeshAtHome(ToolContext context, double x, double z) {
+        try {
+            long deadline = System.currentTimeMillis() + REMESH_WAIT_MILLIS;
+            while (true) {
+                // A frame first: the grid follows the render view entity in setupTerrain, once a frame.
+                ClientFrameClock.await(1, 0, 500L);
+                int queued = context.onGameThread(() -> ChunkRenderHealth.remeshStranded(Minecraft.getMinecraft(), x, z));
+                if (queued >= 0 || System.currentTimeMillis() >= deadline) {
+                    return queued;
+                }
+            }
+        }
+        catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /** How long the return waits for the renderer's grid to follow the player home before it looks. */
+    private static final long REMESH_WAIT_MILLIS = 3_000L;
 
     private static void returnPlayer(ToolContext context, Trip trip, double[] from) throws Exception {
         String player = Minecraft.getMinecraft().getSession().getUsername();
@@ -511,8 +564,20 @@ public final class PlayerShuttle {
         long pause = 250L;
         JsonObject result;
         while (true) {
-            result = ClientCompanion.callServerTool("server_teleport_player", args, 15_000L,
-                context.getCaller().stamp());
+            try {
+                result = ClientCompanion.callServerTool("server_teleport_player", args, 15_000L,
+                    context.getCaller().stamp());
+            }
+            catch (IllegalStateException e) {
+                if (!ClientCompanion.isConnectedForCalls()) {
+                    // Nothing was sent: there is no companion to send it on.
+                    throw e;
+                }
+                // Sent, and no answer came back (a timeout, or the connection dropped): the server
+                // may still make the move.
+                throw new TeleportUncertain("The server did not answer the teleport (" + e.getMessage()
+                    + "), so it may still be made.");
+            }
             if (!outOfCallSlots(result) || System.currentTimeMillis() + pause > deadline) {
                 break;
             }
@@ -528,7 +593,25 @@ public final class PlayerShuttle {
             pause = Math.min(2_000L, pause * 2L);
         }
         if (result.has("isError") && result.get("isError").getAsBoolean()) {
+            JsonObject structured = com.micatechnologies.minecraft.mcmcp.json.Json.getObject(result, "structuredContent");
+            JsonObject busy = structured == null ? null : com.micatechnologies.minecraft.mcmcp.json.Json.getObject(structured, "busy");
+            if (busy != null && com.micatechnologies.minecraft.mcmcp.json.Json.getBoolean(busy, "effectUnknown", false)) {
+                // Started on the server and not finished when it answered: it may finish after this.
+                throw new TeleportUncertain("The server started the teleport and had not finished it when it "
+                    + "answered: " + ClientCompanion.textOf(result));
+            }
             throw new IllegalStateException("The server refused the teleport: " + ClientCompanion.textOf(result));
+        }
+    }
+
+    /**
+     * A move that may still be made after this caller was told it failed: one the server started and had
+     * not finished, or one it never answered. A trip sends the player home behind it rather than leave
+     * them to arrive at the camera later with nobody to bring them back (#235).
+     */
+    static final class TeleportUncertain extends IllegalStateException {
+        TeleportUncertain(String message) {
+            super(message);
         }
     }
 
@@ -580,7 +663,7 @@ public final class PlayerShuttle {
                 done.get(LOCAL_TELEPORT_WAIT_MILLIS, TimeUnit.MILLISECONDS);
             }
             catch (TimeoutException e) {
-                throw new IllegalStateException("The integrated server started the teleport and had not "
+                throw new TeleportUncertain("The integrated server started the teleport and had not "
                     + "finished it " + (2L * LOCAL_TELEPORT_WAIT_MILLIS / 1000L) + " seconds on; where the "
                     + "player is now is not known.");
             }

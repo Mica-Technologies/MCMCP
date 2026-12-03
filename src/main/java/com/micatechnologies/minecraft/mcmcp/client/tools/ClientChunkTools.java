@@ -34,7 +34,8 @@ public final class ClientChunkTools {
         McpRegistry.registerTool(McpTool.named("client_reload_chunks")
             .title("Reload the chunks round the player")
             .description("Check that the chunks round the player arrived and were drawn, and fix what did not: "
-                + "rebuild the chunk meshes, as F3+A does, when sections holding blocks were never built, and ask "
+                + "queue the sections a long move left with no mesh (sectionsStranded), rebuild every chunk mesh, "
+                + "as F3+A does, when sections holding blocks are still unbuilt, and ask "
                 + "the server (through the companion) to send again the chunks that never arrived. Use it when "
                 + "a screenshot after a teleport shows void where the world should be. Returns the check before "
                 + "and after, what was done, and the client's own check after its last teleport. 'force' "
@@ -61,18 +62,23 @@ public final class ClientChunkTools {
         final Object[] first = context.onGameThread(() -> {
             Minecraft mc = ClientStateTools.requireInWorld();
             ChunkRenderHealth.Report report = ChunkRenderHealth.check(mc, radius);
-            boolean rebuilt = force || report.needsRebuild();
+            // The cheap cure first (#242): only the sections the grid's move left with no mesh.
+            int remeshed = !force && report.stranded > 0 ? ChunkRenderHealth.remeshAtView(mc) : 0;
+            boolean rebuilt = force || (report.needsRebuild() && remeshed <= 0);
             if (rebuilt) {
                 ChunkRenderHealth.rebuild(mc);
             }
             boolean multiplayer = mc.getIntegratedServer() == null && mc.getSession() != null;
             return new Object[] {report.toJson(), rebuilt, report.absent, multiplayer,
                 multiplayer ? mc.getSession().getUsername() : null,
-                MathHelper.floor(mc.player.posX), MathHelper.floor(mc.player.posZ)};
+                MathHelper.floor(mc.player.posX), MathHelper.floor(mc.player.posZ), remeshed};
         });
         JsonObject json = new JsonObject();
         json.add("before", (JsonObject) first[0]);
         JsonArray actions = new JsonArray();
+        if ((Integer) first[7] > 0) {
+            actions.add("queued " + first[7] + " render sections the renderer's grid left unbuilt when it moved");
+        }
         if ((Boolean) first[1]) {
             actions.add("rebuilt chunk meshes (F3+A)");
         }

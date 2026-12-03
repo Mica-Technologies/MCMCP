@@ -365,8 +365,10 @@ to clear, but only when the line was on screen. Set this `false` to never show i
 Default `true` · read live
 
 After the player moves 64 blocks or more at once (a teleport, MCMCP's or anyone else's), the client
-checks the chunks around them 6 and 16 seconds later. Sections the renderer never built are rebuilt,
-as F3+A does. Chunks that never arrived are asked of the server again through the companion. Each
+checks the chunks around them 6 and 16 seconds later. Sections the move of the renderer's grid left
+with no mesh are queued for building, 1.5 seconds after the move and again at each check; sections
+still unbuilt after that are rebuilt, as F3+A does. Chunks that never arrived are asked of the server
+again through the companion. Each
 check that finds something wrong is logged at INFO with its counts, and
 [`client_reload_chunks`](tools.md#client_reload_chunks) reports the last one. Set this `false` to
 keep the checks and log lines but leave the fixing to that tool.

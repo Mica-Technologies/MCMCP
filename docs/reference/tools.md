@@ -3402,11 +3402,15 @@ Requires `permissions.allowScreenshots` · optional `name`, `inline`, `max_dimen
 Saves a PNG under `screenshots/` and returns the absolute path plus a `resource_link`.
 
 **More perspectives.** One perspective is the default. `views: [{from, look_at | yaw/pitch, fov?,
-fullbright?}...]` (up to 8) adds more. Each is captured as its own frame (`<name>_2.png` onwards), with
-this call's own view as frame 1. They are tiled, numbered in reading order, into one contact sheet
-(`<name>_sheet.png`) no larger than `max_dimension`. Several angles of a build are then one image and
-one call, rather than a turn and a full-size image each. Returns `sheet`, `frames` (paths), the
-sheet's size and `approximateTokens`; `inline: true` includes the sheet. Not with `burst`.
+fullbright?}...]` (up to 31) adds more. Each is captured as its own frame (`<name>_2.png` onwards), with
+this call's own view as frame 1. They are tiled into contact sheets of up to 9 frames, each no larger
+than `max_dimension`, every frame labelled with its view's number. Up to 9 frames make one sheet,
+`<name>_sheet.png`; more go on `<name>_sheet_1.png`, `<name>_sheet_2.png` and so on, all from one call
+and, with `bringPlayer`, one trip. Several angles of a build are then one image and one call, rather
+than a turn and a full-size image each. Returns `sheets` (each sheet's `path`, `frames`, `views` and
+size), `sheet` and its size for the first, `frames` (paths) and `approximateTokens` for them all;
+`inline: true` includes every sheet. More than 31 views is refused before the player is moved. Not
+with `burst`. When no view was captured the call is an error, never a reply without a sheet.
 With `bringPlayer`, the player is taken to the call's own camera once and held there until every
 view has rendered, then brought back once. Before each extra view, the player is moved on to that
 view's camera, under the same trip and lease, when this client does not yet hold the chunk under the
@@ -3414,9 +3418,11 @@ camera or it lies farther than the render distance reaches from where the player
 that is slow to be sent chunks therefore no longer fails a view 150 blocks off as "a chunk this client
 does not hold". A view's own `bringPlayer: false` keeps the player where they are for it, and `true`
 always moves them. `playerStoodAt` lists, per view, where the player was when it was drawn (`hopped`
-when they were moved for it), and `hops` counts the moves. A move that fails is listed in `failed` for
-that view, and the next view moves the player again. A view that fails is listed in `failed` with its error, and the sheet is made of
-the frames that rendered, rather than the whole call failing.
+when they were moved for it, view 1 included), and `hops` counts the moves, the one out to the first
+camera included. A move that fails is listed in `failed` for that view, and the next view moves the
+player again. A view that fails is listed in `failed` with its error, and the sheets are made of the
+frames that rendered, rather than the whole call failing. If the return home fails, the call is an
+error that still lists the sheets.
 
 **A burst.** `burst: {count, interval_ticks}` saves `count` frames (2-32), one every `interval_ticks`
 (1-40, at 50 ms a tick) from the first, as `<name>_1.png` onwards, and returns `shots`: each one's
@@ -3456,7 +3462,13 @@ them settle again. `view.tileEntities` reports `inRange`, `drawn`, and `rebuilt`
 
 **A view beyond the render distance.** `bringPlayer: true` moves the player to the camera first, so
 the chunks there load, waits for them, captures, and puts the player back where they were, facing the
-same way and flying or not as before. `view.playerReturnedTo` says where. The return is retried; if
+same way and flying or not as before. Where they started is taken once, before the first move, and
+the trip always goes back there (#235): the result says `startedAt`, `hops` (moves made, the first
+included), `returnedHome` and, when they are home, `playerReturnedTo`. A move out that the server
+started and had not finished when it answered, or never answered, may still be made later, so the
+player is sent home behind it before the call reports its failure. Back home, the render sections the
+move left with no mesh are queued for building (`sectionsRemeshedAtHome`), so the world is drawn
+round the player without F3+A (#242; see `client_reload_chunks`). The return is retried; if
 it still fails, the error says the player was left at the camera, and the next
 `bringPlayer` call returns them to where they started, as long as nothing moved them meanwhile. When
 the server answers that the player's other calls fill `companion.maxConcurrentCalls`, the trip keeps
@@ -4074,9 +4086,9 @@ with their colour codes.
 
 #### `client_gui_key`
 
-Requires `permissions.allowPlayerControl` · optional `text`, `key`, `repeat`
+Requires `permissions.allowPlayerControl` · one of `text`, `key`, `lwjglKey`, `binding`; optional `repeat`
 
-Send characters or a named key to the screen's key handler. The keyboard counterpart to
+Send characters or a key to the open screen. The keyboard counterpart to
 `client_gui_click_at`: a mod's own text widget is not a `GuiTextField`, so `client_gui_text` cannot
 find it, but it still receives keys through the screen. Click the field first to focus it.
 
@@ -4090,6 +4102,25 @@ all. The reply reports `dispatchedVia` so you can see which path was taken.
     A screen that reimplements keyboard input still closes on Escape, because that is handled by the
     inherited `keyTyped` — while every character silently vanishes. It reads as a focus problem and
     is not one.
+
+**A real key press.** `text` sends each character with key code 0, which a screen checking its own
+key binding in `keyTyped(char, keyCode)` (`if (MY_KEY.isActiveAndMatches(keyCode)) close();`) never
+matches (#239). `lwjglKey: "J"` presses a key by its LWJGL name (`J`, `F5`, `RETURN`, `LSHIFT`,
+`NUMPAD1`; any case, and `ENTER`, `ESC`, `BACKSPACE`, `PAGEUP`, `PAGEDOWN`, `LALT`, `LCTRL`, `CAPSLOCK`
+too), with its real key code and the character an unshifted press types (`j`). `binding:
+"key.planuia.map"` presses whatever key that binding is set to now, with its modifier (Ctrl, Shift or
+Alt) held; an unbound binding, or one on a mouse button, is refused.
+
+Both go the way a person's press does, as `client_gui_click_at` does for the mouse: LWJGL's current
+keyboard event is set to the key going down, Forge's `GuiScreenEvent.KeyboardInputEvent.Pre`, the
+screen's `handleKeyboardInput()` (which calls `keyTyped` with the code and character, then
+`Minecraft.dispatchKeypresses`), and `KeyboardInputEvent.Post`; then the same for the key coming up,
+to whatever screen is open by then. `Keyboard.isKeyDown` reports the key held between the two, and
+everything is put back after. So a screen that overrides `handleKeyboardInput` and reads LWJGL itself
+sees the press too, and a mod that cancels it in `Pre` is named in `cancelledBy`. As with a person's
+press, F11 toggles full screen and F2 takes the game's own screenshot. These events are not counted
+as a person at the keyboard. The reply has `keyCode`, `keyName`, `character` and the screen after.
+For a key in the world, with no screen open, use `client_key`.
 
 #### `client_gui_close`
 
@@ -4314,24 +4345,32 @@ true), `waitSeconds` (0–30, default 10)
 
 Checks whether the chunks around the player arrived and were drawn, and fixes what didn't. This is
 F3+A for an agent, with a look first. After a long teleport the world around the player sometimes
-stays empty until somebody presses F3+A. There are two causes, and the check tells them apart:
+stays empty until somebody presses F3+A. The check tells the causes apart:
 
 - **`chunksAbsent`**: a chunk never arrived. With `resend` the tool asks the server, through the
   companion, to send the chunks again (`server_refresh_chunks`). Without companion access,
   `client_rejoin` makes the server resend everything.
-- **`sectionsUnbuilt`**: a chunk arrived, but the renderer never built its mesh. These are sections
-  that hold blocks, aren't waiting to be built, and have an empty mesh. When there are enough of
-  them, the tool rebuilds every mesh with `RenderGlobal.loadRenderers()`, the call F3+A makes.
-  `force` rebuilds whatever the check finds.
+- **`sectionsStranded`**: the usual cause (#242). When the renderer's grid of sections follows the
+  view a long way, each section that changes place drops its mesh and is not marked for building
+  (`RenderChunk.setPosition`); vanilla counts on the chunk packet that comes after the move to mark
+  it. A section whose chunk the client already held, or whose packet came while the grid still stood
+  at the camera, is never built, and an unbuilt section, air included, stops the renderer's search for
+  what to draw. A player hovering in the air is ringed by such sections and sees nothing at all. These
+  are counted whatever they hold, and only these are queued for building: cheaper than F3+A.
+- **`sectionsUnbuilt`**: sections that hold blocks, aren't waiting to be built, and have no mesh.
+  When enough are left after the above, the tool rebuilds every mesh with
+  `RenderGlobal.loadRenderers()`, the call F3+A makes. `force` rebuilds whatever the check finds.
 
 `sectionsQueued` counts sections marked to be built. Out-of-view sections stay queued until they
 come into view, so a non-zero count is normal. The result has the check `before`, the `actions`
 taken, the check `after` them, and `lastTeleportCheck`.
 
 The client also runs this check by itself 6 and 16 seconds after any jump of 64 blocks or more,
-whether MCMCP's teleport or anyone else's. It logs what it found, and heals it while
-[`display.healChunksAfterTeleport`](configuration.md) is on (the default). A `client_screenshot`
-whose meshes have not settled halfway through its wait also rebuilds them once, and says
+whether MCMCP's teleport or anyone else's, and queues the stranded sections 1.5 seconds after it. It
+logs what it found, and heals it while [`display.healChunksAfterTeleport`](configuration.md) is on
+(the default). A `client_screenshot` with `bringPlayer` queues them as soon as the player is home
+(`sectionsRemeshedAtHome`). A `client_screenshot` whose meshes have not settled halfway through its
+wait queues them round the camera (`remeshedSections`), or else rebuilds every mesh once, and says
 `rebuiltMeshes: true`.
 
 !!! warning "Loading returns before the world is ready"
