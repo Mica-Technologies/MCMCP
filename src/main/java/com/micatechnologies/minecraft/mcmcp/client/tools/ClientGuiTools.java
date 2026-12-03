@@ -1347,18 +1347,32 @@ public final class ClientGuiTools {
     private static void registerGuiKey() {
         McpRegistry.registerTool(McpTool.named("client_gui_key")
             .title("Send keystrokes to a screen")
-            .description("Send characters or a special key straight to the open screen's key handler.\n\n"
+            .description("Send characters or a key to the open screen.\n\n"
                 + "Use this when client_gui_text finds no text fields — a mod's own text widget is not "
                 + "a vanilla one, but it still receives keys through the screen. Click the field first "
                 + "to give it focus, then type into it.\n\n"
-                + "Either send 'text' to type a run of characters, or 'key' for a single named key "
-                + "such as backspace or enter.")
+                + "Send one of: 'text' to type a run of characters, 'key' for a single named editing key "
+                + "such as backspace or enter (both straight to the screen's key handler), 'lwjglKey' for a "
+                + "real key press by LWJGL name (J, F5, RETURN), or 'binding' to press whatever key a key "
+                + "binding is set to now (key.inventory, or a mod's). The last two go through the screen's own "
+                + "keyboard input path as a person's press does (Forge's KeyboardInputEvent, "
+                + "handleKeyboardInput, then keyTyped with the key's real code and the character it types, "
+                + "then the release), so a screen that reacts to its own key binding, or reads LWJGL itself, "
+                + "sees it; a binding's modifier (Ctrl, Shift, Alt) is held for the press. Like a person's "
+                + "press, F11 there toggles full screen and F2 takes the game's own screenshot.")
             .schema(JsonSchema.object()
-                .string("text", "Characters to type, one keyTyped call each.")
-                .enumeration("key", "A single named key to press instead of text.",
+                .string("text", "Characters to type, one keyTyped call each, with key code 0.")
+                .enumeration("key", "A single named editing key to press instead of text.",
                     "enter", "backspace", "delete", "tab", "escape", "up", "down", "left", "right",
                     "home", "end")
-                .integer("repeat", "How many times to press a named key. Defaults to 1.", 1, 100)
+                .enumeration("lwjglKey", "A real key press by LWJGL key name, with its key code and the "
+                    + "character it types unshifted (J types 'j'). Case does not matter; ENTER, ESC, BACKSPACE, "
+                    + "PAGEUP, PAGEDOWN, LALT, LCTRL and CAPSLOCK are accepted too.",
+                    com.micatechnologies.minecraft.mcmcp.client.KeyNames.all().keySet().toArray(new String[0]))
+                .string("binding", "Press the key this key binding is set to now, by its name as in options.txt "
+                    + "without 'key_' (key.inventory, key.planuia.map), through the screen's real input path. "
+                    + "Refused when the binding is unbound or set to a mouse button.")
+                .integer("repeat", "How many times to press 'key', 'lwjglKey' or 'binding'. Defaults to 1.", 1, 100)
                 .build())
             .clientOnly()
             .handler(context -> {
@@ -1369,7 +1383,17 @@ public final class ClientGuiTools {
 
                 final String text = context.getString("text", null);
                 final String key = context.getString("key", null);
+                final String lwjglKey = context.getString("lwjglKey", null);
+                final String binding = context.getString("binding", null);
                 final int repeat = context.getBoundedInt("repeat", 1, 1, 100);
+                if (lwjglKey != null || binding != null) {
+                    if ((lwjglKey != null ? 1 : 0) + (binding != null ? 1 : 0) + (text != null ? 1 : 0)
+                        + (key != null ? 1 : 0) > 1) {
+                        return ToolResult.error("Send one of 'text', 'key', 'lwjglKey' or 'binding' a call. "
+                            + "Nothing was pressed.");
+                    }
+                    return realKeyPress(context, lwjglKey, binding, repeat);
+                }
                 // Typed one character at a time in a single client-thread task, and a text field's insert
                 // is itself linear: a megabyte of text froze the window for minutes.
                 if (text != null && text.length() > MAX_TYPED_CHARS) {
@@ -1378,8 +1402,8 @@ public final class ClientGuiTools {
                         + "set a field's whole value.");
                 }
                 if (text == null && key == null) {
-                    return ToolResult.error("Pass either 'text' to type characters or 'key' for a "
-                        + "named key.");
+                    return ToolResult.error("Pass 'text' to type characters, 'key' for a named editing key, "
+                        + "'lwjglKey' for a real key press, or 'binding' to press a key binding's key.");
                 }
 
                 final int keyCode = key == null ? -1 : namedKeyCode(key);
@@ -1461,6 +1485,122 @@ public final class ClientGuiTools {
                     .withStructured(result);
             })
             .build());
+    }
+
+    /**
+     * {@code client_gui_key} with 'lwjglKey' or 'binding' (#239): a real key press, with its key code
+     * and character, through the screen's own keyboard input path. See {@link
+     * com.micatechnologies.minecraft.mcmcp.client.SyntheticKeyboard}.
+     */
+    private static ToolResult realKeyPress(ToolContext context, @Nullable String lwjglKey, @Nullable String binding,
+                                           int repeat) throws Exception {
+        final int named = lwjglKey == null ? -1 : com.micatechnologies.minecraft.mcmcp.client.KeyNames.code(lwjglKey);
+        if (lwjglKey != null && named < 0) {
+            return ToolResult.error("'" + lwjglKey + "' is not an LWJGL key name (J, F5, RETURN, LSHIFT, NUMPAD1 ...; "
+                + "the schema lists them all). Nothing was pressed.");
+        }
+        JsonObject result = context.onGameThread(() -> {
+            Minecraft mc = Minecraft.getMinecraft();
+            GuiScreen screen = mc.currentScreen;
+            JsonObject json = new JsonObject();
+            if (screen == null) {
+                json.addProperty("error", "No screen is open, so there is nothing to press a key on. For a key "
+                    + "in the world, use client_key.");
+                return json;
+            }
+            int code = named;
+            int[] held = new int[0];
+            if (binding != null) {
+                net.minecraft.client.settings.KeyBinding found = null;
+                for (net.minecraft.client.settings.KeyBinding candidate : mc.gameSettings.keyBindings) {
+                    if (candidate != null && binding.equals(candidate.getKeyDescription())) {
+                        found = candidate;
+                        break;
+                    }
+                }
+                if (found == null) {
+                    json.addProperty("error", "No key binding is named '" + binding + "' in this game. Names are as "
+                        + "in options.txt without 'key_', such as key.inventory.");
+                    return json;
+                }
+                code = found.getKeyCode();
+                if (code == 0) {
+                    json.addProperty("error", "The binding '" + binding + "' is not bound to any key.");
+                    return json;
+                }
+                if (code < 0) {
+                    json.addProperty("error", "The binding '" + binding + "' is set to mouse button " + (code + 100)
+                        + ", not a key; press it with client_gui_click_at.");
+                    return json;
+                }
+                held = modifierKeys(found.getKeyModifier());
+                json.addProperty("binding", binding);
+                json.addProperty("modifier", found.getKeyModifier().name());
+            }
+            char character = com.micatechnologies.minecraft.mcmcp.client.KeyNames.character(code);
+            String keyName = com.micatechnologies.minecraft.mcmcp.client.KeyNames.nameOf(code);
+            String screenBefore = screen.getClass().getSimpleName();
+            String cancelledBy = null;
+            int sent = 0;
+            boolean released = true;
+            for (int i = 0; i < repeat; i++) {
+                GuiScreen target = mc.currentScreen;
+                if (target == null) {
+                    // An earlier press closed the screen: the rest would go to the game, not a screen.
+                    break;
+                }
+                com.micatechnologies.minecraft.mcmcp.client.SyntheticKeyboard.Outcome outcome =
+                    com.micatechnologies.minecraft.mcmcp.client.SyntheticKeyboard.press(target, code, character, held);
+                if (outcome.cancelledBy != null) {
+                    cancelledBy = outcome.cancelledBy;
+                }
+                released &= outcome.released;
+                sent++;
+            }
+            JsonObject described = describeScreen(mc.currentScreen);
+            for (Map.Entry<String, JsonElement> entry : json.entrySet()) {
+                described.add(entry.getKey(), entry.getValue());
+            }
+            described.addProperty("keyCode", code);
+            if (keyName != null) {
+                described.addProperty("keyName", keyName);
+            }
+            described.addProperty("character", character == '\0' ? "" : String.valueOf(character));
+            described.addProperty("keystrokesSent", sent);
+            described.addProperty("dispatchedVia", "handleKeyboardInput");
+            described.addProperty("screenBefore", screenBefore);
+            if (!released) {
+                described.addProperty("releaseNote", "The press closed every screen, so its release went nowhere.");
+            }
+            if (cancelledBy != null) {
+                described.addProperty("cancelledBy", cancelledBy);
+            }
+            return described;
+        });
+        if (result.has("error")) {
+            return ToolResult.error(result.get("error").getAsString() + " Nothing was pressed.");
+        }
+        return ToolResult.text("Pressed " + (result.has("keyName") ? result.get("keyName").getAsString()
+                : "key " + result.get("keyCode").getAsInt()) + " (code " + result.get("keyCode").getAsInt() + ") "
+                + result.get("keystrokesSent").getAsInt() + " time(s). Screen is now "
+                + result.get("screenName").getAsString() + "." + cancelledNote(result))
+            .withStructured(result);
+    }
+
+    /** The keys {@code Keyboard.isKeyDown} must report for a binding's modifier to count as held. */
+    private static int[] modifierKeys(net.minecraftforge.client.settings.KeyModifier modifier) {
+        switch (modifier) {
+            case CONTROL:
+                // GuiScreen.isCtrlKeyDown reads Command on a Mac and Control elsewhere.
+                return new int[] {com.micatechnologies.minecraft.mcmcp.client.KeyNames.LCONTROL,
+                    com.micatechnologies.minecraft.mcmcp.client.KeyNames.LMETA};
+            case SHIFT:
+                return new int[] {com.micatechnologies.minecraft.mcmcp.client.KeyNames.LSHIFT};
+            case ALT:
+                return new int[] {com.micatechnologies.minecraft.mcmcp.client.KeyNames.LMENU};
+            default:
+                return new int[0];
+        }
     }
 
     /** LWJGL key codes for the named keys, which are the ones worth reaching without raw codes. */
