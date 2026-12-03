@@ -16,11 +16,16 @@ import java.util.Set;
  *
  * <p>Each sample is a biome id and where that id came from: {@link #LOADED} from a loaded chunk's own
  * array, {@link #SAVED} from a generated chunk's saved array on disk, {@link #PREDICTED} from the
- * world's biome provider for a column not generated yet, or {@link #UNKNOWN}.
+ * world's biome provider for a column not generated yet, or {@link #UNKNOWN}. {@link #UNSAVED} is a
+ * chunk unloaded but still waiting in memory to be written: its saved copy on disk would be behind.
+ *
+ * <p>A large box is read a page at a time (#241). A page is whole rows of chunks, so no chunk is read
+ * twice across pages; {@link #groupEnd} says where a row of chunks ends.
  */
 public final class BiomeSurvey {
 
     public static final char LOADED = 'L';
+    public static final char UNSAVED = 'U';
     public static final char SAVED = 'S';
     public static final char PREDICTED = 'P';
     public static final char UNKNOWN = '-';
@@ -46,6 +51,27 @@ public final class BiomeSurvey {
         java.util.Arrays.fill(sources, UNKNOWN);
     }
 
+    /** Chunks one call in the 'chunks' format covers. */
+    public static final int MAX_CHUNKS = 16_384;
+
+    /**
+     * The end (exclusive) of the sample rows from {@code from} on that fall in the same row of chunks:
+     * rows a page never splits, so each chunk is read once.
+     */
+    public static int groupEnd(int[] rows, int from) {
+        int chunkRow = rows[from] >> 4;
+        int end = from + 1;
+        while (end < rows.length && rows[end] >> 4 == chunkRow) {
+            end++;
+        }
+        return end;
+    }
+
+    /** Whether a page may start at sample row {@code at}: the first sample row of its row of chunks. */
+    public static boolean isGroupStart(int[] rows, int at) {
+        return at >= 0 && at < rows.length && (at == 0 || rows[at] >> 4 != rows[at - 1] >> 4);
+    }
+
     /** Sample positions on one axis: {@code min}, then every {@code step}, never past {@code max}. */
     public static int[] axis(int from, int to, int step) {
         int min = Math.min(from, to);
@@ -62,6 +88,14 @@ public final class BiomeSurvey {
     public static int defaultStep(long width, long depth) {
         double area = (double) width * depth;
         return (int) Math.max(1L, (long) Math.ceil(Math.sqrt(area / DEFAULT_SAMPLES)));
+    }
+
+    /** The sample rows {@code from} (inclusive) to {@code to} (exclusive) alone, as a survey of their own. */
+    public BiomeSurvey rows(int from, int to) {
+        BiomeSurvey page = new BiomeSurvey(xs, java.util.Arrays.copyOfRange(zs, from, to));
+        System.arraycopy(ids, from * xs.length, page.ids, 0, page.ids.length);
+        System.arraycopy(sources, from * xs.length, page.sources, 0, page.sources.length);
+        return page;
     }
 
     public int width() {
@@ -116,12 +150,16 @@ public final class BiomeSurvey {
     /** How many samples came from each source, by name. */
     public JsonObject sources() {
         int loaded = 0;
+        int unsaved = 0;
         int saved = 0;
         int predicted = 0;
         int unknown = 0;
         for (char source : sources) {
             if (source == LOADED) {
                 loaded++;
+            }
+            else if (source == UNSAVED) {
+                unsaved++;
             }
             else if (source == SAVED) {
                 saved++;
@@ -135,6 +173,9 @@ public final class BiomeSurvey {
         }
         JsonObject json = new JsonObject();
         json.addProperty("loaded", loaded);
+        if (unsaved > 0) {
+            json.addProperty("unsaved", unsaved);
+        }
         json.addProperty("saved", saved);
         json.addProperty("predicted", predicted);
         if (unknown > 0) {
