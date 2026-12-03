@@ -13,6 +13,7 @@ import com.micatechnologies.minecraft.mcmcp.mcp.ToolContext;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolResult;
 import com.micatechnologies.minecraft.mcmcp.regions.BuildTarget;
 import com.micatechnologies.minecraft.mcmcp.regions.CellOverlay;
+import com.micatechnologies.minecraft.mcmcp.regions.StateFilter;
 import com.micatechnologies.minecraft.mcmcp.regions.TargetDiff;
 import com.micatechnologies.minecraft.mcmcp.regions.TargetStore;
 import java.io.File;
@@ -51,6 +52,8 @@ public final class ServerTargetTools {
     private static final long SLICE_NANOS = 25_000_000L;
     /** Most cells one capture reads. */
     static final int MAX_CAPTURE_CELLS = 2_000_000;
+    /** Most cells one accept takes, named or found by a verify. */
+    static final int MAX_ACCEPT_CELLS = 100_000;
     /** Most differences a detail file lists. */
     private static final int MAX_DETAIL_LINES = 1_000_000;
 
@@ -139,13 +142,26 @@ public final class ServerTargetTools {
                 + "they were created, later layers winning per cell. op 'list' (default) lists them; 'info' "
                 + "describes a name or pattern; 'capture' saves the live blocks of a box as a layer (\"this is "
                 + "right\"); 'protect' does the same but marks the cells must-stay-as-is (a hand edit): "
-                + "server_verify reports them apart and server_repair never writes them; 'delete' removes a "
-                + "name or pattern. 'defaults' shows this world's verify defaults, or with 'rules' "
+                + "server_verify reports them apart and server_repair never writes them; 'accept' captures "
+                + "many live cells into a layer in one call, from 'cells' ([[x,y,z],...]) and/or 'fromVerify' "
+                + "(the cells of 'source', default this name, that differ from the world, narrowed by "
+                + "'filter' {want, is} id patterns such as {want: 'csm:kiddesmoke*'}): \"these differences are "
+                + "right\". capture, protect and accept write no block, so a paused server still takes them "
+                + "(unless load is set); 'delete' removes a name or pattern. 'defaults' shows this world's verify defaults, or with 'rules' "
                 + "({ignore, compare, sameAs, ignoreFor}) replaces them: a modpack's runtime state set once, "
                 + "e.g. {ignoreFor: {'csm:*': ['state']}}.")
             .schema(ServerChunkTools.loadArgument(JsonSchema.object()
-                .enumeration("op", "What to do. Default list.", "list", "info", "capture", "protect", "delete",
-                    "defaults")
+                .enumeration("op", "What to do. Default list.", "list", "info", "capture", "protect", "accept",
+                    "delete", "defaults")
+                .property("cells", described("array", "accept: live cells to capture, each [x, y, z]. At most "
+                    + MAX_ACCEPT_CELLS + "."))
+                .bool("fromVerify", "accept: capture the cells of 'source' that server_verify would report as "
+                    + "differing (protected cells are left), narrowed by 'filter'.")
+                .string("source", "accept with fromVerify: the target or pattern to compare with the world. "
+                    + "Defaults to name.")
+                .property("filter", described("object", "accept with fromVerify: {want, is}, block-id patterns "
+                    + "('*' any run) for what the target wanted and what the world holds, e.g. "
+                    + "{want: 'csm:kiddesmoke*', is: 'csm:kiddesmoke*'}. Either may be left out."))
                 .string("name", "Target name, or a pattern ending '/*' for info and delete.")
                 .integer("x", "capture/protect: X of one corner.")
                 .integer("y", "capture/protect: Y of one corner.")
@@ -222,8 +238,10 @@ public final class ServerTargetTools {
             case "capture":
             case "protect":
                 return capture(context, name, "protect".equals(op));
+            case "accept":
+                return accept(context, name, store);
             default:
-                return ToolResult.error("op is one of list, info, capture, protect, delete.");
+                return ToolResult.error("op is one of list, info, capture, protect, accept, delete, defaults.");
         }
     }
 
@@ -281,14 +299,184 @@ public final class ServerTargetTools {
                     return null;
                 });
             }
-            TargetStore.Entry entry = store().save(name, target, replace, System.currentTimeMillis());
+            TargetStore.Entry entry;
+            try {
+                entry = store().save(name, target, replace, System.currentTimeMillis());
+            }
+            catch (IOException | RuntimeException e) {
+                return saveFailed(name, e);
+            }
             JsonObject json = entry.toJson();
+            json.addProperty("targetSaved", true);
             json.addProperty("captured", target.cells());
             json.addProperty("protected", protect);
             if (unloaded[0] > 0) {
                 json.addProperty("unloaded", unloaded[0]);
                 json.addProperty("note", unloaded[0] + " cells were in unloaded chunks and were left out. Pass "
                     + "load: true to read them.");
+            }
+            return ToolResult.structured(json);
+        });
+    }
+
+    /** The error for a layer that could not be saved: what failed, by class and cause, and that nothing else did. */
+    private static ToolResult saveFailed(String name, Exception failure) {
+        return ToolResult.error("The target '" + name + "' was not saved: " + TargetStore.describeFailure(failure)
+            + ". Nothing in the world changed; the call can be repeated.")
+            .withStructured(Json.obj("targetSaved", new com.google.gson.JsonPrimitive(false)));
+    }
+
+    /**
+     * {@code accept}: captures many live cells into a layer in one call, the cells named and/or those a
+     * verify against {@code source} would report as differing (#237). Never writes a block.
+     */
+    private static ToolResult accept(final ToolContext context, final String name, final TargetStore store)
+        throws Exception {
+        String bad = name == null ? "accept needs a name." : TargetStore.checkName(name);
+        if (bad != null) {
+            return ToolResult.error(bad);
+        }
+        final List<int[]> cells = new ArrayList<>();
+        JsonElement raw = context.getArguments().get("cells");
+        if (raw != null && !raw.isJsonNull()) {
+            if (!raw.isJsonArray()) {
+                return ToolResult.error("'cells' is a list of [x, y, z] cells.");
+            }
+            if (raw.getAsJsonArray().size() > MAX_ACCEPT_CELLS) {
+                return ToolResult.error("'cells' takes at most " + MAX_ACCEPT_CELLS + " cells; it had "
+                    + raw.getAsJsonArray().size() + ". Accept them in parts: they merge.");
+            }
+            for (JsonElement item : raw.getAsJsonArray()) {
+                if (!item.isJsonArray() || item.getAsJsonArray().size() != 3) {
+                    return ToolResult.error("'cells' is a list of [x, y, z] cells; got " + Json.write(item) + ".");
+                }
+                JsonArray c = item.getAsJsonArray();
+                try {
+                    int y = c.get(1).getAsInt();
+                    if (y < 0 || y > 255) {
+                        return ToolResult.error("y must be 0-255; got " + y + ".");
+                    }
+                    cells.add(new int[] {c.get(0).getAsInt(), y, c.get(2).getAsInt()});
+                }
+                catch (RuntimeException e) {
+                    return ToolResult.error("'cells' is a list of [x, y, z] whole numbers; got " + Json.write(item) + ".");
+                }
+            }
+        }
+        final boolean fromVerify = context.getBoolean("fromVerify", false);
+        if (cells.isEmpty() && !fromVerify) {
+            return ToolResult.error("accept needs 'cells' ([[x,y,z],...]), 'fromVerify': true, or both.");
+        }
+        JsonObject filterArgs = Json.getObject(context.getArguments(), "filter");
+        final StateFilter filter = filterArgs == null ? new StateFilter(null, null)
+            : new StateFilter(Json.getString(filterArgs, "want", null), Json.getString(filterArgs, "is", null));
+        BuildTarget compared = null;
+        if (fromVerify) {
+            String sourceName = TargetStore.normalise(context.getString("source", name));
+            compared = store.union(sourceName);
+            if (compared == null) {
+                return ToolResult.error(unknown(store, sourceName));
+            }
+        }
+        final BuildTarget source = compared;
+        final int dimension = source != null ? source.dimension() : context.getInt("dimension", 0);
+        if (source != null && context.has("dimension") && context.getInt("dimension", 0) != dimension) {
+            return ToolResult.error("'" + context.getString("source", name) + "' is in dimension " + dimension
+                + "; 'dimension' says " + context.getInt("dimension", 0) + ".");
+        }
+        final Set<Long> chunks = new LinkedHashSet<>();
+        for (int[] c : cells) {
+            chunks.add(ChunkKeys.of(c[0] >> 4, c[2] >> 4));
+        }
+        final List<Long> keys = source == null ? new ArrayList<Long>() : source.sectionKeys();
+        for (long key : keys) {
+            int[] chunk = BuildTarget.chunkOf(key);
+            chunks.add(ChunkKeys.of(chunk[0], chunk[1]));
+        }
+        final TargetDiff diff = source == null ? null : new TargetDiff(normaliser(context, store), 0,
+            new ArrayList<int[]>()).ignoringBlocks(ignoredBlocks(store.readDefaults(), context.getArguments()));
+        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+            final BuildTarget accepted = new BuildTarget(dimension);
+            final long[] unloaded = {0L};
+            final long[] overCap = {0L};
+            final int[] cellCursor = {0};
+            while (cellCursor[0] < cells.size()) {
+                context.onGameThread(() -> {
+                    WorldServer world = ServerWorldTools.requireWorld(dimension);
+                    BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+                    long started = System.nanoTime();
+                    while (cellCursor[0] < cells.size() && System.nanoTime() - started < SLICE_NANOS) {
+                        int[] c = cells.get(cellCursor[0]++);
+                        pos.setPos(c[0], c[1], c[2]);
+                        if (!world.isBlockLoaded(pos)) {
+                            unloaded[0]++;
+                            continue;
+                        }
+                        accepted.put(c[0], c[1], c[2], canonical(world.getBlockState(pos)));
+                    }
+                    return null;
+                });
+            }
+            final Map<String, String> wanted = new HashMap<>();
+            final int[] sectionCursor = {0};
+            while (source != null && sectionCursor[0] < keys.size()) {
+                context.onGameThread(() -> {
+                    WorldServer world = ServerWorldTools.requireWorld(dimension);
+                    BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+                    long started = System.nanoTime();
+                    while (sectionCursor[0] < keys.size() && System.nanoTime() - started < SLICE_NANOS) {
+                        source.forEachCellIn(keys.get(sectionCursor[0]++), (x, y, z, rawWant, protect) -> {
+                            pos.setPos(x, y, z);
+                            String want = canonical(rawWant, wanted);
+                            String live = liveText(world, pos, want, source);
+                            TargetDiff.Kind kind = diff.add(x, y, z, want, protect, live);
+                            if (kind == null || kind == TargetDiff.Kind.MATCH || kind == TargetDiff.Kind.UNLOADED
+                                || kind == TargetDiff.Kind.PROTECTED_CHANGED || !filter.accepts(want, live)) {
+                                return;
+                            }
+                            if (accepted.cells() >= MAX_ACCEPT_CELLS) {
+                                overCap[0]++;
+                                return;
+                            }
+                            accepted.put(x, y, z, live);
+                        });
+                    }
+                    return null;
+                });
+                if (keys.size() > 8) {
+                    context.reportProgress(sectionCursor[0], keys.size(), "Checked " + sectionCursor[0] + " of "
+                        + keys.size() + " sections");
+                }
+            }
+            JsonObject json;
+            if (accepted.cells() == 0) {
+                json = new JsonObject();
+                json.addProperty("name", name);
+                json.addProperty("targetSaved", false);
+                json.addProperty("note", "No cell was accepted, so the layer was left as it is.");
+            }
+            else {
+                TargetStore.Entry entry;
+                try {
+                    entry = store.save(name, accepted, false, System.currentTimeMillis());
+                }
+                catch (IOException | RuntimeException e) {
+                    return saveFailed(name, e);
+                }
+                json = entry.toJson();
+                json.addProperty("targetSaved", true);
+            }
+            json.addProperty("accepted", accepted.cells());
+            if (unloaded[0] > 0) {
+                json.addProperty("unloaded", unloaded[0]);
+                json.addProperty("note", unloaded[0] + " cells were in unloaded chunks and were left out. Pass "
+                    + "load: true to read them.");
+            }
+            if (overCap[0] > 0) {
+                json.addProperty("truncated", true);
+                json.addProperty("notAccepted", overCap[0]);
+                json.addProperty("note", "One call accepts at most " + MAX_ACCEPT_CELLS + " cells from a verify; "
+                    + "call again for the rest: accepted cells no longer differ.");
             }
             return ToolResult.structured(json);
         });
@@ -487,6 +675,31 @@ public final class ServerTargetTools {
         return world.getBlockState(up).getLightOpacity(world, up) > 2;
     }
 
+    /**
+     * What a cell holds, as a check compares it to {@code want}: canonical, with vanilla's own changes
+     * (grass gone to dirt, the top of a wanted two-part block) taken as the wanted state. Null when the
+     * cell is in an unloaded chunk, or its other half is. Game thread.
+     */
+    @Nullable
+    private static String liveText(WorldServer world, BlockPos pos, String want, BuildTarget target) {
+        IBlockState liveState = world.isBlockLoaded(pos) ? world.getBlockState(pos) : null;
+        String live = liveState == null ? null : canonical(liveState);
+        if (live != null && grassTurnedToDirt(world, pos, want, live)) {
+            live = want;
+        }
+        if (live != null) {
+            Boolean upper = upperHalfOfWanted(world, pos, liveState, want, target);
+            if (upper == null) {
+                // Counted as unloaded, which a repair leaves alone.
+                live = null;
+            }
+            else if (upper) {
+                live = want;
+            }
+        }
+        return live;
+    }
+
     @Nullable
     private static List<int[]> skipBoxes(ToolContext context) {
         List<int[]> boxes = new ArrayList<>();
@@ -557,21 +770,7 @@ public final class ServerTargetTools {
                         target.forEachCellIn(keys.get(cursor[0]++), (x, y, z, rawWant, protect) -> {
                             pos.setPos(x, y, z);
                             String want = canonical(rawWant, wanted);
-                            IBlockState liveState = world.isBlockLoaded(pos) ? world.getBlockState(pos) : null;
-                            String live = liveState == null ? null : canonical(liveState);
-                            if (live != null && grassTurnedToDirt(world, pos, want, live)) {
-                                live = want;
-                            }
-                            if (live != null) {
-                                Boolean upper = upperHalfOfWanted(world, pos, liveState, want, target);
-                                if (upper == null) {
-                                    // Counted as unloaded, which a repair leaves alone.
-                                    live = null;
-                                }
-                                else if (upper) {
-                                    live = want;
-                                }
-                            }
+                            String live = liveText(world, pos, want, target);
                             TargetDiff.Kind kind = diff.add(x, y, z, want, protect, live);
                             if (kind == null || kind == TargetDiff.Kind.MATCH || kind == TargetDiff.Kind.UNLOADED) {
                                 return;

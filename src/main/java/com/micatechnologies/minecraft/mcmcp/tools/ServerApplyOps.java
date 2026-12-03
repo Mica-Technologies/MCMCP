@@ -67,6 +67,9 @@ public final class ServerApplyOps {
                 + "merged as /blockdata does. Coordinates must be absolute. Door and other two-part setblock "
                 + "pairs are written as one block. dryRun counts what would change and lists a sample. "
                 + "'since' (a server_changes_since token) leaves cells someone else changed since then. "
+                + "A cell whose block is right but whose tile-entity data differs from the op's {nbt} is written, "
+                + "not unchanged (counted in nbtDiffered). With saveTarget the reply says targetSaved; if the "
+                + "save failed the blocks were still handled and targetError says why. "
                 + "Counts always add up to the cells the ops reach. Needs permissions.allowWorldEdits.")
             .schema(JsonSchema.object()
                 .array("ops", "The command lines, with or without the slash. At most " + MAX_OPS + ".",
@@ -127,6 +130,8 @@ public final class ServerApplyOps {
         int nbtApplied;
         int nbtUnchanged;
         int nbtNoTileEntity;
+        /** Cells whose block matched but whose tile-entity data did not: written, not unchanged (#238). */
+        long nbtDiffered;
         final JsonArray refusedAt = new JsonArray();
         final JsonArray conflictAt = new JsonArray();
         final JsonArray sample = new JsonArray();
@@ -281,9 +286,21 @@ public final class ServerApplyOps {
             final long[] unloadedReads = {0L};
             replay(context, dimension, ready, overlay, palette, tags, unloadedReads);
             // The design, saved before anything is written: what the ops make, whatever the world held.
-            final JsonObject savedTarget = saveTarget == null ? null : ServerTargetTools.saveOverlay(saveTarget,
-                context.getBoolean("replaceTarget", false), dimension, overlay, value -> palette.state(value).toString(),
-                palette::state);
+            // A save that fails does not stop the write: the blocks are what the caller asked for, and
+            // the reply says targetSaved: false and why, so the save alone can be repeated (#236).
+            JsonObject saved = null;
+            String saveError = null;
+            if (saveTarget != null) {
+                try {
+                    saved = ServerTargetTools.saveOverlay(saveTarget, context.getBoolean("replaceTarget", false),
+                        dimension, overlay, value -> palette.state(value).toString(), palette::state);
+                }
+                catch (java.io.IOException | RuntimeException e) {
+                    saveError = com.micatechnologies.minecraft.mcmcp.regions.TargetStore.describeFailure(e);
+                }
+            }
+            final JsonObject savedTarget = saved;
+            final String targetError = saveError;
 
             // Cells someone else changed since the caller's token are theirs, not this call's.
             final Set<Long> protectedCells = new HashSet<>();
@@ -317,7 +334,7 @@ public final class ServerApplyOps {
             try {
             try {
                 pairs = write(context, dimension, overlay, palette, protectedCells, flags, dryRun, tally, recorder,
-                    hold);
+                    hold, tags);
                 if (!dryRun) {
                     mergeTags(context, dimension, tags, protectedCells, tally);
                 }
@@ -335,6 +352,10 @@ public final class ServerApplyOps {
             json.addProperty("attempted", overlay.cells() + refusedBeforeWrite);
             json.addProperty(dryRun ? "wouldWrite" : "written", tally.written);
             json.addProperty("unchanged", tally.unchanged);
+            if (tally.nbtDiffered > 0) {
+                // Inside written: the block was right, the tile entity's data was not.
+                json.addProperty("nbtDiffered", tally.nbtDiffered);
+            }
             json.addProperty("conflicts", tally.conflicts);
             json.addProperty("unloaded", tally.unloaded);
             json.addProperty("refused", tally.refused + refusedBeforeWrite);
@@ -351,6 +372,7 @@ public final class ServerApplyOps {
             if (!tags.isEmpty()) {
                 JsonObject nbt = new JsonObject();
                 nbt.addProperty("cells", tags.size());
+                nbt.addProperty("differed", tally.nbtDiffered);
                 if (!dryRun) {
                     nbt.addProperty("applied", tally.nbtApplied);
                     nbt.addProperty("unchanged", tally.nbtUnchanged);
@@ -377,8 +399,16 @@ public final class ServerApplyOps {
             if (physics != null) {
                 json.add("physics", physics);
             }
-            if (savedTarget != null) {
-                json.add("target", savedTarget);
+            if (saveTarget != null) {
+                json.addProperty("targetSaved", savedTarget != null);
+                if (savedTarget != null) {
+                    json.add("target", savedTarget);
+                }
+                else {
+                    json.addProperty("targetError", "Target '" + saveTarget + "' was not saved: " + targetError
+                        + ". The blocks were handled as asked; repeat the call to save the target (cells already "
+                        + "right are not written twice).");
+                }
             }
             // A follow-up: the write has happened, and dropping this would fail the call before its undo
             // point is saved (#133).
@@ -545,6 +575,18 @@ public final class ServerApplyOps {
                                               StatePalette palette, Set<Long> protectedCells, int flags,
                                               boolean dryRun, Tally tally, @Nullable UndoPoints.Recorder recorder,
                                               @Nullable PhysicsHold hold) {
+        return write(context, dimension, overlay, palette, protectedCells, flags, dryRun, tally, recorder, hold, null);
+    }
+
+    /**
+     * As above; {@code tags} are the tile-entity data the ops carry per cell. A cell whose block is already
+     * right but whose tile entity differs from its tag is counted as written, not unchanged: the tags are
+     * merged afterwards, and a dry run has to say so as well (#238).
+     */
+    static TwoPartBlocks.Writer write(ToolContext context, int dimension, CellOverlay overlay,
+                                      StatePalette palette, Set<Long> protectedCells, int flags,
+                                      boolean dryRun, Tally tally, @Nullable UndoPoints.Recorder recorder,
+                                      @Nullable PhysicsHold hold, @Nullable Map<Long, NBTTagCompound> tags) {
         final List<Long> sections = overlay.sectionsBottomUp();
         final Map<Long, IBlockState> twoPart = new HashMap<>();
         final TwoPartBlocks.Writer pairs = new TwoPartBlocks.Writer(twoPart, flags);
@@ -574,7 +616,7 @@ public final class ServerApplyOps {
                             IBlockState target = palette.state(value);
                             try {
                                 writeCell(world, pos, target, protectedCells, flags, dryRun, pairs, undo, tally,
-                                    recorder, hold);
+                                    recorder, hold, tags == null ? null : tags.get(pos.toLong()));
                             }
                             catch (RuntimeException e) {
                                 tally.refuse(pos, BlockWriteFaults.reason(e, pos,
@@ -601,7 +643,8 @@ public final class ServerApplyOps {
     private static void writeCell(WorldServer world, BlockPos pos, IBlockState target, Set<Long> protectedCells,
                                   int flags, boolean dryRun, TwoPartBlocks.Writer pairs,
                                   @Nullable TwoPartBlocks.Recorder undo, Tally tally,
-                                  @Nullable UndoPoints.Recorder recorder, @Nullable PhysicsHold hold) {
+                                  @Nullable UndoPoints.Recorder recorder, @Nullable PhysicsHold hold,
+                                  @Nullable NBTTagCompound tag) {
         if (!world.isBlockLoaded(pos)) {
             tally.unloaded++;
             return;
@@ -630,7 +673,7 @@ public final class ServerApplyOps {
                     }
                     return;
                 case UNCHANGED:
-                    tally.unchanged++;
+                    unchangedOrNbtDiffers(world, pos, tag, dryRun, tally);
                     return;
                 case DONE_BY_PARTNER:
                     tally.byPartner++;
@@ -644,7 +687,7 @@ public final class ServerApplyOps {
         }
         IBlockState actual = world.getBlockState(pos);
         if (actual == target) {
-            tally.unchanged++;
+            unchangedOrNbtDiffers(world, pos, tag, dryRun, tally);
             return;
         }
         if (dryRun) {
@@ -672,6 +715,32 @@ public final class ServerApplyOps {
         }
         else {
             tally.refuse(pos, "the world did not accept " + ServerRegionTools.describe(Block.getStateId(target)));
+        }
+    }
+
+    /**
+     * Game thread: a cell whose block is already as wanted. It is unchanged only if the tile-entity data
+     * the ops carry for it matches too; if not, it is a write (merged after the blocks), counted in
+     * {@code nbtDiffered}. The first lettering of a Chisels & Bits band and its re-lettering are the same
+     * block and state with different data (#238).
+     */
+    private static void unchangedOrNbtDiffers(WorldServer world, BlockPos pos, @Nullable NBTTagCompound tag,
+                                              boolean dryRun, Tally tally) {
+        if (tag == null || !TileEntityNbt.differs(world, pos, tag)) {
+            tally.unchanged++;
+            return;
+        }
+        tally.nbtDiffered++;
+        tally.written++;
+        if (dryRun && tally.sample.size() < LISTED) {
+            JsonArray change = new JsonArray();
+            change.add(pos.getX());
+            change.add(pos.getY());
+            change.add(pos.getZ());
+            String state = ServerRegionTools.describe(Block.getStateId(world.getBlockState(pos)));
+            change.add(state);
+            change.add(state + " + tile entity data");
+            tally.sample.add(change);
         }
     }
 

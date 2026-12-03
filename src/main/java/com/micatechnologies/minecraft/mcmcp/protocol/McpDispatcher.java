@@ -393,7 +393,7 @@ public class McpDispatcher {
 
         // A server paused below 20 TPS, or with its thread stalled, gets no new work that changes the
         // world (#133). Read-only calls still run, and so does what someone needs to see and stop it.
-        String overloaded = admissionRefusal(name, tool.isReadOnly());
+        String overloaded = admissionRefusal(name, tool.isReadOnly() || recordsWithoutWriting(name, arguments));
         if (overloaded != null) {
             return ToolResult.error(overloaded).withStructured(
                 Json.obj("busy", ServerLoad.busy("server_overloaded"))).toJson(session.getProtocolVersion());
@@ -558,6 +558,25 @@ public class McpDispatcher {
                 + ": server_undo restores it."));
         }
         return result;
+    }
+
+    /**
+     * Whether a {@code server_target} call only records or reads: {@code capture}, {@code protect} and
+     * {@code accept} write a target file, never a block, and {@code list} and {@code info} only look
+     * (#237). Such a call is not turned away for the server's load the way a world write is, though it
+     * stays refused during an emergency stop. A call that asks to {@code load} chunks is not included:
+     * loading is the work a struggling server should not be given.
+     *
+     * <p>Read as the handler reads its arguments, so what passes here is what the handler then does.
+     */
+    static boolean recordsWithoutWriting(String name, JsonObject arguments) {
+        if (!"server_target".equals(name)) {
+            return false;
+        }
+        String op = Json.getString(arguments, "op", "list");
+        boolean records = "capture".equals(op) || "protect".equals(op) || "accept".equals(op) || "list".equals(op)
+            || "info".equals(op);
+        return records && !Json.getBoolean(arguments, "load", false);
     }
 
     /**

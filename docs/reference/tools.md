@@ -1089,7 +1089,14 @@ point. The same holds for `server_set_blocks` and `server_undo`.
 merging into that layer if it exists (`replaceTarget: true` starts it over). It works with `dryRun`,
 which saves a design without writing it. The reply's `target` describes the saved layer. A two-part
 block placed by its first half (a door, a bed, two-tall furniture) gets its second half saved too,
-unless the ops put something other than air in that cell.
+unless the ops put something other than air in that cell. The reply has `targetSaved`. If the save
+fails, the blocks are still handled, `targetSaved` is `false` and `targetError` names the exception
+and its cause; repeat the call to save the target (cells already right are not written twice).
+
+A cell whose block is already as wanted is `unchanged` only if the tile-entity data of the op's
+trailing `{nbt}` matches the tile entity too. Where it differs (re-lettering a Chisels & Bits band,
+new sign text), the cell counts as `written` (or `wouldWrite`) and in `nbtDiffered`, and the data is
+merged after the blocks. `server_verify` compares block states only, not tile-entity data.
 
 #### Build targets
 
@@ -1104,13 +1111,30 @@ cover the fit-out.
 
 ##### `server_target`
 
-:material-cog: Idempotent · optional `op`, `name`, box, `dimension`, `skipAir`, `replace`, `load`
+:material-cog: Idempotent · optional `op`, `name`, box, `dimension`, `skipAir`, `replace`, `load`, `cells`, `fromVerify`, `source`, `filter`
 
 `op: list` (default) lists the layers with their cells and sizes. `info` describes a name or pattern:
 its layers, cells, states and bounds. `capture` saves a box's live blocks as a layer ("this is
 right"), up to 2,000,000 cells a call. `protect` does the same but marks the cells must-stay-as-is,
 for a person's hand edits: `server_verify` reports a changed one apart, and `server_repair` never
 writes one, whatever a later layer wants there. `delete` removes a name or pattern.
+
+`accept` captures many live cells into a layer in one call ("these differences are right"), merging
+into the layer. Give `cells` (`[[x, y, z], ...]`, up to 100,000), `fromVerify: true`, or both.
+`fromVerify` takes the cells of `source` (default: `name`) that [`server_verify`](#server_verify)
+would report as differing, except protected ones, optionally narrowed by `filter`: `{want, is}`
+block-id patterns with `*` for any run, for what the target wanted and what the world holds, e.g.
+`{want: "csm:kiddesmoke*", is: "csm:kiddesmoke*"}`. The reply has `accepted` and `targetSaved`.
+
+`capture`, `protect` and `accept` write a target file and never a block, so they are not refused
+while the server is paused for load (the way a world write is), unless `load` is set. `list` and
+`info` likewise. They are still refused during an emergency stop.
+
+Saves are safe to run side by side: the index of a world's targets (`index.json`) is updated under
+one lock per world, through a temporary file of its own and an atomic move, and the last good copy is
+kept as `index.json.bak`. An index that is missing, unreadable or short is rebuilt from the layer
+files, which are the record; an index is never written with fewer entries than it had unless a layer
+was deleted. A failed save answers with the exception class and cause, and `targetSaved: false`.
 
 ##### `server_verify`
 

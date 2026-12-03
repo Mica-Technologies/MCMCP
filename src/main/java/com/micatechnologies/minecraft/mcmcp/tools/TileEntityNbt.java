@@ -67,6 +67,26 @@ public final class TileEntityNbt {
     }
 
     /**
+     * Whether {@link #merge} would change the tile entity at {@code pos}: the patch merged into what it
+     * writes, compared with what it writes. False when there is no tile entity or no patch. Game thread
+     * only; reads, never writes. It decides by the same comparison as {@code merge}, so a cell counted
+     * here as differing is one the merge then applies (#238).
+     */
+    public static boolean differs(World world, BlockPos pos, @Nullable NBTTagCompound patch) {
+        TileEntity tileEntity = world.getTileEntity(pos);
+        if (tileEntity == null || patch == null || patch.isEmpty()) {
+            return false;
+        }
+        NBTTagCompound current = tileEntity.writeToNBT(new NBTTagCompound());
+        NBTTagCompound before = current.copy();
+        current.merge(patch);
+        current.setInteger("x", pos.getX());
+        current.setInteger("y", pos.getY());
+        current.setInteger("z", pos.getZ());
+        return !current.equals(before);
+    }
+
+    /**
      * Merges {@code patch} into the tile entity at {@code pos}. Game thread only.
      *
      * @return what happened; {@link Outcome#UNCHANGED} when the patch matched what was there
