@@ -803,10 +803,18 @@ public final class ClientDebugTools {
                 args.addProperty("name", base + "_" + (i + 1));
                 if (trip != null) {
                     boolean hopped = false;
+                    // A view of a trip is drawn where the trip put the player, not streamed (#244), unless
+                    // it said bringPlayer: false and so is not part of the trip.
+                    Boolean explicit = null;
                     if (i > 0) {
                         JsonElement said = args.remove("bringPlayer");
                         args.remove("bringWaitSeconds");
-                        Boolean explicit = said == null || !said.isJsonPrimitive() ? null : said.getAsBoolean();
+                        explicit = said == null || !said.isJsonPrimitive() ? null : said.getAsBoolean();
+                    }
+                    if (explicit == null || explicit) {
+                        args.addProperty("remoteCamera", false);
+                    }
+                    if (i > 0) {
                         final double[] camera = xyz(args.get("from"));
                         boolean held = camera != null && context.<Boolean>onGameThread(() -> {
                             Minecraft mc = Minecraft.getMinecraft();
@@ -872,8 +880,13 @@ public final class ClientDebugTools {
                     // Said loudly below, with the frames that were taken: they are real.
                     returnFailure = e.getMessage();
                 }
+                finally {
+                    remoteSummary = RemoteCamera.exit(context, sheetScope);
+                }
             }
-            remoteSummary = RemoteCamera.exit(context, sheetScope);
+            else {
+                remoteSummary = RemoteCamera.exit(context, sheetScope);
+            }
         }
         JsonObject json = new JsonObject();
         if (failed.size() > 0) {
@@ -1284,7 +1297,9 @@ public final class ClientDebugTools {
                 }
             });
             missing = state[0];
-            if (!remeshedEarly && missing == 0) {
+            // Not waiting for every chunk: one the server has never generated would hold it off for good,
+            // and only sections whose chunk is here are queued anyway.
+            if (!remeshedEarly) {
                 int early = context.onGameThread(() ->
                     ChunkRenderHealth.remeshStranded(Minecraft.getMinecraft(), camera[0], camera[2]));
                 // -1: the grid has not followed the camera yet; asked again on the next poll.
@@ -1309,7 +1324,9 @@ public final class ClientDebugTools {
                         view.addProperty("remeshedSections", remeshed);
                         return true;
                     }
-                    if (ChunkRenderHealth.check(mc, ChunkRenderHealth.Report.DEFAULT_RADIUS).needsRebuild()) {
+                    // The check looks round the player, which a remote camera is far from: an F3+A
+                    // there would rebuild the player's whole view for nothing.
+                    if (!remote && ChunkRenderHealth.check(mc, ChunkRenderHealth.Report.DEFAULT_RADIUS).needsRebuild()) {
                         ChunkRenderHealth.rebuild(mc);
                         return true;
                     }

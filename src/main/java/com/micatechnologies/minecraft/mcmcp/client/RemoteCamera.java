@@ -53,6 +53,12 @@ public final class RemoteCamera {
     public static final class Scope {
         /** Chunks streamed that this client did not hold before: what closing drops. */
         final Set<Long> pending = new LinkedHashSet<>();
+        /**
+         * Every chunk a stream of this scope asked for that this client did not hold before, recorded
+         * before the server is asked: a stream that failed, timed out or was cancelled part way may have
+         * sent chunks it never listed, and closing drops those it finds here too.
+         */
+        final Set<Long> attempted = new LinkedHashSet<>();
         /** Every chunk a view of this scope asked for, still held: a later view needing only these reuses them. */
         final Set<Long> covered = new LinkedHashSet<>();
         int dimension = Integer.MIN_VALUE;
@@ -112,12 +118,12 @@ public final class RemoteCamera {
             return new Prepared(CameraChunks.decide(bringPlayer, allowed, 0, false, false), null);
         }
         final Scope scope = open;
-        final Set<Long> needed = CameraChunks.needed(from, lookAt);
         final int[] state = context.onGameThread(() -> {
             Minecraft mc = Minecraft.getMinecraft();
             if (mc.world == null || mc.player == null) {
                 return null;
             }
+            Set<Long> needed = CameraChunks.needed(from, lookAt, mc.gameSettings.renderDistanceChunks);
             int missing = 0;
             for (long key : needed) {
                 if (mc.world.getChunkProvider().getLoadedChunk(ChunkKeys.x(key), ChunkKeys.z(key)) == null) {
@@ -173,6 +179,7 @@ public final class RemoteCamera {
             }
             return held;
         });
+        scope.attempted.addAll(CameraChunks.added(planKeys, heldBefore));
         List<Long> sent = new ArrayList<>();
         int live = 0;
         int notLoaded = 0;
@@ -189,8 +196,9 @@ public final class RemoteCamera {
                 failure = e.getMessage();
                 break;
             }
-            catch (IllegalStateException e) {
-                failure = e.getMessage();
+            catch (RuntimeException e) {
+                // Whatever the server sent before it failed is in 'attempted', and closing drops it.
+                failure = String.valueOf(e.getMessage());
                 break;
             }
             sent.addAll(keysOf(Json.getArray(answer, "sentChunks")));
@@ -245,12 +253,16 @@ public final class RemoteCamera {
             return null;
         }
         try {
-            if (!scope.pending.isEmpty()) {
-                drop(context, scope, new LinkedHashSet<>(scope.pending));
+            Set<Long> held = scope.attempted.isEmpty() ? new LinkedHashSet<>()
+                : context.onGameThreadFollowUp(() -> heldOf(scope.attempted));
+            Set<Long> toDrop = CameraChunks.toDrop(scope.pending, scope.attempted, held);
+            if (!toDrop.isEmpty()) {
+                drop(context, scope, toDrop);
             }
-            if (!scope.drewRemotely) {
+            if (!scope.drewRemotely && scope.attempted.isEmpty()) {
                 return null;
             }
+            // The grid went to the camera and back, or may have: the player's own sections are queued.
             long ticket = ChunkRenderHealth.requestRemeshAtHome();
             JsonObject summary = new JsonObject();
             summary.addProperty("views", scope.views);
@@ -320,10 +332,11 @@ public final class RemoteCamera {
             }
         }
         if (!undone.isEmpty()) {
-            dropHere(scope, undone);
+            dropHere(context, scope, undone);
         }
         scope.pending.removeAll(keys);
         scope.covered.removeAll(keys);
+        scope.attempted.removeAll(keys);
     }
 
     /**
@@ -331,11 +344,13 @@ public final class RemoteCamera {
      * the player that the server cannot be sending them ({@link CameraChunks#safeToDropLocally}). The
      * rest stay, as a 'from' view's refresh leaves chunks today; the next unload or resend replaces them.
      */
-    private static void dropHere(final Scope scope, final Set<Long> keys) {
-        final Runnable work = () -> {
+    private static void dropHere(ToolContext context, final Scope scope, final Set<Long> keys) {
+        // A follow-up: this runs from a finally, and a cancelled call's ordinary game-thread steps are
+        // refused, while this must still happen.
+        context.onGameThreadFollowUp(() -> {
             Minecraft mc = Minecraft.getMinecraft();
             if (mc.world == null || mc.player == null || mc.player.dimension != scope.dimension) {
-                return;
+                return null;
             }
             int distance = scope.viewDistance > 0 ? scope.viewDistance
                 : mc.getIntegratedServer() != null && mc.getIntegratedServer().getPlayerList() != null
@@ -348,10 +363,23 @@ public final class RemoteCamera {
             }
             scope.droppedHere += safe.size();
             scope.leftHeld += keys.size() - safe.size();
-        };
-        // Not through the call's context: this runs from a finally, and a cancelled call's context
-        // refuses new game-thread work. Scheduled and let run; nothing waits on its count but the result.
-        Minecraft.getMinecraft().addScheduledTask(work);
+            return null;
+        });
+    }
+
+    /** Which of {@code keys} this client holds. Client thread. */
+    private static Set<Long> heldOf(Set<Long> keys) {
+        Set<Long> held = new LinkedHashSet<>();
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc.world == null) {
+            return held;
+        }
+        for (long key : keys) {
+            if (mc.world.getChunkProvider().getLoadedChunk(ChunkKeys.x(key), ChunkKeys.z(key)) != null) {
+                held.add(key);
+            }
+        }
+        return held;
     }
 
     /** Raised when the server has no way to stream: an older MCMCP, or no companion access to it. */

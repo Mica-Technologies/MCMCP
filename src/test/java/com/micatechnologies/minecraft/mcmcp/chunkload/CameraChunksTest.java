@@ -33,7 +33,7 @@ class CameraChunksTest {
         double[] from = {-2000, 120, 3000};
         double[] subject = {-2000 + 200, 70, 3000 + 200};
         Set<Long> streamed = CameraChunks.chunksOf(CameraChunks.plan(from, subject, 16));
-        for (long key : CameraChunks.needed(from, null)) {
+        for (long key : CameraChunks.needed(from, subject, 16)) {
             assertTrue(streamed.contains(key), "the settle waits for " + ChunkKeys.describe(key));
         }
         assertTrue(streamed.contains(ChunkKeys.ofBlock((int) subject[0], (int) subject[2])), "what it looks at");
@@ -67,6 +67,14 @@ class CameraChunksTest {
     }
 
     @Test
+    void aNearCameraAimedAtAFarPointNeedsOnlyWhatItCanDraw() {
+        Set<Long> needed = CameraChunks.needed(new double[] {0, 100, 0}, new double[] {5000, 70, 0}, 8);
+        assertTrue(needed.contains(ChunkKeys.of(8, 0)), "the subject stands at the render distance's edge");
+        assertFalse(needed.contains(ChunkKeys.ofBlock(5000, 0)));
+        assertEquals(26, needed.size());
+    }
+
+    @Test
     void aBlockBoxCoversTheWholeOfItsChunks() {
         assertArrayEquals(new int[] {-32, 16, 47, 63}, CameraChunks.blockBox(new int[] {-2, 1, 2, 3}));
         int[] box = CameraChunks.blockBox(new int[] {-2, 1, 2, 3});
@@ -79,6 +87,17 @@ class CameraChunksTest {
         Set<Long> added = CameraChunks.added(Arrays.asList(ChunkKeys.of(0, 0), ChunkKeys.of(2, 0), ChunkKeys.of(3, 0)),
             before);
         assertEquals(new LinkedHashSet<>(Arrays.asList(ChunkKeys.of(2, 0), ChunkKeys.of(3, 0))), added);
+    }
+
+    @Test
+    void aStreamThatNeverListedWhatItSentStillHasItsChunksDropped() {
+        // The second box of a view timed out after the server had sent two of its chunks.
+        Set<Long> pending = new LinkedHashSet<>(Arrays.asList(ChunkKeys.of(0, 0)));
+        Set<Long> attempted = new LinkedHashSet<>(Arrays.asList(ChunkKeys.of(0, 0), ChunkKeys.of(5, 5),
+            ChunkKeys.of(6, 5), ChunkKeys.of(7, 5)));
+        Set<Long> heldNow = new HashSet<>(Arrays.asList(ChunkKeys.of(0, 0), ChunkKeys.of(5, 5), ChunkKeys.of(6, 5)));
+        assertEquals(new LinkedHashSet<>(Arrays.asList(ChunkKeys.of(0, 0), ChunkKeys.of(5, 5), ChunkKeys.of(6, 5))),
+            CameraChunks.toDrop(pending, attempted, heldNow), "never one that did not arrive, never one held before");
     }
 
     @Test

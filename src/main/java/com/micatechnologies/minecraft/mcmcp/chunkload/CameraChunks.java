@@ -110,9 +110,10 @@ public final class CameraChunks {
 
     /**
      * The chunks that must be held for a view to need nothing streamed: the camera's and those within
-     * {@link #HELD_RADIUS} of it, which the screenshot's settle waits for, and the subject's.
+     * {@link #HELD_RADIUS} of it, which the screenshot's settle waits for, and the subject's, or the
+     * nearest chunk to it within the render distance, as {@link #plan} takes it.
      */
-    public static Set<Long> needed(double[] from, @Nullable double[] lookAt) {
+    public static Set<Long> needed(double[] from, @Nullable double[] lookAt, int renderDistanceChunks) {
         int camX = floor(from[0]) >> 4;
         int camZ = floor(from[2]) >> 4;
         Set<Long> keys = new LinkedHashSet<>();
@@ -122,7 +123,9 @@ public final class CameraChunks {
             }
         }
         if (lookAt != null) {
-            keys.add(ChunkKeys.ofBlock(floor(lookAt[0]), floor(lookAt[2])));
+            int reach = Math.max(2, renderDistanceChunks);
+            keys.add(ChunkKeys.of(clamp(floor(lookAt[0]) >> 4, camX - reach, camX + reach),
+                clamp(floor(lookAt[2]) >> 4, camZ - reach, camZ + reach)));
         }
         return keys;
     }
@@ -179,6 +182,25 @@ public final class CameraChunks {
             }
         }
         return added;
+    }
+
+    /**
+     * What closing a remote camera's scope drops: the chunks its streams said they added, and any other
+     * chunk it asked for that the client did not hold before and holds now. The second covers a stream
+     * that sent chunks and never answered with their list (a timeout, a piece refused part way, a
+     * cancel); the server still keeps any the player is being sent.
+     *
+     * @param attempted chunks the scope asked for that the client did not hold before it asked
+     * @param heldNow   which of {@code attempted} the client holds now
+     */
+    public static Set<Long> toDrop(Collection<Long> pending, Collection<Long> attempted, Set<Long> heldNow) {
+        Set<Long> out = new LinkedHashSet<>(pending);
+        for (long key : attempted) {
+            if (heldNow.contains(key)) {
+                out.add(key);
+            }
+        }
+        return out;
     }
 
     /**

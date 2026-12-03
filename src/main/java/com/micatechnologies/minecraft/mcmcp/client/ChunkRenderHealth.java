@@ -388,7 +388,12 @@ public final class ChunkRenderHealth {
     /** Runs an asked-for remesh once the view is the player's and the grid is home. Client thread. */
     static void remeshIfAsked(Minecraft mc) {
         long asked = remeshAskedAt;
-        if (asked == 0L || ClientCamera.isApplied()) {
+        if (asked == 0L) {
+            return;
+        }
+        if (ClientCamera.isApplied()) {
+            // Another screenshot's camera stands: its time is not this remesh's to give up on.
+            remeshAskedAt = System.currentTimeMillis();
             return;
         }
         int queued = remeshAtView(mc);
