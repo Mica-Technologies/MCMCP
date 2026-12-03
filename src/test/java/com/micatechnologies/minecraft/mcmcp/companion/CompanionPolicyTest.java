@@ -148,6 +148,27 @@ class CompanionPolicyTest {
     }
 
     @Test
+    void aRemoteCamerasChunksAreAReadForTheCallingPlayerAndLoadingThemNeedsLoad() {
+        assertEquals(Principal.CLASS_READ, CompanionPolicy.classOf("server_camera_chunks"));
+        JsonObject own = new JsonObject();
+        own.addProperty("x", 0);
+        own.addProperty("z", 0);
+        assertNull(policy.admit(session("read"), tool("server_camera_chunks"), own));
+        assertEquals("Builder", own.get("player").getAsString(), "with no player named it streams to the caller");
+
+        JsonObject other = new JsonObject();
+        other.addProperty("player", "MicaAlex");
+        assertNotNull(policy.admit(session("read"), tool("server_camera_chunks"), other), "another's client needs others");
+
+        JsonObject loading = new JsonObject();
+        loading.addProperty("load", true);
+        String refusal = policy.admit(session("read"), tool("server_camera_chunks"), loading);
+        assertNotNull(refusal);
+        assertTrue(refusal.contains("load"), refusal);
+        assertNull(policy.admit(session("read", "load"), tool("server_camera_chunks"), loading));
+    }
+
+    @Test
     void namingAnotherPlayerNeedsTheOthersClass() {
         JsonObject other = new JsonObject();
         other.addProperty("player", "SomeoneElse");

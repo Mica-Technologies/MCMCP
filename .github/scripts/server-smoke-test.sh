@@ -1390,6 +1390,16 @@ case "$REFRESH_BODY" in
   *"No player named 'Nobody'"*'"isError":true'*) echo "    a player who is not on the server is a tool error naming them" ;;
   *) mcp_failure "server_refresh_chunks did not refuse a player who is not connected: ${REFRESH_BODY}" ;;
 esac
+CAMERA_BODY="$(mcp_call 6873 server_camera_chunks "{\"player\":\"Nobody\",\"x\":${SPAWN_X},\"z\":${SPAWN_Z},\"load\":true}")" || mcp_failure "server_camera_chunks failed outright: ${CAMERA_BODY}"
+case "$CAMERA_BODY" in
+  *"No player named 'Nobody'"*'"isError":true'*) echo "    a remote camera's stream for a player who is not on the server is a tool error naming them (#244)" ;;
+  *) mcp_failure "server_camera_chunks did not refuse a player who is not connected: ${CAMERA_BODY}" ;;
+esac
+DROP_BODY="$(mcp_call 6874 server_camera_chunks '{"op":"drop","player":"Nobody","chunkList":[0,0,1,1]}')" || mcp_failure "server_camera_chunks drop failed outright: ${DROP_BODY}"
+case "$DROP_BODY" in
+  *'"dropped":0'*) echo "    dropping a remote camera's chunks for a player who has gone does nothing, and says so" ;;
+  *) mcp_failure "server_camera_chunks drop for a player who is not connected did not report nothing dropped: ${DROP_BODY}" ;;
+esac
 QUIET_BODY="$(mcp_call 6871 server_run_command '{"command":"time set 6000"}')" || mcp_failure "server_run_command failed: ${QUIET_BODY}"
 case "$QUIET_BODY" in
   *'"succeeded":true'*'Set the time to 6000'*) echo "    a command's success message still comes back in its output" ;;

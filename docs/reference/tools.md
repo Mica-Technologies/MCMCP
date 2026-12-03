@@ -1016,6 +1016,28 @@ Nothing in the world changes. [`client_screenshot`](#client_screenshot) calls it
 view, so it is only needed before reading the client's world some other way. Through the companion
 it sends to the calling player, and to another only with `mcmcp.companion.others`.
 
+#### `server_camera_chunks`
+
+:material-eye: Read-only · `player` required · optional `op`, `x`, `z`, `toX`, `toZ`, `load`, `chunkList`, `dimension`
+
+Chunks for a camera that stands where the player is not: the server half of `client_screenshot`'s
+remote camera (#244). `op: "stream"` (the default) sends the player's client each loaded chunk under
+the block box that the server is not sending it, an unload first, as if a second viewer stood there,
+and lists them in `sentChunks` as `[x0, z0, x1, z1, ...]` chunk coordinates, with the counts `sent`,
+`live` (being sent to the player anyway, left alone) and `notLoaded`, and `viewDistance`. At most 289
+chunks a call. With `load: true` the box is loaded through the governor in pieces of
+`chunks.readTileChunks`, each given back as soon as its packets are made: the client keeps its copy
+either way. Packets are made 32 chunks to a server-thread task.
+
+`op: "drop"` sends an unload for each chunk in `chunkList` (up to 2,048) that the server is not
+sending the player at that moment, decided on the server thread, so a chunk the player has walked
+within view of since is kept (`keptWatched`). With `dimension`, nothing is dropped once the player has
+left that dimension.
+
+No player is moved, and no player lease is taken or checked. Entities are not sent. Through the
+companion it is a `read` call that sends to the calling player only (another needs
+`mcmcp.companion.others`), and `load: true` needs `load` access.
+
 #### `server_wire_connections`
 
 :material-eye: Read-only · listed only when Immersive Engineering is loaded · `x`, `z` required unless `whole` · optional `y`, `toX`, `toY`, `toZ`, `dimension`, `whole`, `groupBy`, `ends`, `load`, `limit`
@@ -3465,7 +3487,7 @@ when the player lands.
 #### `client_screenshot`
 
 Requires `permissions.allowScreenshots` · optional `name`, `inline`, `max_dimension`, `from`,
-`look_at`, `yaw`, `pitch`, `fov`, `fullbright`, `hideHud`, `settle_ms`, `refresh`, `bringPlayer`, `bringWaitSeconds`, `burst`, `crop`, `views`, `agent`
+`look_at`, `yaw`, `pitch`, `fov`, `fullbright`, `hideHud`, `settle_ms`, `refresh`, `remoteCamera`, `bringPlayer`, `bringWaitSeconds`, `burst`, `crop`, `views`, `agent`
 
 Saves a PNG under `screenshots/` and returns the absolute path plus a `resource_link`.
 
@@ -3505,8 +3527,8 @@ inline or from the file, so the part under test costs a fraction of the frame an
 
 **A view without moving the player.** `from: [x, y, z]` renders the frame from that eye position,
 aimed at `look_at: [x, y, z]` or by `yaw`/`pitch`, without the HUD, hand, chat, open screen or
-MCMCP's banners. Nothing changes on the server, so other players see nothing. The client can only draw chunks it holds, so the camera must be
-within its render distance. A position outside it is refused. The tool waits up to `settle_ms`
+MCMCP's banners. Nothing changes on the server, so other players see nothing. The client can only
+draw chunks it holds; a camera beyond them is a remote camera (below). The tool waits up to `settle_ms`
 (default 5000) for the chunk meshes around the new viewpoint to be built. `view.meshesSettled` in
 the result says whether they were. Settled means the client holds the chunks within two of the
 camera's and its build queue has stayed empty across frames after they arrived; an empty queue alone
@@ -3528,7 +3550,38 @@ distance of the camera against the renderer's lists, rebuilds the chunks of any 
 them settle again. `view.tileEntities` reports `inRange`, `drawn`, and `rebuilt`, `missing` and
 `missingAt` when there were any.
 
-**A view beyond the render distance.** `bringPlayer: true` moves the player to the camera first, so
+**A view beyond the chunks this client holds: the remote camera** (#244). When the client lacks the
+camera's chunk, one of the chunks within two of it, or the chunk it looks at, the server streams that
+place's chunks to this client for the shot, as if a second viewer stood there
+([`server_camera_chunks`](#server_camera_chunks)), and the frame is drawn from them. The player is
+not moved, no [`server_player_lease`](#server_player_lease) is taken or checked, and the person
+watching through the player sees nothing change. What is streamed is the camera and what it looks at
+with three chunks round them, within the client's render distance of the camera, up to 289 chunks (17
+x 17); when that is more, the seven chunks square round the camera and the fifteen round the subject.
+The outer ring never draws: a section more than 24 blocks from the player is built only once its four
+neighbouring chunks are loaded. The call waits for the streamed chunks to arrive, then for their
+meshes to settle as for any `from` view.
+
+Once the frame is taken, the chunks the stream added are dropped again, through the server, which
+leaves alone any the player has since come within view of; when the server cannot be asked, the client
+drops only those well beyond the server's view distance of the player. This runs however the call
+ends, cancelled or failed. Chunks the client held before are kept, fresh. Then the player's own
+sections, left unbuilt by the renderer's grid going to the camera and back, are queued for building
+(`sectionsRemeshedAtHome`), so the player's view is not left void.
+
+`view.remoteCamera` reports `chunksStreamed`, `ms`, `dropped`, `entitiesShown: false`, and any `notSent` (chunks the server
+has not generated or could not load), `notArrived`, `keptWatched` and `leftHeld`. A contact sheet or a
+burst streams once per place and drops once, at the end, and its result carries one `remoteCamera`
+for the whole call; a view whose chunks an earlier view of the same call streamed says `reused`.
+Entities are not streamed (the server sends them by distance from the player), so item frames,
+paintings, armour stands and mobs are missing from a remote frame. The chunks are a snapshot: blocks
+that change during the call are not sent. In singleplayer the integrated server streams in the same
+way. A server whose MCMCP has no `server_camera_chunks`, a server without MCMCP, or a player without
+companion `read` access cannot stream: the view is then taken as before, refused if its camera is in
+a chunk the client does not hold, and `view.remoteCamera.unavailable` says why. `remoteCamera: false`
+turns it off.
+
+**Moving the player instead.** `bringPlayer: true` moves the player to the camera first, so
 the chunks there load, waits for them, captures, and puts the player back where they were, facing the
 same way and flying or not as before. Where they started is taken once, before the first move, and
 the trip always goes back there (#235): the result says `startedAt`, `hops` (moves made, the first
@@ -3568,8 +3621,9 @@ Sub-agents of one client share its connection, so they are one caller to the lea
 
 **Stale views.** A client can still hold a chunk the server stopped sending it changes for, past the
 server's view distance from the player, and a `from` view there showed a street of new houses as
-bare grass, and two open doors closed. So on a remote server a `from` view (without `bringPlayer`)
-first has the server send those chunks again, through
+bare grass, and two open doors closed. So on a remote server a `from` view (without `bringPlayer`,
+and not a remote camera, whose chunks come fresh from the server) first has the server send those
+chunks again, through
 [`server_refresh_chunks`](#server_refresh_chunks): the camera, what it looks at and 40 blocks round
 them, or the eleven chunks square round the subject when that is more. `view.refreshed` reports
 `resent` and any `notSent`. `refresh: false` skips it.

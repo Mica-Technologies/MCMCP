@@ -345,6 +345,68 @@ public final class ChunkRenderHealth {
         MinecraftForge.EVENT_BUS.register(new Watcher());
     }
 
+    /** When a remesh at home was asked for and has not yet run; 0 when none is waiting. */
+    private static volatile long remeshAskedAt;
+    /** Counts the remeshes asked for that have run; {@link #remeshQueued} is the last one's count. */
+    private static volatile long remeshesDone;
+    private static volatile int remeshQueued;
+
+    /** How long an asked-for remesh keeps trying for the grid to come home before it gives up. */
+    private static final long REMESH_ASK_MILLIS = 15_000L;
+
+    /**
+     * Asks for {@link #remeshStranded} round the player once the render view is theirs again and the
+     * grid has followed it home (#244). A remote camera moves the grid a long way and back with the
+     * player standing still, so the jump watcher never sees it, and every section at home comes back
+     * a {@code DUMMY}: without this the player's own view is void until F3+A. Asked from a
+     * {@code finally}, it runs from the client tick even when the call that asked was cancelled.
+     *
+     * @return what to pass {@link #awaitRemeshAtHome}
+     */
+    public static long requestRemeshAtHome() {
+        long ticket = remeshesDone;
+        remeshAskedAt = System.currentTimeMillis();
+        return ticket;
+    }
+
+    /**
+     * Waits for the remesh asked for by {@link #requestRemeshAtHome} to run. Never on the client thread.
+     *
+     * @return how many sections it queued, or -1 when it had not run within {@code timeoutMillis}
+     */
+    public static int awaitRemeshAtHome(long ticket, long timeoutMillis) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMillis;
+        while (remeshesDone == ticket) {
+            if (System.currentTimeMillis() >= deadline) {
+                return -1;
+            }
+            Thread.sleep(50L);
+        }
+        return remeshQueued;
+    }
+
+    /** Runs an asked-for remesh once the view is the player's and the grid is home. Client thread. */
+    static void remeshIfAsked(Minecraft mc) {
+        long asked = remeshAskedAt;
+        if (asked == 0L || ClientCamera.isApplied()) {
+            return;
+        }
+        int queued = remeshAtView(mc);
+        if (queued >= 0) {
+            remeshAskedAt = 0L;
+            remeshQueued = queued;
+            remeshesDone++;
+            if (queued > 0) {
+                Mcmcp.LOGGER.info("MCMCP queued " + queued + " render sections a remote camera left unbuilt at home");
+            }
+        }
+        else if (System.currentTimeMillis() - asked > REMESH_ASK_MILLIS) {
+            remeshAskedAt = 0L;
+            remeshQueued = -1;
+            remeshesDone++;
+        }
+    }
+
     /** Notices a long jump and checks the chunks round the player twice after it. */
     public static final class Watcher {
         private double lastX = Double.NaN;
@@ -368,6 +430,7 @@ public final class ChunkRenderHealth {
                 jumpedAt = 0L;
                 return;
             }
+            remeshIfAsked(mc);
             double x = mc.player.posX;
             double z = mc.player.posZ;
             int dimension = mc.player.dimension;

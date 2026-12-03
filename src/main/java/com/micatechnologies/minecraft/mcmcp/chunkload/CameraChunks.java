@@ -1,0 +1,266 @@
+package com.micatechnologies.minecraft.mcmcp.chunkload;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import javax.annotation.Nullable;
+
+/**
+ * The arithmetic of a remote camera (#244): a screenshot from a place the client holds no chunks for,
+ * drawn from chunks the server streams to the client for the shot and that are dropped again after it.
+ *
+ * <p>Which chunks to ask for, whether to ask at all, and which to drop afterwards are where this can go
+ * wrong without anything failing: a box that leaves out the camera's own chunk is refused by the view,
+ * one that streams the whole render distance costs megabytes a shot, and a drop that takes a chunk the
+ * client held before leaves a hole in what the player sees. Pure, so all three are unit-tested.
+ */
+public final class CameraChunks {
+
+    /** Most chunks one view streams, and one server call sends: 17 x 17. */
+    public static final int MAX_CHUNKS = 289;
+
+    /** Most chunks one drop call names. */
+    public static final int MAX_DROP_CHUNKS = 2048;
+
+    /**
+     * Chunks round the camera and its subject that are streamed with them. A section farther than 24
+     * blocks from the player is built only when its four side neighbours are loaded
+     * ({@code ChunkRenderWorker}), and a remote camera is always that far, so the outer ring of what is
+     * streamed never draws: this is that ring and two more.
+     */
+    public static final int MARGIN_CHUNKS = 3;
+
+    /**
+     * Chunks each side of the camera's that are always streamed, when the whole view is too much for
+     * one. The screenshot's settle waits for the camera's chunk and two round it; this is those and the
+     * ring that lets them draw.
+     */
+    public static final int CAMERA_RADIUS = 3;
+
+    /** Chunks each side of the subject's streamed when the whole view is too much: 15 x 15. */
+    public static final int SUBJECT_RADIUS = 7;
+
+    /** Chunks each side of the camera's that must be held for a view to need nothing streamed. */
+    public static final int HELD_RADIUS = 2;
+
+    /** Pending chunks past which a contact sheet drops what its next view does not need first. */
+    public static final int SCOPE_SOFT_CAP = 768;
+
+    private CameraChunks() {
+    }
+
+    /**
+     * The chunk rectangles {@code [minChunkX, minChunkZ, maxChunkX, maxChunkZ]} to stream for a view
+     * from {@code from}, at most {@link #MAX_CHUNKS} chunks in all, each one server call.
+     *
+     * <p>The camera and its subject with {@link #MARGIN_CHUNKS} round them, within the client's render
+     * distance of the camera (nothing farther is drawn). When that is too much, the camera's own square
+     * of {@link #CAMERA_RADIUS} and the subject's of {@link #SUBJECT_RADIUS}: unlike
+     * {@link ViewRefresh#box}, the camera's chunk is never left out, because a view whose camera stands
+     * in a chunk the client does not hold is refused.
+     *
+     * @param lookAt the point looked at, or null for a view aimed by yaw and pitch
+     * @param renderDistanceChunks the client's render distance; 2 is used for anything less
+     */
+    public static List<int[]> plan(double[] from, @Nullable double[] lookAt, int renderDistanceChunks) {
+        int reach = Math.max(2, renderDistanceChunks);
+        int camX = floor(from[0]) >> 4;
+        int camZ = floor(from[2]) >> 4;
+        double[] subject = lookAt != null ? lookAt : from;
+        // A subject past the render distance cannot be drawn; the nearest it can be stands for it.
+        int subX = clamp(floor(subject[0]) >> 4, camX - reach, camX + reach);
+        int subZ = clamp(floor(subject[2]) >> 4, camZ - reach, camZ + reach);
+        int[] window = {camX - reach, camZ - reach, camX + reach, camZ + reach};
+        int[] whole = clip(new int[] {Math.min(camX, subX) - MARGIN_CHUNKS, Math.min(camZ, subZ) - MARGIN_CHUNKS,
+            Math.max(camX, subX) + MARGIN_CHUNKS, Math.max(camZ, subZ) + MARGIN_CHUNKS}, window);
+        if (count(whole) <= MAX_CHUNKS) {
+            return Collections.singletonList(whole);
+        }
+        int[] camera = clip(square(camX, camZ, CAMERA_RADIUS), window);
+        int[] around = clip(square(subX, subZ, SUBJECT_RADIUS), window);
+        if (contains(around, camera)) {
+            return Collections.singletonList(around);
+        }
+        List<int[]> boxes = new ArrayList<>(2);
+        boxes.add(camera);
+        boxes.add(around);
+        return boxes;
+    }
+
+    /** Every chunk of the rectangles from {@link #plan}, without repeats, in order. */
+    public static Set<Long> chunksOf(List<int[]> rects) {
+        Set<Long> keys = new LinkedHashSet<>();
+        for (int[] rect : rects) {
+            for (int z = rect[1]; z <= rect[3]; z++) {
+                for (int x = rect[0]; x <= rect[2]; x++) {
+                    keys.add(ChunkKeys.of(x, z));
+                }
+            }
+        }
+        return keys;
+    }
+
+    /** A chunk rectangle as the block box {@code [minX, minZ, maxX, maxZ]} a server call takes. */
+    public static int[] blockBox(int[] rect) {
+        return new int[] {rect[0] << 4, rect[1] << 4, (rect[2] << 4) + 15, (rect[3] << 4) + 15};
+    }
+
+    /**
+     * The chunks that must be held for a view to need nothing streamed: the camera's and those within
+     * {@link #HELD_RADIUS} of it, which the screenshot's settle waits for, and the subject's.
+     */
+    public static Set<Long> needed(double[] from, @Nullable double[] lookAt) {
+        int camX = floor(from[0]) >> 4;
+        int camZ = floor(from[2]) >> 4;
+        Set<Long> keys = new LinkedHashSet<>();
+        for (int dz = -HELD_RADIUS; dz <= HELD_RADIUS; dz++) {
+            for (int dx = -HELD_RADIUS; dx <= HELD_RADIUS; dx++) {
+                keys.add(ChunkKeys.of(camX + dx, camZ + dz));
+            }
+        }
+        if (lookAt != null) {
+            keys.add(ChunkKeys.ofBlock(floor(lookAt[0]), floor(lookAt[2])));
+        }
+        return keys;
+    }
+
+    /** What a 'from' view does about chunks the client does not hold. */
+    public enum Decision {
+        /** The player is being brought to the camera: their own chunks are sent, nothing is streamed. */
+        BRING_PLAYER,
+        /** The call said remoteCamera: false. */
+        OFF,
+        /** This client holds what the view needs; the usual refresh keeps it current. */
+        HELD,
+        /** A view of a contact sheet whose chunks an earlier view of it streamed moments ago. */
+        REUSE,
+        /** The server cannot stream (an older MCMCP, none, or no access): today's behaviour, said so. */
+        UNAVAILABLE,
+        /** Stream the view's chunks for it. */
+        STREAM
+    }
+
+    /**
+     * @param missing        how many of {@link #needed} this client does not hold
+     * @param streamedAlready whether every chunk the view would stream is one the open contact sheet
+     *                        streamed and still holds
+     * @param unavailable    whether the server has said it cannot stream
+     */
+    public static Decision decide(boolean bringPlayer, boolean allowed, int missing, boolean streamedAlready,
+                                  boolean unavailable) {
+        if (bringPlayer) {
+            return Decision.BRING_PLAYER;
+        }
+        if (!allowed) {
+            return Decision.OFF;
+        }
+        if (streamedAlready) {
+            return Decision.REUSE;
+        }
+        if (missing == 0) {
+            return Decision.HELD;
+        }
+        return unavailable ? Decision.UNAVAILABLE : Decision.STREAM;
+    }
+
+    /**
+     * The chunks a stream added to this client: those the server sent that the client did not hold
+     * before. Only these are dropped afterwards; a chunk it held before was sent fresh and is kept, as
+     * the client had it.
+     */
+    public static Set<Long> added(Collection<Long> sent, Set<Long> heldBefore) {
+        Set<Long> added = new LinkedHashSet<>();
+        for (long key : sent) {
+            if (!heldBefore.contains(key)) {
+                added.add(key);
+            }
+        }
+        return added;
+    }
+
+    /**
+     * The chunks a client may drop on its own, when the server could not be asked to: those more than
+     * a chunk beyond the server's view distance of where the player stands now. Nearer, the server may
+     * have started sending the chunk to the player since it was streamed, and dropping it would leave a
+     * hole in the player's own view until they walk away and back. The extra chunk is for the server's
+     * re-centring, which waits until the player has moved eight blocks.
+     */
+    public static Set<Long> safeToDropLocally(Collection<Long> drop, int playerChunkX, int playerChunkZ,
+                                              int serverViewDistance) {
+        int keep = Math.max(1, serverViewDistance) + 1;
+        Set<Long> out = new LinkedHashSet<>();
+        for (long key : drop) {
+            int far = Math.max(Math.abs(ChunkKeys.x(key) - playerChunkX), Math.abs(ChunkKeys.z(key) - playerChunkZ));
+            if (far > keep) {
+                out.add(key);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * What a contact sheet drops before its next view streams, once it holds more than
+     * {@link #SCOPE_SOFT_CAP}: everything it streamed that the next view does not need.
+     */
+    public static Set<Long> evictBefore(Set<Long> pending, Set<Long> next) {
+        if (pending.size() <= SCOPE_SOFT_CAP) {
+            return Collections.emptySet();
+        }
+        Set<Long> out = new LinkedHashSet<>();
+        for (long key : pending) {
+            if (!next.contains(key)) {
+                out.add(key);
+            }
+        }
+        return out;
+    }
+
+    /** Chunk keys as {@code [x0, z0, x1, z1, ...]}, the wire shape of a list of chunks. */
+    public static int[] flatten(Collection<Long> keys) {
+        int[] flat = new int[keys.size() * 2];
+        int i = 0;
+        for (long key : keys) {
+            flat[i++] = ChunkKeys.x(key);
+            flat[i++] = ChunkKeys.z(key);
+        }
+        return flat;
+    }
+
+    /** The reverse of {@link #flatten}; a trailing odd number is ignored. */
+    public static Set<Long> unflatten(int[] flat) {
+        Set<Long> keys = new LinkedHashSet<>();
+        for (int i = 0; i + 1 < flat.length; i += 2) {
+            keys.add(ChunkKeys.of(flat[i], flat[i + 1]));
+        }
+        return keys;
+    }
+
+    /** Chunks in a rectangle. */
+    public static long count(int[] rect) {
+        return (long) (rect[2] - rect[0] + 1) * (rect[3] - rect[1] + 1);
+    }
+
+    private static int[] square(int x, int z, int radius) {
+        return new int[] {x - radius, z - radius, x + radius, z + radius};
+    }
+
+    private static int[] clip(int[] rect, int[] window) {
+        return new int[] {Math.max(rect[0], window[0]), Math.max(rect[1], window[1]), Math.min(rect[2], window[2]),
+            Math.min(rect[3], window[3])};
+    }
+
+    private static boolean contains(int[] outer, int[] inner) {
+        return outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3];
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static int floor(double value) {
+        return (int) Math.floor(value);
+    }
+}

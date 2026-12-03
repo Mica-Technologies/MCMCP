@@ -69,6 +69,7 @@ public final class CommonTools {
         ServerTileEntityReloadTools.register();
         ServerWireTools.register();
         ServerChunkRefreshTools.register();
+        ServerCameraChunkTools.register();
         ServerCopyTools.register();
         ServerBiomeTools.register();
         ServerPlayerLeaseTools.register();

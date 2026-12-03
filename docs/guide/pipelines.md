@@ -161,6 +161,10 @@ player's [lease](../reference/tools.md#server_player_lease) and queues for it, k
 - If the lease is lost, the pipeline stops before the next step that needs it.
 - A step that moves a player (`server_teleport_player`, or `bringPlayer`) is refused at submit unless
   it is inside a player block.
+- A `client_screenshot` from a far camera does not need `bringPlayer` on a server whose MCMCP has
+  [`server_camera_chunks`](../reference/tools.md#server_camera_chunks): it is a remote camera, which
+  streams that place's chunks for the shot and leaves the player where they are, so it needs no player
+  block and does not queue for the lease. Use `bringPlayer` when the frame must show entities.
 - A person can take a player for themselves with
   [`/mcmcp lease hold`](../reference/commands.md#mcmcp-lease), and no agent takes that over. A player
   someone is actively moving is not teleported until their keyboard and mouse have been quiet for 10 s.

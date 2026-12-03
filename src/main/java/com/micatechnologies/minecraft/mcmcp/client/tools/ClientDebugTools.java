@@ -9,6 +9,7 @@ import com.micatechnologies.minecraft.mcmcp.McmcpConstants;
 import com.micatechnologies.minecraft.mcmcp.client.ChunkRenderHealth;
 import com.micatechnologies.minecraft.mcmcp.client.ClientActivityBanner;
 import com.micatechnologies.minecraft.mcmcp.client.ClientCamera;
+import com.micatechnologies.minecraft.mcmcp.client.RemoteCamera;
 import com.micatechnologies.minecraft.mcmcp.client.TileEntityCoverage;
 import com.micatechnologies.minecraft.mcmcp.client.ClientChatRecorder;
 import com.micatechnologies.minecraft.mcmcp.client.ClientFrameClock;
@@ -115,15 +116,21 @@ public final class ClientDebugTools {
                 + "To see a place without moving the player, pass 'from' (and 'look_at', or "
                 + "'yaw'/'pitch'): the frame is rendered from there, with no HUD, chat, open screen or "
                 + "overlay, and nothing changes "
-                + "for the server or other players. It can only draw chunks this client holds, so "
-                + "stay within the render distance. On a server, the chunks in view that the server has "
+                + "for the server or other players. On a server, the chunks in view that the server has "
                 + "stopped sending this client changes for are sent again first (view.refreshed), so the "
-                + "picture is current; view.stale says when they could not be. 'fullbright' lights everything for this one "
+                + "picture is current; view.stale says when they could not be. A camera beyond the chunks this "
+                + "client holds is a remote camera: the server streams that place's chunks to this client for the "
+                + "shot and they are dropped after it (view.remoteCamera: chunksStreamed, ms), with the player left "
+                + "where they are and no player lease taken. Entities (item frames, armour stands, mobs) are not in "
+                + "a remote camera's frame. An older server or one without companion access cannot stream: the "
+                + "view is then taken as before and remoteCamera.unavailable says why. 'fullbright' lights "
+                + "everything for this one "
                 + "frame — for night and interiors, without touching world time; the result's "
                 + "'fullbrightApplied' says whether it took. Both are put back "
-                + "before the call returns. For a place beyond the render distance, 'bringPlayer' moves "
-                + "the player to the camera for the capture and back afterwards (creative or spectator; "
-                + "with input locked or the window in the background).\n\n"
+                + "before the call returns. 'bringPlayer' moves "
+                + "the player to the camera for the capture and back afterwards instead (creative or spectator; "
+                + "with input locked or the window in the background): for entities, or where a server cannot "
+                + "stream.\n\n"
                 + "'burst': {count, interval_ticks} saves count frames (2-" + MAX_BURST + "), one every "
                 + "interval_ticks (1-40, at 50 ms a tick) from the first, named <name>_1 ... and returned as "
                 + "paths, each with the ms after the first it was taken: an animation of a few ticks (a "
@@ -166,6 +173,8 @@ public final class ClientDebugTools {
                 .integer("settle_ms", "With 'from': most time to let chunk meshes build at the new "
                     + "viewpoint before capturing. Default 5000.", 0, MAX_SETTLE_MILLIS)
                 .bool("refresh", "With 'from' on a server: resend the chunks in view first. Default true.")
+                .bool("remoteCamera", "With 'from' beyond the chunks this client holds: have the server stream "
+                    + "them for the shot. Default true.")
                 .bool("bringPlayer", "With 'from': move the player to the camera first, so its chunks load, "
                     + "and back to where they were, facing the same way, after the capture. Takes the player's "
                     + "lease for the trip, so it waits its turn behind other agents using the same player, and "
@@ -263,6 +272,12 @@ public final class ClientDebugTools {
                         });
                     }
                     else {
+                        // A remote camera's chunks are dropped when the outermost screenshot call ends
+                        // (a contact sheet's, when this is one of its views), however it ends (#244).
+                        final RemoteCamera.Scope ownScope = from != null ? RemoteCamera.enter() : null;
+                        JsonObject closedScope = null;
+                        JsonObject shot = null;
+                        try {
                         final double yawArgument = context.getDouble("yaw", Double.NaN);
                         final double pitchArgument = context.getDouble("pitch", Double.NaN);
                         com.micatechnologies.minecraft.mcmcp.client.PlayerShuttle.Trip trip = null;
@@ -279,8 +294,14 @@ public final class ClientDebugTools {
                         // A view of somewhere the player is not: the server sends this client the chunks
                         // it has stopped sending it changes for, so the picture is of the world as it is
                         // (#187). Before the camera moves, so a slow load is not on the camera's clock.
-                        final JsonObject refreshed = from != null && !bringPlayer && context.getBoolean("refresh", true)
-                            ? refreshView(context, from, lookAt) : null;
+                        // Beyond the chunks this client holds, the server streams the camera's for the
+                        // shot instead (#244): fresh from the server, so no refresh is needed after it.
+                        final RemoteCamera.Prepared remote = from != null
+                            ? RemoteCamera.prepare(context, from, lookAt, bringPlayer, context.getBoolean("remoteCamera", true))
+                            : null;
+                        final boolean streamed = remote != null && remote.streamed();
+                        final JsonObject refreshed = from != null && !bringPlayer && !streamed
+                            && context.getBoolean("refresh", true) ? refreshView(context, from, lookAt) : null;
                         try {
                         final Object[] ownCamera = new Object[1];
                         view = context.onGameThread(new Callable<JsonObject>() {
@@ -289,14 +310,21 @@ public final class ClientDebugTools {
                                 JsonObject applied = applyView(from, lookAt, yawArgument, pitchArgument, fov,
                                     fullbright, hideHud);
                                 ownCamera[0] = ClientCamera.current();
-                                if (from != null && !bringPlayer && !applied.has("error")) {
+                                if (from != null && !bringPlayer && !applied.has("error") && !streamed) {
                                     noteFreshness(applied, from, lookAt, refreshed);
+                                }
+                                if (remote != null && remote.report != null) {
+                                    applied.add("remoteCamera", remote.report);
                                 }
                                 return applied;
                             }
                         });
+                        shot = view;
                         if (view.has("error")) {
-                            return ToolResult.error(view.get("error").getAsString() + " Nothing was "
+                            String unstreamed = remote != null && remote.report != null && remote.report.has("unavailable")
+                                ? " A remote camera was not possible: " + remote.report.get("unavailable").getAsString()
+                                + "." : "";
+                            return ToolResult.error(view.get("error").getAsString() + unstreamed + " Nothing was "
                                 + "captured.");
                         }
                         try {
@@ -304,7 +332,7 @@ public final class ClientDebugTools {
                             ClientFrameClock.await(2, 1, 3000L);
                             if (from != null) {
                                 int settleMillis = context.getBoundedInt("settle_ms", 5000, 0, MAX_SETTLE_MILLIS);
-                                settleChunkMeshes(context, settleMillis, view, from);
+                                settleChunkMeshes(context, settleMillis, view, from, streamed);
                                 settleTileEntities(context, settleMillis, view, from);
                             }
                             capture = context.onGameThread(new Callable<JsonObject>() {
@@ -360,6 +388,21 @@ public final class ClientDebugTools {
                             if (broughtFrom.turn.waitedFor != null) {
                                 view.addProperty("waitedForPlayerMs", broughtFrom.turn.waitedMillis);
                                 view.addProperty("waitedFor", broughtFrom.turn.waitedFor);
+                            }
+                        }
+                        }
+                        finally {
+                            closedScope = RemoteCamera.exit(context, ownScope);
+                            JsonObject said = shot == null ? null : Json.getObject(shot, "remoteCamera");
+                            if (closedScope != null && said != null) {
+                                // What the call's own scope did once the frame was taken: what it dropped,
+                                // and the player's sections rebuilt once the view came home.
+                                for (java.util.Map.Entry<String, JsonElement> entry : closedScope.entrySet()) {
+                                    if (!"views".equals(entry.getKey()) && !"chunksStreamed".equals(entry.getKey())
+                                        && !"ms".equals(entry.getKey())) {
+                                        said.add(entry.getKey(), entry.getValue());
+                                    }
+                                }
                             }
                         }
                     }
@@ -750,6 +793,10 @@ public final class ClientDebugTools {
         List<String> frameViews = new java.util.ArrayList<>();
         double[] standing = ownFrom;
         String returnFailure = null;
+        // One remote-camera scope for the whole sheet (#244): a view whose chunks an earlier view streamed
+        // reuses them, and all are dropped once, at the end.
+        RemoteCamera.Scope sheetScope = RemoteCamera.enter();
+        JsonObject remoteSummary = null;
         try {
             for (int i = 0; i < shots.size(); i++) {
                 JsonObject args = shots.get(i);
@@ -826,10 +873,14 @@ public final class ClientDebugTools {
                     returnFailure = e.getMessage();
                 }
             }
+            remoteSummary = RemoteCamera.exit(context, sheetScope);
         }
         JsonObject json = new JsonObject();
         if (failed.size() > 0) {
             json.add("failed", failed);
+        }
+        if (remoteSummary != null) {
+            json.add("remoteCamera", remoteSummary);
         }
         if (trip != null) {
             json.add("playerStoodAt", stoodAt);
@@ -929,6 +980,10 @@ public final class ClientDebugTools {
         McpTool single = McpRegistry.tool("client_screenshot", context.getSide());
         JsonArray shots = new JsonArray();
         long first = 0L;
+        // A remote camera's chunks are streamed once for the whole burst, and dropped at its end (#244).
+        RemoteCamera.Scope burstScope = RemoteCamera.enter();
+        JsonObject remoteSummary;
+        try {
         for (int i = 0; i < count; i++) {
             if (i > 0) {
                 long due = first + (long) i * interval * 50L;
@@ -960,10 +1015,17 @@ public final class ClientDebugTools {
             }
             shots.add(entry);
         }
+        }
+        finally {
+            remoteSummary = RemoteCamera.exit(context, burstScope);
+        }
         JsonObject json = new JsonObject();
         json.addProperty("count", count);
         json.addProperty("intervalTicks", interval);
         json.add("shots", shots);
+        if (remoteSummary != null) {
+            json.add("remoteCamera", remoteSummary);
+        }
         return ToolResult.structured(json);
     }
 
@@ -1180,9 +1242,20 @@ public final class ClientDebugTools {
      */
     private static void settleChunkMeshes(ToolContext context, int settleMillis, JsonObject view,
                                           final double[] camera) throws Exception {
+        settleChunkMeshes(context, settleMillis, view, camera, false);
+    }
+
+    /**
+     * @param remote whether the view's chunks were streamed for a remote camera (#244): they arrived while
+     *               the grid stood at home, so every section at the camera is left unbuilt by the grid's
+     *               move, and they are queued as soon as the grid stands there rather than at half time
+     */
+    private static void settleChunkMeshes(ToolContext context, int settleMillis, JsonObject view,
+                                          final double[] camera, boolean remote) throws Exception {
         long deadline = System.currentTimeMillis() + settleMillis;
         boolean settled = false;
         boolean rebuilt = false;
+        boolean remeshedEarly = !remote;
         int missing = 0;
         int quietPolls = 0;
         while (true) {
@@ -1211,6 +1284,18 @@ public final class ClientDebugTools {
                 }
             });
             missing = state[0];
+            if (!remeshedEarly && missing == 0) {
+                int early = context.onGameThread(() ->
+                    ChunkRenderHealth.remeshStranded(Minecraft.getMinecraft(), camera[0], camera[2]));
+                // -1: the grid has not followed the camera yet; asked again on the next poll.
+                if (early >= 0) {
+                    remeshedEarly = true;
+                    if (early > 0) {
+                        view.addProperty("remeshedSections", early);
+                        state[1] = 0;
+                    }
+                }
+            }
             quietPolls = missing == 0 && state[1] == 1 ? quietPolls + 1 : 0;
             settled = quietPolls >= 2;
             if (!settled && missing == 0 && !rebuilt && System.currentTimeMillis() >= deadline - settleMillis / 2) {
