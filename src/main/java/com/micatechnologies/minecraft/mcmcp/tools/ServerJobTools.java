@@ -154,7 +154,7 @@ public final class ServerJobTools {
 
     private static ToolResult submit(ToolContext context) {
         if (Estop.active()) {
-            return ToolResult.error(Estop.refusal());
+            return ToolResult.error(Estop.refusal()).withStructured(Estop.marker());
         }
         String kind = context.getString("kind", "");
         String asked = kind;
@@ -378,7 +378,7 @@ public final class ServerJobTools {
                 break;
             default:
                 if (Estop.active()) {
-                    return ToolResult.error(Estop.refusal());
+                    return ToolResult.error(Estop.refusal()).withStructured(Estop.marker());
                 }
                 // An owner may lift what they and an emergency stop set, not an operator's pause.
                 if (job.isPausedBy(Job.Hold.OPERATOR) && context.getPrincipal().isCompanion()) {

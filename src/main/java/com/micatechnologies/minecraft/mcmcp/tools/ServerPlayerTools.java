@@ -231,8 +231,9 @@ public final class ServerPlayerTools {
                 + "did not within two seconds. Prefer this to /tp through server_run_command for "
                 + "setting a camera.\n\n"
                 + "A player in the air falls unless flying: set fly=true to hold a pose (creative or "
-                + "spectator only). Disabled unless permissions.allowWorldEdits is enabled in the "
-                + "MCMCP config.")
+                + "spectator only). Refused, as busy with retryAfterMs, while the player's own client "
+                + "saw a person's keyboard or mouse in the last 10 s. Disabled unless "
+                + "permissions.allowWorldEdits is enabled in the MCMCP config.")
             .schema(JsonSchema.object()
                 .string("player", "Username of a connected player.")
                 .number("x", "Destination X coordinate.")
@@ -262,6 +263,18 @@ public final class ServerPlayerTools {
                 ToolResult leased = ServerPlayerLeaseTools.refusal(context, username);
                 if (leased != null) {
                     return leased;
+                }
+                // A person at the player's keyboard, as their client reports it: the move waits for them.
+                long now = System.currentTimeMillis();
+                String playing = com.micatechnologies.minecraft.mcmcp.mcp.HumanPresence.get().refusal(username, now);
+                if (playing != null) {
+                    JsonObject busy = new JsonObject();
+                    busy.addProperty("reason", "personPlaying");
+                    busy.addProperty("retryAfterMs",
+                        com.micatechnologies.minecraft.mcmcp.mcp.HumanPresence.get().millisUntilQuiet(username, now));
+                    JsonObject structured = new JsonObject();
+                    structured.add("busy", busy);
+                    return ToolResult.error(playing).withStructured(structured);
                 }
                 final double x = context.requireDouble("x");
                 final double y = context.requireDouble("y");

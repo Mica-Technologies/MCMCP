@@ -94,6 +94,8 @@ public final class KeyInputEvents {
         catch (ReflectiveOperationException | RuntimeException e) {
             swapped = false;
         }
+        // MCMCP's own press, which must not read as a person at the keyboard.
+        ClientHumanInput.beginSynthetic();
         try {
             FMLCommonHandler.instance().fireKeyInput();
             return true;
@@ -104,6 +106,7 @@ public final class KeyInputEvents {
             return true;
         }
         finally {
+            ClientHumanInput.endSynthetic();
             if (swapped) {
                 try {
                     KEY.setInt(event, key);

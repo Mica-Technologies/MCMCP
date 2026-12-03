@@ -218,6 +218,22 @@ public final class ClientCompanion {
         send(CompanionProtocol.TYPE_HELLO, CompanionHandshake.hello(McmcpConstants.MOD_VERSION));
     }
 
+    /**
+     * Tells the server a person is at this player's keyboard or mouse ({@link CompanionProtocol#TYPE_INPUT}),
+     * once it has granted the companion. Never throws: this is a courtesy to whoever moves the player.
+     */
+    public static void reportHumanInput() {
+        if (state != State.AVAILABLE || net.minecraft.client.Minecraft.getMinecraft().getConnection() == null) {
+            return;
+        }
+        try {
+            send(CompanionProtocol.TYPE_INPUT, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        catch (RuntimeException e) {
+            // Lost: the next input sends another.
+        }
+    }
+
     private static void disconnected() {
         serverHasChannel = false;
         helloPending = false;

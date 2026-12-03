@@ -280,6 +280,12 @@ enum PipelineOp {
         /// Start again at this step: 'step' or 'item / step'.
         #[arg(long)]
         from: Option<String>,
+        /// Then wait for it, as `pipeline wait` does.
+        #[arg(long)]
+        wait: bool,
+        /// With --wait: give up waiting after this many minutes (exit 5). The pipeline runs on.
+        #[arg(long)]
+        timeout_minutes: Option<u64>,
     },
 }
 
@@ -526,12 +532,14 @@ async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> 
             rerun,
             skip,
             from,
+            wait,
+            timeout_minutes,
         } => {
             let mut arguments = json!({"op": "resume", "id": id, "rerun": rerun, "skip": skip});
             if let Some(from) = from {
                 arguments["from"] = json!(from);
             }
-            (arguments, None)
+            (arguments, wait.then_some(timeout_minutes))
         }
     };
     match pipeline_call(&call, arguments).await? {
@@ -539,7 +547,7 @@ async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> 
             if let Some(timeout) = then_wait
                 && let Some(id) = value.get("id").and_then(serde_json::Value::as_str)
             {
-                eprintln!("submitted {id}; waiting");
+                eprintln!("{id} running; waiting");
                 let id = id.to_string();
                 return wait_for_pipeline(call, port, &id, timeout, json).await;
             }

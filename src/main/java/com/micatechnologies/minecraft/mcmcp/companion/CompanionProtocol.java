@@ -50,6 +50,13 @@ public final class CompanionProtocol {
      */
     public static final byte TYPE_ESTOP = 5;
 
+    /**
+     * Client to server: a person is at this player's keyboard or mouse (at most every two seconds while
+     * they are), so the server's teleports of the player wait. The payload is {@code {}}. An older server
+     * ignores it.
+     */
+    public static final byte TYPE_INPUT = 6;
+
     /** Set on a message's last frame. */
     public static final int FLAG_FIN = 1;
 

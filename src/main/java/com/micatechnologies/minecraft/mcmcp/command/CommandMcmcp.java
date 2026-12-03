@@ -40,7 +40,7 @@ public class CommandMcmcp extends CommandBase {
 
     private static final List<String> SUBCOMMANDS =
         Arrays.asList("status", "link", "tools", "sessions", "token", "reload", "restart", "stop", "companion", "chunks",
-            "estop", "jobs", "kill", "notices");
+            "estop", "jobs", "kill", "notices", "lease");
 
     private static final List<String> COMPANION_SUBCOMMANDS =
         Arrays.asList("status", "list", "allow", "revoke", "on", "off");
@@ -52,7 +52,7 @@ public class CommandMcmcp extends CommandBase {
 
     @Override
     public String getUsage(ICommandSender sender) {
-        return "/mcmcp <status|link|tools|sessions|token|reload|restart|stop|companion|chunks|estop|jobs|kill|notices>";
+        return "/mcmcp <status|link|tools|sessions|token|reload|restart|stop|companion|chunks|estop|jobs|kill|notices|lease>";
     }
 
     /**
@@ -77,6 +77,12 @@ public class CommandMcmcp extends CommandBase {
         }
         if (args.length == 2 && "companion".equalsIgnoreCase(args[0])) {
             return getListOfStringsMatchingLastWord(args, COMPANION_SUBCOMMANDS);
+        }
+        if (args.length == 2 && "lease".equalsIgnoreCase(args[0])) {
+            return getListOfStringsMatchingLastWord(args, "hold", "release", "status");
+        }
+        if (args.length == 3 && "lease".equalsIgnoreCase(args[0])) {
+            return getListOfStringsMatchingLastWord(args, server.getOnlinePlayerNames());
         }
         if (args.length == 3 && "companion".equalsIgnoreCase(args[0])
             && ("allow".equalsIgnoreCase(args[1]) || "revoke".equalsIgnoreCase(args[1]))) {
@@ -124,6 +130,9 @@ public class CommandMcmcp extends CommandBase {
                 break;
             case "kill":
                 handleKill(sender, args);
+                break;
+            case "lease":
+                handleLease(server, sender, args);
                 break;
             case "reload":
                 McmcpConfig.reload();
@@ -367,6 +376,71 @@ public class CommandMcmcp extends CommandBase {
     }
 
     /** {@code /mcmcp kill session <id>} closes one MCP session; {@code kill player <name>} a player's companion. */
+    /**
+     * {@code /mcmcp lease hold <player> [minutes] [reason]|release <player>|status <player>}: a person
+     * takes a player away from the agents for a while, as an agent takes a lease. No agent can take it
+     * over, not even with force, and an agent cannot take or end one through a tool call.
+     */
+    private void handleLease(MinecraftServer server, ICommandSender sender, String[] args) {
+        String sub = args.length < 2 ? "status" : args[1].toLowerCase(java.util.Locale.ROOT);
+        String player = args.length < 3
+            ? (sender instanceof EntityPlayer ? sender.getName() : "")
+            : args[2];
+        if (player.isEmpty()) {
+            reply(sender, TextFormatting.RED, "/mcmcp lease hold <player> [minutes] [reason] | release <player> | "
+                + "status <player>");
+            return;
+        }
+        if (("hold".equals(sub) || "release".equals(sub)) && fromToolCall(sender)) {
+            reply(sender, TextFormatting.RED, "Holding or ending a lease as a person is for a person at the console "
+                + "or in the game, not for a tool call. Agents use server_player_lease.");
+            return;
+        }
+        switch (sub) {
+            case "hold": {
+                int minutes = 60;
+                int reasonFrom = 3;
+                if (args.length > 3) {
+                    try {
+                        minutes = Integer.parseInt(args[3]);
+                        reasonFrom = 4;
+                    }
+                    catch (NumberFormatException e) {
+                        // No number: the rest is the reason.
+                    }
+                }
+                minutes = Math.max(1, Math.min(24 * 60, minutes));
+                String reason = args.length > reasonFrom
+                    ? String.join(" ", Arrays.copyOfRange(args, reasonFrom, args.length)) : "";
+                reply(sender, TextFormatting.GREEN, com.micatechnologies.minecraft.mcmcp.tools.ServerPlayerLeaseTools
+                    .personHold(server, player, sender.getName(), minutes, reason));
+                break;
+            }
+            case "release":
+                reply(sender, TextFormatting.GREEN, com.micatechnologies.minecraft.mcmcp.tools.ServerPlayerLeaseTools
+                    .personRelease(server, player, sender.getName()));
+                break;
+            case "status": {
+                com.google.gson.JsonObject status = com.micatechnologies.minecraft.mcmcp.tools.ServerPlayerLeaseTools
+                    .personStatus(server, player);
+                if (!status.get("leased").getAsBoolean()) {
+                    reply(sender, TextFormatting.GRAY, "Nobody holds " + player + "'s lease ("
+                        + status.get("waiting").getAsInt() + " waiting).");
+                    break;
+                }
+                reply(sender, TextFormatting.AQUA, player + " is leased by " + status.get("holder").getAsString()
+                    + (status.has("purpose") ? " (" + status.get("purpose").getAsString() + ")" : "")
+                    + " for " + status.get("heldForSeconds").getAsLong() + " s so far, "
+                    + status.get("secondsLeft").getAsInt() + " s left; " + status.get("waiting").getAsInt()
+                    + " waiting.");
+                break;
+            }
+            default:
+                reply(sender, TextFormatting.RED, "/mcmcp lease hold <player> [minutes] [reason] | release <player> | "
+                    + "status <player>");
+        }
+    }
+
     private void handleKill(ICommandSender sender, String[] args) {
         if (args.length < 3) {
             reply(sender, TextFormatting.RED, "/mcmcp kill <session <id>|player <name>>");

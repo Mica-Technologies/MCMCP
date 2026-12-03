@@ -42,6 +42,23 @@ public final class PlayerShuttle {
         /** This trip's turn with the player's lease, to give back after the return. */
         public volatile Turn turn = Turn.NONE;
 
+        /** When the player was taken: a person's input after it means they took the player back. */
+        final long startedMillis = System.currentTimeMillis();
+
+        /** Set by {@link #back} when a person took the player over, so they were left where they are. */
+        @javax.annotation.Nullable
+        public volatile String notReturned;
+
+        /** What a result says about the return: where they went back to, or why they did not. */
+        public void report(JsonObject json) {
+            if (notReturned != null) {
+                json.addProperty("playerNotReturned", notReturned);
+            }
+            else {
+                json.add("playerReturnedTo", toJson());
+            }
+        }
+
         Trip(double x, double y, double z, float yaw, float pitch, boolean flying) {
             this.x = x;
             this.y = y;
@@ -203,12 +220,25 @@ public final class PlayerShuttle {
         try {
             returnPlayer(context, trip, from);
         }
+        catch (PersonTookOver e) {
+            // Not a failure: the player is the person's now.
+            trip.notReturned = e.getMessage();
+        }
         finally {
             giveTurnBack(context, Minecraft.getMinecraft().getSession().getUsername(), trip.turn);
         }
     }
 
     private static void returnPlayer(ToolContext context, Trip trip, double[] from) throws Exception {
+        String player = Minecraft.getMinecraft().getSession().getUsername();
+        if (com.micatechnologies.minecraft.mcmcp.mcp.HumanPresence.get().touchedSince(player, trip.startedMillis)) {
+            // A person took the player over while they were away: where they are now is the person's.
+            stranded = null;
+            strandedAt = null;
+            throw new PersonTookOver("A person took over " + player + " during the trip, so they were not put "
+                + "back; they are where the person has them, not at " + Math.round(trip.x) + " "
+                + Math.round(trip.y) + " " + Math.round(trip.z) + ".");
+        }
         Exception last = null;
         long pause = 500L;
         for (int attempt = 0; attempt < RETURN_ATTEMPTS; attempt++) {
@@ -262,8 +292,20 @@ public final class PlayerShuttle {
         long start = System.currentTimeMillis();
         String key = context.callerKey();
         boolean local = Minecraft.getMinecraft().getIntegratedServer() != null;
+        String token = leaseToken(context);
+        if (token != null) {
+            // The caller's lease, taken elsewhere (a pipeline's player block): the trip acts under it and
+            // gives nothing back. On a server its teleports carry the token, and the server checks it.
+            if (local && !com.micatechnologies.minecraft.mcmcp.mcp.PlayerLeases.get().holds(player, key, token, start)) {
+                throw new IllegalStateException("The leaseToken given does not name a lease of " + player
+                    + " this caller may act under (it ended, or it is another player's agent's).");
+            }
+            awaitQuiet(context, player, waitMillis);
+            return Turn.NONE;
+        }
         if (local ? com.micatechnologies.minecraft.mcmcp.mcp.PlayerLeases.get().holds(player, key, start)
             : holdsRemotely(context, player)) {
+            awaitQuiet(context, player, waitMillis);
             return Turn.NONE;
         }
         String waitedFor = null;
@@ -275,7 +317,9 @@ public final class PlayerShuttle {
                     .PlayerLeases.get().acquire(player, key, context.callerLabel(), LEASE_PURPOSE,
                         java.util.Collections.emptyMap(), LEASE_MILLIS, now);
                 if (ask.granted != null) {
-                    return new Turn(true, now - start, waitedFor);
+                    Turn turn = new Turn(true, now - start, waitedFor);
+                    quietOrGiveBack(context, player, turn, waitMillis - (now - start));
+                    return turn;
                 }
                 holder = ask.heldBy == null ? "an agent ahead in line" : ask.heldBy.holderLabel;
             }
@@ -287,7 +331,9 @@ public final class PlayerShuttle {
                 JsonObject result = ClientCompanion.callServerTool("server_player_lease", args, 15_000L,
                     context.getCaller().stamp());
                 if (!isError(result)) {
-                    return new Turn(true, now - start, waitedFor);
+                    Turn turn = new Turn(true, now - start, waitedFor);
+                    quietOrGiveBack(context, player, turn, waitMillis - (now - start));
+                    return turn;
                 }
                 JsonObject structured = com.micatechnologies.minecraft.mcmcp.json.Json.getObject(result, "structuredContent");
                 JsonObject busy = structured == null ? null : com.micatechnologies.minecraft.mcmcp.json.Json.getObject(structured, "busy");
@@ -315,6 +361,43 @@ public final class PlayerShuttle {
             }
             context.awaitBudget(1000L, "waiting for " + holder + " to finish with " + player);
         }
+    }
+
+    /**
+     * Waits while a person is at this game's keyboard or mouse: a player is never taken out of a
+     * person's hands. Up to {@code waitMillis}, then refused.
+     */
+    private static void awaitQuiet(ToolContext context, String player, long waitMillis) throws Exception {
+        long end = System.currentTimeMillis() + Math.max(0L, waitMillis);
+        while (true) {
+            long now = System.currentTimeMillis();
+            String playing = com.micatechnologies.minecraft.mcmcp.mcp.HumanPresence.get().refusal(player, now);
+            if (playing == null) {
+                return;
+            }
+            if (now >= end) {
+                throw new IllegalStateException(playing);
+            }
+            context.awaitBudget(1000L, "waiting for the person playing " + player + " to stop");
+        }
+    }
+
+    private static void quietOrGiveBack(ToolContext context, String player, Turn turn, long waitMillis)
+        throws Exception {
+        try {
+            awaitQuiet(context, player, waitMillis);
+        }
+        catch (Exception e) {
+            giveTurnBack(context, player, turn);
+            throw e;
+        }
+    }
+
+    @javax.annotation.Nullable
+    private static String leaseToken(ToolContext context) {
+        String token = context.getString(com.micatechnologies.minecraft.mcmcp.tools.ServerPlayerLeaseTools.LEASE_TOKEN,
+            null);
+        return token == null || token.trim().isEmpty() ? null : token.trim();
     }
 
     private static boolean holdsRemotely(ToolContext context, String player) {
@@ -420,6 +503,10 @@ public final class PlayerShuttle {
         args.addProperty("yaw", yaw);
         args.addProperty("pitch", pitch);
         args.addProperty("fly", fly);
+        String token = leaseToken(context);
+        if (token != null) {
+            args.addProperty(com.micatechnologies.minecraft.mcmcp.tools.ServerPlayerLeaseTools.LEASE_TOKEN, token);
+        }
         long deadline = System.currentTimeMillis() + slotWaitMillis;
         long pause = 250L;
         JsonObject result;
@@ -442,6 +529,13 @@ public final class PlayerShuttle {
         }
         if (result.has("isError") && result.get("isError").getAsBoolean()) {
             throw new IllegalStateException("The server refused the teleport: " + ClientCompanion.textOf(result));
+        }
+    }
+
+    /** The return was not made because a person took the player over: not a failure to report as one. */
+    public static final class PersonTookOver extends IllegalStateException {
+        PersonTookOver(String message) {
+            super(message);
         }
     }
 

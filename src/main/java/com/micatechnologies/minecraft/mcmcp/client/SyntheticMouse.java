@@ -583,16 +583,23 @@ public final class SyntheticMouse {
         if (FIELD_MOUSE_HANDLED != null) {
             FIELD_MOUSE_HANDLED.setBoolean(screen, false);
         }
-        if (MinecraftForge.EVENT_BUS.post(new GuiScreenEvent.MouseInputEvent.Pre(screen))) {
-            return "MouseInputEvent.Pre";
+        // MCMCP's own click, which must not read as a person at the mouse.
+        ClientHumanInput.beginSynthetic();
+        try {
+            if (MinecraftForge.EVENT_BUS.post(new GuiScreenEvent.MouseInputEvent.Pre(screen))) {
+                return "MouseInputEvent.Pre";
+            }
+            Method handleMouseInput = handleMouseInputMethod(screen);
+            if (handleMouseInput != null) {
+                handleMouseInput.invoke(screen);
+            }
+            boolean handled = FIELD_MOUSE_HANDLED != null && FIELD_MOUSE_HANDLED.getBoolean(screen);
+            if (screen == Minecraft.getMinecraft().currentScreen && !handled) {
+                MinecraftForge.EVENT_BUS.post(new GuiScreenEvent.MouseInputEvent.Post(screen));
+            }
         }
-        Method handleMouseInput = handleMouseInputMethod(screen);
-        if (handleMouseInput != null) {
-            handleMouseInput.invoke(screen);
-        }
-        boolean handled = FIELD_MOUSE_HANDLED != null && FIELD_MOUSE_HANDLED.getBoolean(screen);
-        if (screen == Minecraft.getMinecraft().currentScreen && !handled) {
-            MinecraftForge.EVENT_BUS.post(new GuiScreenEvent.MouseInputEvent.Post(screen));
+        finally {
+            ClientHumanInput.endSynthetic();
         }
         return null;
     }

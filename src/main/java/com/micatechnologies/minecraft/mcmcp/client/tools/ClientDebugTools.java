@@ -163,9 +163,14 @@ public final class ClientDebugTools {
                 .bool("refresh", "With 'from' on a server: resend the chunks in view first. Default true.")
                 .bool("bringPlayer", "With 'from': move the player to the camera first, so its chunks load, "
                     + "and back to where they were, facing the same way, after the capture. Takes the player's "
-                    + "lease for the trip, so it waits its turn behind other agents using the same player.")
+                    + "lease for the trip, so it waits its turn behind other agents using the same player, and "
+                    + "waits while a person is at the keyboard or mouse; a person who takes the player over "
+                    + "during the trip is not moved back (playerNotReturned says so).")
                 .integer("bringWaitSeconds", "With bringPlayer: how long to wait for another agent to finish with "
                     + "the player. Default 30.", 0, 120)
+                .string(com.micatechnologies.minecraft.mcmcp.tools.ServerPlayerLeaseTools.LEASE_TOKEN,
+                    "With bringPlayer: the leaseToken of a lease on this player you already hold (a pipeline's "
+                    + "player block, a script's agent): the trip runs under it instead of taking its own.")
                 .string("agent", com.micatechnologies.minecraft.mcmcp.mcp.CallerId.AGENT_ARGUMENT)
                 .property("burst", Json.obj("type", "object"))
                 .property("views", Json.obj("type", "array"))
@@ -207,7 +212,8 @@ public final class ClientDebugTools {
                 // is not only a screenshot: nothing moves a player while the stop is set.
                 if (bringPlayer && com.micatechnologies.minecraft.mcmcp.game.Estop.active()) {
                     return ToolResult.error(com.micatechnologies.minecraft.mcmcp.game.Estop.refusal()
-                        + " A screenshot without bringPlayer still works.");
+                        + " A screenshot without bringPlayer still works.")
+                        .withStructured(com.micatechnologies.minecraft.mcmcp.game.Estop.marker());
                 }
                 final boolean fullbright = context.getBoolean("fullbright", false);
                 final float fov = context.has("fov")
@@ -345,7 +351,7 @@ public final class ClientDebugTools {
                             }
                         }
                         if (broughtFrom != null) {
-                            view.add("playerReturnedTo", broughtFrom.toJson());
+                            broughtFrom.report(view);
                             if (broughtFrom.turn.waitedFor != null) {
                                 view.addProperty("waitedForPlayerMs", broughtFrom.turn.waitedMillis);
                                 view.addProperty("waitedFor", broughtFrom.turn.waitedFor);
@@ -817,7 +823,7 @@ public final class ClientDebugTools {
         if (trip != null) {
             json.add("playerStoodAt", stoodAt);
             json.addProperty("hops", hops);
-            json.add("playerReturnedTo", trip.toJson());
+            trip.report(json);
         }
         ToolResult result = ToolResult.structured(json);
         if (context.getBoolean("inline", false)) {

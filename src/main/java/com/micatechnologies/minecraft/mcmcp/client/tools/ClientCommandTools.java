@@ -423,7 +423,8 @@ public final class ClientCommandTools {
         if (com.micatechnologies.minecraft.mcmcp.game.Estop.active()) {
             return ToolResult.error("nbt_source 'server' sends a /blockdata command as the player, which "
                 + "an emergency stop refuses. nbt_source 'client' still reads. "
-                + com.micatechnologies.minecraft.mcmcp.game.Estop.refusal());
+                + com.micatechnologies.minecraft.mcmcp.game.Estop.refusal())
+                .withStructured(com.micatechnologies.minecraft.mcmcp.game.Estop.marker());
         }
         long now = System.currentTimeMillis();
         com.micatechnologies.minecraft.mcmcp.mcp.InputClaim claim =

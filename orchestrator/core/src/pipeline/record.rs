@@ -106,6 +106,12 @@ pub struct StepRecord {
     /// The process's output, for a run step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
+    /// The undo points the step's writes made, to put the world back with server_undo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undo: Vec<String>,
+    /// A failed run step's last lines of output, so the summary says why without opening the log.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tail: Vec<String>,
     #[serde(default)]
     pub optional: bool,
 }
@@ -122,6 +128,8 @@ impl StepRecord {
             result: Value::Null,
             files: Vec::new(),
             log: None,
+            undo: Vec::new(),
+            tail: Vec::new(),
             optional: false,
         }
     }
@@ -328,13 +336,14 @@ impl Run {
         }
         match self.state {
             State::Failed | State::Paused | State::Interrupted => lines.push(format!(
-                "  resume: mcmcp_pipeline op resume id {}{}",
-                self.id,
-                if self.state == State::Interrupted {
-                    " (say rerun or skip for the step that was in flight)"
+                "  resume: mcmcp_pipeline op resume id {id}{how} | mcmcp-orchestrator pipeline resume {id}{flag} --wait",
+                id = self.id,
+                how = if self.state == State::Interrupted {
+                    " rerun true (or skip true)"
                 } else {
                     ""
-                }
+                },
+                flag = if self.state == State::Interrupted { " --rerun" } else { "" },
             )),
             _ => {}
         }
@@ -467,6 +476,18 @@ fn item_line(item: &ItemRecord, keyed: bool) -> String {
         "steps:".to_string()
     };
     let mut line = format!("{head}  {}", parts.join(" · "));
+    let undo: Vec<&str> = item
+        .steps
+        .iter()
+        .flat_map(|step| step.undo.iter().map(String::as_str))
+        .collect();
+    if !undo.is_empty() {
+        let mut text = undo.iter().take(4).copied().collect::<Vec<_>>().join(", ");
+        if undo.len() > 4 {
+            text.push_str(&format!(" +{} more", undo.len() - 4));
+        }
+        line.push_str(&format!("\n    undo: {text}"));
+    }
     if let Some(step) = failure {
         let attempts = if step.attempts > 1 {
             format!(" after {} attempts", step.attempts)
@@ -478,6 +499,9 @@ fn item_line(item: &ItemRecord, keyed: bool) -> String {
             step.id,
             first_chars(&step.line, 400)
         ));
+        for tail in &step.tail {
+            line.push_str(&format!("\n    | {}", first_chars(tail, 200)));
+        }
         if let Some(log) = &step.log {
             line.push_str(&format!("\n    log: {log}"));
         }

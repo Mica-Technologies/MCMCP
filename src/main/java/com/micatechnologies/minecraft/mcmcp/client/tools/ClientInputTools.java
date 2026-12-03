@@ -6,6 +6,7 @@ import com.micatechnologies.minecraft.mcmcp.McmcpConfig;
 import com.micatechnologies.minecraft.mcmcp.client.ClientFrameClock;
 import com.micatechnologies.minecraft.mcmcp.client.ClientInputLock;
 import com.micatechnologies.minecraft.mcmcp.client.ClientInputScheduler;
+import com.micatechnologies.minecraft.mcmcp.client.ClientHumanInput;
 import com.micatechnologies.minecraft.mcmcp.client.ClientKeepAwake;
 import com.micatechnologies.minecraft.mcmcp.client.KeyBindingPress;
 import com.micatechnologies.minecraft.mcmcp.client.RawKeyboard;
@@ -79,6 +80,7 @@ public final class ClientInputTools {
         ClientInputLock.register();
         ClientFrameClock.register();
         ClientKeepAwake.register();
+        ClientHumanInput.register();
         registerSendChat();
         registerLook();
         registerMove();

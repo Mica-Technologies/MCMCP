@@ -387,6 +387,7 @@ public class McpDispatcher {
         if (!tool.isReadOnly() && com.micatechnologies.minecraft.mcmcp.game.Estop.active()
             && !ESTOP_EXEMPT.contains(name) && !isRelease(name, arguments)) {
             return ToolResult.error(com.micatechnologies.minecraft.mcmcp.game.Estop.refusal())
+                .withStructured(com.micatechnologies.minecraft.mcmcp.game.Estop.marker())
                 .toJson(session.getProtocolVersion());
         }
 

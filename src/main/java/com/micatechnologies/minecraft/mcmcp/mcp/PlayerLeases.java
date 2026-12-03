@@ -29,6 +29,9 @@ import javax.annotation.Nullable;
  */
 public final class PlayerLeases {
 
+    /** What a lease a person took with {@code /mcmcp lease hold} is held under: never an agent's key. */
+    public static final String HUMAN_PREFIX = "human:";
+
     /** A waiter that has not asked again in this long has given up. */
     public static final long WAITER_GONE_MILLIS = 5_000L;
 
@@ -49,9 +52,12 @@ public final class PlayerLeases {
         public final String token;
         final long leaseMillis;
         long expiresAtMillis;
+        /** When it was granted, so a caller waiting on it can say for how long it has been held. */
+        public final long grantedMillis;
 
         Lease(String player, String holderKey, String holderLabel, String purpose, Map<Integer, String> slots,
               long leaseMillis, long nowMillis) {
+            this.grantedMillis = nowMillis;
             this.player = player;
             this.holderKey = holderKey;
             this.holderLabel = holderLabel;
@@ -60,6 +66,14 @@ public final class PlayerLeases {
             this.token = newToken();
             this.leaseMillis = leaseMillis;
             this.expiresAtMillis = nowMillis + leaseMillis;
+        }
+
+        /**
+         * Taken by a person with {@code /mcmcp lease hold}: no agent may take it over, with force or
+         * otherwise, and only a person ends it.
+         */
+        public boolean human() {
+            return holderKey.startsWith(HUMAN_PREFIX);
         }
 
         public int secondsLeft(long nowMillis) {
@@ -210,11 +224,37 @@ public final class PlayerLeases {
     public synchronized Lease release(String player, String callerKey, @Nullable String leaseToken, boolean force) {
         String key = keyOf(player);
         Lease held = leases.get(key);
-        if (held == null || (!force && !actsAsHolder(held, callerKey, leaseToken))) {
+        if (held == null) {
+            return null;
+        }
+        boolean mayForce = force && (!held.human() || callerKey.startsWith(HUMAN_PREFIX));
+        if (!mayForce && !actsAsHolder(held, callerKey, leaseToken)) {
             return null;
         }
         leases.remove(key);
         return held;
+    }
+
+    /** Whether a person holds {@code player}'s lease now, which no agent may take over. */
+    public synchronized boolean heldByPerson(String player, long nowMillis) {
+        Lease held = live(keyOf(player), nowMillis);
+        return held != null && held.human();
+    }
+
+    /**
+     * A person takes {@code player}'s lease ({@code /mcmcp lease hold}): at once, ahead of any agent in
+     * line, and over an agent's lease, which is ended and returned for its slots to be put back. Agents
+     * waiting keep their places and are granted after the person releases it.
+     *
+     * @return the agent's lease this one replaced, or null
+     */
+    @Nullable
+    public synchronized Lease hold(String player, String person, String reason, long leaseMillis, long nowMillis) {
+        String key = keyOf(player);
+        Lease before = leases.remove(key);
+        leases.put(key, new Lease(player, HUMAN_PREFIX + person.toLowerCase(Locale.ROOT), person + " (in person)",
+            reason, Collections.emptyMap(), leaseMillis, nowMillis));
+        return before != null && !before.human() ? before : null;
     }
 
     /**
@@ -278,6 +318,13 @@ public final class PlayerLeases {
             held.expiresAtMillis = Math.max(held.expiresAtMillis, nowMillis + held.leaseMillis);
             return null;
         }
+        if (held.human()) {
+            return "Busy: " + held.holderLabel + " is using " + held.player + " themselves"
+                + (held.purpose.isEmpty() ? "" : " (" + held.purpose + ")") + " for up to another "
+                + held.secondsLeft(nowMillis) + " s. A person's hold cannot be taken over, not even with force: "
+                + "wait with server_player_lease op 'acquire' and waitSeconds, which queues you for when they "
+                + "end it with /mcmcp lease release.";
+        }
         return "Busy: " + held.holderLabel + " has leased " + held.player
             + (held.purpose.isEmpty() ? "" : " (" + held.purpose + ")") + " for another " + held.secondsLeft(nowMillis)
             + " s, so its hotbar and position are theirs. Wait with server_player_lease op 'acquire' and "
@@ -296,6 +343,11 @@ public final class PlayerLeases {
                 json.addProperty("purpose", held.purpose);
             }
             json.addProperty("retryAfterMs", Math.max(1000L, held.expiresAtMillis - nowMillis));
+            json.addProperty("heldSinceMs", held.grantedMillis);
+            json.addProperty("heldForSeconds", Math.max(0L, (nowMillis - held.grantedMillis) / 1000L));
+            if (held.human()) {
+                json.addProperty("person", true);
+            }
         }
         return json;
     }
@@ -309,6 +361,10 @@ public final class PlayerLeases {
             json.addProperty("holder", held.holderLabel);
             json.addProperty("yours", held.holderKey.equals(callerKey));
             json.addProperty("secondsLeft", held.secondsLeft(nowMillis));
+            json.addProperty("heldForSeconds", Math.max(0L, (nowMillis - held.grantedMillis) / 1000L));
+            if (held.human()) {
+                json.addProperty("person", true);
+            }
             if (!held.purpose.isEmpty()) {
                 json.addProperty("purpose", held.purpose);
             }

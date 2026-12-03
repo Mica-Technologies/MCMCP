@@ -242,6 +242,56 @@ public final class ServerPlayerLeaseTools {
         }
     }
 
+    /**
+     * {@code /mcmcp lease hold}: a person takes {@code player} for themselves. Any agent's lease on them
+     * ends first, its slots put back. Server thread.
+     *
+     * @return what to tell the person
+     */
+    public static String personHold(MinecraftServer server, String player, String person, int minutes,
+                                    String reason) {
+        EntityPlayerMP target = server.getPlayerList().getPlayerByUsername(player);
+        if (target == null) {
+            return "No player named " + player + " is online.";
+        }
+        sweep(server);
+        long now = System.currentTimeMillis();
+        PlayerLeases.Lease replaced = PlayerLeases.get().hold(target.getName(), person, reason,
+            minutes * 60_000L, now);
+        StringBuilder text = new StringBuilder("You hold " + target.getName() + " for " + minutes
+            + " min: no agent moves them or uses their items until '/mcmcp lease release " + target.getName()
+            + "'.");
+        if (replaced != null) {
+            restore(server, replaced);
+            text.append(" Ended ").append(replaced.holderLabel).append("'s lease and put its slots back.");
+        }
+        com.micatechnologies.minecraft.mcmcp.Mcmcp.LOGGER.info("MCMCP: " + person + " holds " + target.getName()
+            + "'s lease for " + minutes + " min" + (reason.isEmpty() ? "" : " (" + reason + ")") + ".");
+        return text.toString();
+    }
+
+    /**
+     * {@code /mcmcp lease release}: a person ends {@code player}'s lease, theirs or an agent's. Server
+     * thread.
+     */
+    public static String personRelease(MinecraftServer server, String player, String person) {
+        sweep(server);
+        PlayerLeases.Lease ended = PlayerLeases.get().release(player,
+            PlayerLeases.HUMAN_PREFIX + person.toLowerCase(java.util.Locale.ROOT), null, true);
+        if (ended == null) {
+            return "Nobody holds " + player + "'s lease.";
+        }
+        restore(server, ended);
+        return "Ended " + ended.holderLabel + "'s lease on " + ended.player
+            + (ended.human() ? "; agents waiting for it go next." : " and put its slots back.");
+    }
+
+    /** {@code /mcmcp lease status}: who holds {@code player}, and how many wait. Server thread. */
+    public static JsonObject personStatus(MinecraftServer server, String player) {
+        sweep(server);
+        return PlayerLeases.get().status(player, "", System.currentTimeMillis());
+    }
+
     /** Ends {@code player}'s lease as they log out, putting the slots back while they are still here. */
     public static void playerLeaving(EntityPlayerMP player) {
         PlayerLeases.Lease ended = PlayerLeases.get().releasePlayer(player.getName());

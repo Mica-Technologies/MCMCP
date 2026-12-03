@@ -144,4 +144,45 @@ class PlayerLeasesTest {
         assertEquals(1, leases.releaseHolder("player:u1").size());
         assertNotNull(leases.refusalFor("Helper", "x", 1L));
     }
+
+    @Test
+    void aPersonsHoldReplacesAnAgentsLeaseAndHandsBackItsSlots() {
+        PlayerLeases leases = new PlayerLeases();
+        leases.acquire("MicaAlex", "a", "agent a", "", Collections.singletonMap(0, "{id:stick}"), MINUTE, 0L);
+
+        PlayerLeases.Lease replaced = leases.hold("MicaAlex", "MicaAlex", "walking the site", MINUTE, 1_000L);
+
+        assertNotNull(replaced, "the agent's lease ended, for its slots to be put back");
+        assertEquals("agent a", replaced.holderLabel);
+        assertTrue(leases.heldByPerson("micaalex", 2_000L));
+        String refusal = leases.refusalFor("MicaAlex", "a", 2_000L);
+        assertNotNull(refusal, "the agent that held it is refused like any other");
+        assertTrue(refusal.contains("cannot be taken over"), refusal);
+    }
+
+    @Test
+    void noAgentTakesOverAPersonsHoldEvenWithForce() {
+        PlayerLeases leases = new PlayerLeases();
+        leases.hold("MicaAlex", "MicaAlex", "", MINUTE, 0L);
+
+        assertNull(leases.release("MicaAlex", "player:u1~agent:c4", true), "force does not end a person's hold");
+        assertNull(leases.acquire("MicaAlex", "player:u1~agent:c4", "c4", "", NONE, MINUTE, 1_000L).granted);
+        assertTrue(leases.heldByPerson("MicaAlex", 1_000L));
+        assertNotNull(leases.release("MicaAlex", PlayerLeases.HUMAN_PREFIX + "console", true),
+            "a person ends it");
+    }
+
+    @Test
+    void anAgentWaitingOnAPersonsHoldIsGrantedOnceTheyRelease() {
+        PlayerLeases leases = new PlayerLeases();
+        leases.hold("MicaAlex", "MicaAlex", "", MINUTE, 0L);
+        PlayerLeases.Ask queued = leases.acquire("MicaAlex", "a", "agent a", "", NONE, MINUTE, 1_000L);
+        assertEquals(1, queued.place);
+        assertTrue(leases.busy("MicaAlex", 3_000L).get("person").getAsBoolean());
+        assertEquals(3L, leases.busy("MicaAlex", 3_000L).get("heldForSeconds").getAsLong());
+
+        leases.release("MicaAlex", PlayerLeases.HUMAN_PREFIX + "micaalex", true);
+
+        assertNotNull(leases.acquire("MicaAlex", "a", "agent a", "", NONE, MINUTE, 4_000L).granted);
+    }
 }

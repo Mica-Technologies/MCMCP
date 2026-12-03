@@ -755,6 +755,19 @@ impl Pipelines {
                         {
                             check.problems.push(format!("step '{}': {problem}", step.id));
                         }
+                        if index == 0 && moves_player(tool, args) && !in_player_block(&spec.steps, &step.id) {
+                            check.problems.push(format!(
+                                "step '{}': {tool}{} moves a player, so it goes inside a player block, \
+                                 which holds their lease while it runs; another agent's linking or photo is \
+                                 otherwise moved out from under them.",
+                                step.id,
+                                if tool == "server_teleport_player" {
+                                    ""
+                                } else {
+                                    " with bringPlayer"
+                                }
+                            ));
+                        }
                     }
                     Kind::Job {
                         kind,
@@ -1281,6 +1294,12 @@ impl Exec {
             None => vec![Value::Null],
         };
         let keyed = self.spec.foreach.is_some();
+        let mut breaker = Breaker {
+            limit: self.spec.max_item_failures,
+            on_repeat: self.spec.stop_on_repeated_failure,
+            failures: 0,
+            last: None,
+        };
         for (index, item) in items.iter().enumerate() {
             let status = self.pipelines.get(&self.id).map(|run| run.items[index].status);
             if matches!(status, Some(Status::Ok | Status::Skipped)) {
@@ -1316,6 +1335,9 @@ impl Exec {
                 };
                 if self.spec.on_item_fail == OnItemFail::Next {
                     self.item_failed(index, keyed, &halt);
+                    if let Some(stop) = breaker.failed(&key, &halt) {
+                        return Err(stop);
+                    }
                     continue;
                 }
                 return Err(halt);
@@ -1342,6 +1364,7 @@ impl Exec {
             };
             match self.run_steps(&self.spec.steps, &mut ctx, true).await {
                 Ok(()) => {
+                    breaker.last = None;
                     self.set_item(index, Status::Ok);
                     if keyed {
                         self.pipelines
@@ -1353,6 +1376,9 @@ impl Exec {
                     let halt = Halt::Failed { step, kind, message };
                     if self.spec.on_item_fail == OnItemFail::Next {
                         self.item_failed(index, keyed, &halt);
+                        if let Some(stop) = breaker.failed(&key, &halt) {
+                            return Err(stop);
+                        }
                         continue;
                     }
                     return Err(halt);
@@ -1583,6 +1609,16 @@ impl Exec {
                     if attempt.log.is_some() {
                         record.log = attempt.log.clone();
                     }
+                    for point in undo_points(&attempt.result) {
+                        if !record.undo.contains(&point) {
+                            record.undo.push(point);
+                        }
+                    }
+                    record.tail = if passed || attempt.log.is_none() {
+                        Vec::new()
+                    } else {
+                        last_lines(&attempt.output, 5)
+                    };
                 });
                 if let Some(record) = self.record_of(ctx, &step.id) {
                     ctx.scope.set_in("steps", &step.id, step_scope(&record));
@@ -2084,6 +2120,7 @@ impl Exec {
             .unwrap_or_default();
         let mut jobs: Vec<Value> = earlier.clone();
         let mut totals = Map::new();
+        let mut undo: Vec<String> = Vec::new();
         let mut last_status = Value::Null;
         for (piece_index, args) in pieces.into_iter().enumerate() {
             let known = jobs
@@ -2185,6 +2222,11 @@ impl Exec {
                         if let Some(map) = status.get("totals").and_then(Value::as_object) {
                             add_totals(&mut totals, map);
                         }
+                        for point in undo_points(&status) {
+                            if !undo.contains(&point) {
+                                undo.push(point);
+                            }
+                        }
                         last_status = status;
                         let kept = json!({"jobs": jobs.clone(), "instance": instance});
                         self.record(ctx, &step.id, |record| record.result = kept);
@@ -2255,6 +2297,9 @@ impl Exec {
             result = json!({});
         }
         result["totals"] = Value::Object(totals.clone());
+        if !undo.is_empty() {
+            result["undoPoints"] = json!(undo);
+        }
         result["jobs"] = json!(jobs);
         result["instance"] = json!(instance);
         result["state"] = json!("done");
@@ -2521,6 +2566,28 @@ impl Exec {
                 .and_then(|structured| structured.get("busy"))
                 .is_some();
             if !queued || tokio::time::Instant::now() >= deadline {
+                let busy = called
+                    .structured
+                    .as_ref()
+                    .and_then(|structured| structured.get("busy"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let held = match busy.get("holder").and_then(Value::as_str) {
+                    Some(holder) => format!(
+                        " [held by {holder}{}{}]",
+                        busy.get("heldForSeconds")
+                            .and_then(Value::as_u64)
+                            .map(|seconds| format!(" for {}", record::duration(seconds * 1000)))
+                            .unwrap_or_default(),
+                        if busy.get("person").and_then(Value::as_bool) == Some(true) {
+                            ", a person's hold no agent can take over"
+                        } else {
+                            ""
+                        }
+                    ),
+                    None => String::new(),
+                };
+                let text = format!("{text}{held}");
                 self.record(ctx, &step.id, |record| {
                     record.status = Status::Pending;
                     record.line = record::first_chars(&text, 300);
@@ -3103,6 +3170,126 @@ fn tool_line(value: &Value, text: &str, copied: usize) -> String {
     parts.join(", ")
 }
 
+/// Stops a batch with onItemFail next before a fault every item shares burns through all of them:
+/// after `limit` failed items, or two in a row failing at the same step the same way.
+struct Breaker {
+    limit: u32,
+    on_repeat: bool,
+    failures: u32,
+    /// The last failure's step and shape, while no item has passed since.
+    last: Option<(String, String)>,
+}
+
+impl Breaker {
+    fn failed(&mut self, item: &str, halt: &Halt) -> Option<Halt> {
+        let Halt::Failed { step, message, .. } = halt else {
+            return None;
+        };
+        self.failures += 1;
+        let shape = (step.clone(), failure_shape(message, item));
+        let repeated = self.on_repeat && self.last.as_ref() == Some(&shape);
+        self.last = Some(shape);
+        let why = if repeated {
+            format!(
+                "two items in a row failed at {step} the same way, which looks like a fault they share \
+                 rather than one in either item (stopOnRepeatedFailure)"
+            )
+        } else if self.limit > 0 && self.failures >= self.limit {
+            format!("{} items failed (maxItemFailures {})", self.failures, self.limit)
+        } else {
+            return None;
+        };
+        Some(Halt::Failed {
+            step: step.clone(),
+            kind: "breaker",
+            message: format!(
+                "Stopped the batch: {why}. Last, {}: {}. Fix the cause and resume: the items not run yet run \
+                 then, and the failed ones stay failed.",
+                if item.is_empty() { "the item" } else { item },
+                record::first_chars(message, 300)
+            ),
+        })
+    }
+}
+
+/// A failure with its item's name and its numbers taken out, so the same fault in two items compares
+/// equal: "differ 3" and "differ 5" are one shape, as are two items' missing files.
+fn failure_shape(message: &str, item: &str) -> String {
+    let named = if item.is_empty() {
+        message.to_string()
+    } else {
+        message.replace(item, "<item>")
+    };
+    let mut shape = String::with_capacity(named.len());
+    let mut digits = false;
+    for character in named.chars() {
+        if character.is_ascii_digit() {
+            if !digits {
+                shape.push('#');
+            }
+            digits = true;
+        } else {
+            digits = false;
+            shape.push(character);
+        }
+    }
+    record::first_chars(&shape, 200)
+}
+
+/// Whether a tool call moves a player: a teleport, or a camera that brings the player along.
+fn moves_player(tool: &str, args: &Value) -> bool {
+    let brings = |value: Option<&Value>| match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(text)) => text != "false",
+        Some(_) => true,
+    };
+    tool == "server_teleport_player"
+        || brings(args.get("bringPlayer"))
+        || args
+            .get("views")
+            .and_then(Value::as_array)
+            .is_some_and(|views| views.iter().any(|view| brings(view.get("bringPlayer"))))
+}
+
+/// The undo points a result names: its own, a job's list of them, and the ones a job status lists.
+fn undo_points(value: &Value) -> Vec<String> {
+    let text = |value: &Value| match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    };
+    let mut points = Vec::new();
+    if let Some(point) = value.get("undoPoint").and_then(text) {
+        points.push(point);
+    }
+    if let Some(list) = value.get("undoPoints").and_then(Value::as_array) {
+        points.extend(list.iter().filter_map(text));
+    }
+    if let Some(refused) = value.get("refused").and_then(Value::as_array) {
+        points.extend(
+            refused
+                .iter()
+                .filter(|entry| entry.get("list").and_then(Value::as_str) == Some("undoPoints"))
+                .filter_map(|entry| entry.get("undoPoint").and_then(text)),
+        );
+    }
+    points
+}
+
+/// The last `count` lines of output that say something.
+fn last_lines(output: &str, count: usize) -> Vec<String> {
+    let mut lines: Vec<String> = output
+        .lines()
+        .rev()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .take(count)
+        .map(|line| record::first_chars(line, 200))
+        .collect();
+    lines.reverse();
+    lines
+}
+
 fn step_scope(record: &record::StepRecord) -> Value {
     json!({
         "status": record.status.name(),
@@ -3257,7 +3444,9 @@ pub const HELP: &str = r#"A pipeline runs a build recipe unattended and stops at
 
 spec: {label?, instance? (default for tool/job/player steps), cwd? (absolute; run steps start here),
   env? {NAME: text}, vars? {...}, foreach? {items: [...], as?: "pid", with?: "out/${pid}/info.json"},
-  onItemFail?: "stop"|"next", instanceWaitSeconds? (600), taskList? (true), steps: [...]}
+  onItemFail?: "stop"|"next", maxItemFailures? (3; 0 = no limit), stopOnRepeatedFailure? (true: two
+  items in a row failing at one step the same way stop the batch), instanceWaitSeconds? (600),
+  taskList? (true), steps: [...]}
 
 Every step: id?, expect?, attempts? (1; 2 with a repair), repair? [steps run between attempts],
   optional?, retryOn? [text or /regex/ marking passing trouble], retryDelaySeconds? (40), retryMax? (12),
@@ -3268,7 +3457,8 @@ And exactly one of:
   {run: ["py", "crun.py", "${pid}"], cwd?, env?}  no shell; must be under a trusted folder
   {player: {name, slots?, waitMinutes? (30), leaseSeconds? (300), instance?, purpose?}, steps: [...]}
      holds server_player_lease while its steps run; tool steps get leaseToken, run steps get
-     MCMCP_LEASE_TOKEN / MCMCP_LEASE_PLAYER; not granted in time -> the pipeline pauses
+     MCMCP_LEASE_TOKEN / MCMCP_LEASE_PLAYER; not granted in time -> the pipeline pauses.
+     A step that moves a player (server_teleport_player, bringPlayer) must be inside one.
   {sleep: seconds}   {note: "text"}
 
 expect: {"path.in.result": value | {eq, ne, min, max, lt, gt, in, contains, matches, exists, len, minLen, maxLen}}
@@ -3283,6 +3473,55 @@ Shell: mcmcp-orchestrator pipeline wait <id> blocks and exits 0 done, 1 failed, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_teleport_or_a_camera_that_brings_the_player_counts_as_moving_them() {
+        assert!(moves_player("server_teleport_player", &json!({"player": "a"})));
+        assert!(moves_player(
+            "client_screenshot",
+            &json!({"from": [0, 0, 0], "bringPlayer": true})
+        ));
+        assert!(moves_player(
+            "client_screenshot",
+            &json!({"bringPlayer": "${vars.bring}"})
+        ));
+        assert!(moves_player(
+            "client_screenshot",
+            &json!({"views": [{}, {"bringPlayer": true}]})
+        ));
+        assert!(!moves_player("client_screenshot", &json!({"from": [0, 0, 0]})));
+        assert!(!moves_player("client_screenshot", &json!({"bringPlayer": false})));
+        assert!(!moves_player("server_get_block", &json!({})));
+    }
+
+    #[test]
+    fn the_same_fault_in_two_items_has_one_shape() {
+        assert_eq!(
+            failure_shape("out/sa_06/B.ops.txt was not found (exit 2)", "sa_06"),
+            failure_shape("out/sa_07/B.ops.txt was not found (exit 2)", "sa_07")
+        );
+        assert_eq!(failure_shape("differ 3", ""), failure_shape("differ 15", ""));
+        assert_ne!(
+            failure_shape("differ 3", ""),
+            failure_shape("refused: unloaded", "")
+        );
+    }
+
+    #[test]
+    fn undo_points_are_read_from_a_tool_result_and_a_job_status() {
+        assert_eq!(undo_points(&json!({"undoPoint": "u7"})), vec!["u7"]);
+        assert_eq!(
+            undo_points(&json!({"refused": [
+                {"list": "failed", "line": 3},
+                {"list": "undoPoints", "undoPoint": "u8"},
+            ]})),
+            vec!["u8"]
+        );
+        assert_eq!(
+            undo_points(&json!({"undoPoints": ["u1", "u2"]})),
+            vec!["u1", "u2"]
+        );
+    }
 
     #[test]
     fn ops_are_split_under_one_link_frame_and_keep_their_order() {
@@ -3527,6 +3766,93 @@ mod end_to_end {
                 .as_ref()
                 .is_some_and(|log| Path::new(log).is_file())
         );
+    }
+
+    /// A script for a batch: says which item it checks, and fails for any item named "bad...".
+    fn checker(bench: &Bench) -> Value {
+        let mut run = bench
+            .shell(
+                "echo checking %1\r\necho %1| findstr bad >nul && exit /b 3\r\necho fine",
+                "echo checking $1; case $1 in *bad*) exit 3;; esac; echo fine",
+            )
+            .as_array()
+            .unwrap()
+            .clone();
+        run.push(json!("${pid}"));
+        Value::Array(run)
+    }
+
+    #[tokio::test]
+    async fn two_items_in_a_row_failing_the_same_way_stop_the_batch() {
+        let bench = bench("breaker-repeat");
+        let id = bench
+            .submit(json!({
+                "foreach": {"items": ["ok1", "bad1", "bad2", "ok2"], "as": "pid"},
+                "onItemFail": "next",
+                "steps": [{"id": "check", "run": checker(&bench)}],
+            }))
+            .await
+            .unwrap();
+        let run = bench.settle(&id).await;
+        let summary = run.summary(now_millis());
+        assert_eq!(run.state, State::Failed, "{summary}");
+        let statuses: Vec<Status> = run.items.iter().map(|item| item.status).collect();
+        assert_eq!(
+            statuses,
+            vec![Status::Ok, Status::Failed, Status::Failed, Status::Pending],
+            "{summary}"
+        );
+        assert_eq!(run.stop.as_ref().unwrap().kind, "breaker", "{summary}");
+        assert!(summary.contains("same way"), "{summary}");
+        let check = run.items[2].step("check").unwrap();
+        assert!(
+            check.tail.iter().any(|line| line.contains("checking bad2")),
+            "a failure keeps its last lines: {:?}",
+            check.tail
+        );
+        assert!(summary.contains("| checking bad2"), "{summary}");
+        assert!(summary.contains("pipeline resume"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn max_item_failures_stops_a_batch_whose_failures_differ() {
+        let bench = bench("breaker-count");
+        let id = bench
+            .submit(json!({
+                "foreach": {"items": ["bad1", "ok1", "bad2", "bad3"], "as": "pid"},
+                "onItemFail": "next",
+                "maxItemFailures": 2,
+                "stopOnRepeatedFailure": false,
+                "steps": [{"id": "check", "run": checker(&bench)}],
+            }))
+            .await
+            .unwrap();
+        let run = bench.settle(&id).await;
+        let summary = run.summary(now_millis());
+        let statuses: Vec<Status> = run.items.iter().map(|item| item.status).collect();
+        assert_eq!(
+            statuses,
+            vec![Status::Failed, Status::Ok, Status::Failed, Status::Pending],
+            "{summary}"
+        );
+        assert!(summary.contains("maxItemFailures 2"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_batch_with_no_limit_runs_every_item() {
+        let bench = bench("breaker-off");
+        let id = bench
+            .submit(json!({
+                "foreach": {"items": ["bad1", "bad2", "bad3", "ok1"], "as": "pid"},
+                "onItemFail": "next",
+                "maxItemFailures": 0,
+                "stopOnRepeatedFailure": false,
+                "steps": [{"id": "check", "run": checker(&bench)}],
+            }))
+            .await
+            .unwrap();
+        let run = bench.settle(&id).await;
+        assert_eq!(run.items[3].status, Status::Ok, "{}", run.summary(now_millis()));
     }
 
     #[tokio::test]

@@ -455,6 +455,12 @@ public final class CompanionServer {
             case CompanionProtocol.TYPE_BYE:
                 onBye(peer, message.bytes);
                 break;
+            case CompanionProtocol.TYPE_INPUT:
+                // Only ever about the sender's own player: all a client can do with it is make its
+                // own player wait.
+                com.micatechnologies.minecraft.mcmcp.mcp.HumanPresence.get().note(peer.playerName,
+                    System.currentTimeMillis());
+                break;
             default:
                 // A newer client's message type this build does not know. Ignored, not fatal.
                 break;

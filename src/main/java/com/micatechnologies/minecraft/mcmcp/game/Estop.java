@@ -139,6 +139,19 @@ public final class Estop {
         }
     }
 
+    /**
+     * The structured half of a refusal: {@code {"estop": {by, reason, at}}}, so a client that waits on
+     * the stop (a pipeline pauses on it) need not read the sentence. Empty when not stopped.
+     */
+    public static JsonObject marker() {
+        JsonObject json = new JsonObject();
+        Stop stop = current();
+        if (stop != null) {
+            json.add("estop", stop.toJson());
+        }
+        return json;
+    }
+
     /** The refusal a call gets while stopped. */
     public static String refusal() {
         Stop stop = current();

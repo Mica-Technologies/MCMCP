@@ -51,6 +51,10 @@ pub struct Spec {
     pub vars: Map<String, Value>,
     pub foreach: Option<Foreach>,
     pub on_item_fail: OnItemFail,
+    /// With onItemFail next: how many failed items stop the batch. 0 never stops it.
+    pub max_item_failures: u32,
+    /// With onItemFail next: two items in a row failing at the same step the same way stop the batch.
+    pub stop_on_repeated_failure: bool,
     pub steps: Vec<Step>,
     /// How long a step waits for its game to be connected before the pipeline pauses.
     pub instance_wait_seconds: u64,
@@ -153,6 +157,8 @@ const TOP_FIELDS: &[&str] = &[
     "vars",
     "foreach",
     "onItemFail",
+    "maxItemFailures",
+    "stopOnRepeatedFailure",
     "steps",
     "instanceWaitSeconds",
     "taskList",
@@ -240,6 +246,18 @@ pub fn parse(value: &Value) -> Result<Spec, String> {
         },
         foreach,
         on_item_fail,
+        max_item_failures: match top.get("maxItemFailures") {
+            None | Some(Value::Null) => 3,
+            Some(value) => value
+                .as_u64()
+                .ok_or("'maxItemFailures' is a whole number: 0 never stops the batch.")?
+                .min(1_000_000) as u32,
+        },
+        stop_on_repeated_failure: match top.get("stopOnRepeatedFailure") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(on)) => *on,
+            Some(_) => return Err("'stopOnRepeatedFailure' is true or false.".into()),
+        },
         steps,
         instance_wait_seconds: top
             .get("instanceWaitSeconds")
