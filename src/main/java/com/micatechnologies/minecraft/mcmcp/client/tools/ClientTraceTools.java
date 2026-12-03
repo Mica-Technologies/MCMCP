@@ -110,6 +110,8 @@ public final class ClientTraceTools {
                 .enumeration("output", "'summary' (default): the summary and the CSV's path. 'columns': "
                     + "also every sample inline, as arrays, up to " + MAX_INLINE + " samples.",
                     "summary", "columns")
+                .string("saveTo", com.micatechnologies.minecraft.mcmcp.tools.FileResults.SAVE_TO_DESCRIPTION
+                    + " The CSV's file.")
                 .build())
             .clientOnly()
             .readOnly()
@@ -174,8 +176,10 @@ public final class ClientTraceTools {
                         + ".csv");
                     try {
                         if (directory.isDirectory() || directory.mkdirs()) {
-                            Files.write(file.toPath(), trace.csv().getBytes(StandardCharsets.UTF_8));
+                            byte[] csv = trace.csv().getBytes(StandardCharsets.UTF_8);
+                            Files.write(file.toPath(), csv);
                             json.addProperty("file", file.getAbsolutePath());
+                            com.micatechnologies.minecraft.mcmcp.tools.FileResults.describe(context, json, file, csv);
                         }
                     } catch (java.io.IOException e) {
                         json.addProperty("fileError", e.getMessage());

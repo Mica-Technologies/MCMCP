@@ -123,7 +123,9 @@ SHA-256 and block count.
 ### Files a tool writes
 
 `server_plan_view`, `game_dump_registries`, `game_block_states` with `namespace`, `game_cpu_sample`,
-`game_heap_histogram` and the `surface` job write a file on the game's machine and return its path. Beside
+`game_heap_histogram`, the `surface` job, `client_render_map` and `client_trace` write a file on the
+game's machine and return its path. (`client_screenshot` does not carry the descriptor: it is the most
+frequent call there is, and a client is nearly always on the orchestrator's machine.) Beside
 that `path` (or `file`) every one of them puts the same two fields, `bytes` and `sha256`, and through the
 companion `pathOn: "server"`, since the path is then on the server's disk, not yours.
 
@@ -132,7 +134,10 @@ on), or a folder (an existing one, or one written with a trailing `/`), which ke
 orchestrator takes `saveTo` off the call, and once the call returns it copies the file there: from disk
 when the game is on the same machine, otherwise through `game_fetch_file` in 1 MiB pieces, checked
 against the `sha256` before the copy is put in place. The reply gains `savedTo` and a line saying so. A
-relative `saveTo` is refused: the orchestrator does not share your working directory.
+relative `saveTo` is refused: the orchestrator does not share your working directory. Since these tools
+are read-only, and clients approve those without asking, a copy replaces an existing file only when it
+has the same extension (an earlier copy of the same picture), and never goes into the orchestrator's own
+state folder.
 
 Without `saveTo`, a reply whose file is not on the orchestrator's machine says so under its banner, so a
 path you cannot open is never a surprise. A pipeline step's `copyTo` fetches a remote game's file the same

@@ -1565,6 +1565,9 @@ impl Router {
         use crate::files;
         let target = files::save_target(save_to, &descriptor.file_name(), several)
             .map_err(|message| anyhow::anyhow!(message))?;
+        let state = crate::paths::state_directory().ok();
+        files::check_target(&target, &descriptor.file_name(), state.as_deref())
+            .map_err(|message| anyhow::anyhow!(message))?;
         let local = {
             let descriptor = descriptor.clone();
             tokio::task::spawn_blocking(move || files::is_local(&descriptor)).await?
@@ -1605,6 +1608,7 @@ impl Router {
             );
         }
         let mut bytes = Vec::with_capacity(descriptor.bytes as usize);
+        let mut busy_retries = 0;
         while (bytes.len() as u64) < descriptor.bytes || (descriptor.bytes == 0 && bytes.is_empty()) {
             let offset = bytes.len() as u64;
             let answer = instance
@@ -1621,6 +1625,16 @@ impl Router {
                 )
                 .await?;
             if answer.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+                // A companion server whose call slots are all taken says when to come back.
+                if let Some(wait) = answer
+                    .pointer("/structuredContent/busy/retryAfterMs")
+                    .and_then(Value::as_u64)
+                    && busy_retries < 5
+                {
+                    busy_retries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(wait.clamp(100, 10_000))).await;
+                    continue;
+                }
                 anyhow::bail!("{}", first_text(&answer).unwrap_or("the game refused to read it"));
             }
             let data = answer

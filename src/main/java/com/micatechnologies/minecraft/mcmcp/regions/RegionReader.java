@@ -98,7 +98,11 @@ public final class RegionReader implements Closeable {
         }
         file.seek(offset);
         int length = file.readInt();
-        if (length <= 1 || length > sectors * SECTOR) {
+        if (sectors == 255) {
+            // Forge's large chunks: 255 means "at least", and the length header says how many.
+            sectors = (length + 4) / SECTOR + 1;
+        }
+        if (length <= 1 || (long) length > (long) sectors * SECTOR || offset + 4 + length > fileLength) {
             throw new IOException("A chunk's length " + length + " does not fit its " + sectors + " sector(s)");
         }
         int compression = file.readUnsignedByte();

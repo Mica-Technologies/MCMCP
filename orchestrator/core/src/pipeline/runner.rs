@@ -1872,7 +1872,15 @@ impl Exec {
             let descriptor = described.iter().find(|descriptor| descriptor.path == file);
             match (remote, descriptor, instance) {
                 (true, Some(descriptor), Some(instance)) => {
-                    let bytes = self.router.fetch_file_from(instance, descriptor).await?;
+                    let bytes = match self.router.fetch_file_from(instance, descriptor).await {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            if let Some(scratch) = &scratch {
+                                let _ = std::fs::remove_dir_all(scratch);
+                            }
+                            return Err(error);
+                        }
+                    };
                     let folder = scratch.get_or_insert_with(|| {
                         std::env::temp_dir().join(format!(
                             "mcmcp-pipeline-{}-{}",

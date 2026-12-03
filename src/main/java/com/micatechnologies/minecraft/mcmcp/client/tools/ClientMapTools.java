@@ -88,6 +88,7 @@ public final class ClientMapTools {
                     ScreenshotImages.MIN_MAX_DIMENSION, ScreenshotImages.PROVIDER_CEILING)
                 .bool("inline", "Include the image in the response. Default true; false returns only "
                     + "the saved file's path.")
+                .string("saveTo", com.micatechnologies.minecraft.mcmcp.tools.FileResults.SAVE_TO_DESCRIPTION)
                 .build())
             .clientOnly()
             .readOnly()
@@ -247,6 +248,7 @@ public final class ClientMapTools {
                     structured.addProperty("note", scaleNote);
                 }
                 structured.addProperty("path", file.getAbsolutePath());
+                com.micatechnologies.minecraft.mcmcp.tools.FileResults.describe(context, structured, file, png);
                 String uri = McmcpConstants.RESOURCE_SCHEME + "://client/screenshot/" + fileName;
                 structured.addProperty("resourceUri", uri);
                 structured.addProperty("approximateImageTokens",

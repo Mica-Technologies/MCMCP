@@ -42,7 +42,7 @@ public final class FileResults {
      */
     public static void describe(ToolContext context, JsonObject into, File file, @Nullable byte[] bytes) {
         boolean companion = context.getPrincipal().isCompanion();
-        describe(into, file, bytes, companion ? HoldLedger.groupOf(context.callerKey()) : null, companion);
+        describe(into, file, bytes, ownerOf(context), companion);
         if (context.has("saveTo")) {
             // The orchestrator takes saveTo off a call before it reaches the game.
             into.addProperty("saveTo", "not done: saveTo is carried out by the MCMCP orchestrator, and this call "
@@ -70,6 +70,16 @@ public final class FileResults {
         catch (IOException e) {
             Mcmcp.LOGGER.debug("MCMCP could not describe " + file, e);
         }
+    }
+
+    /**
+     * Who a file is handed to, or who asks for one: the companion player's group, {@code player:<uuid>}, as
+     * {@link HoldLedger#groupOf} names it, or null for an endpoint caller. From the principal, not the
+     * caller key: inside a job that is {@code job:<id>}.
+     */
+    @Nullable
+    static String ownerOf(ToolContext context) {
+        return context.getPrincipal().isCompanion() ? "player:" + context.getPrincipal().getPlayerId() : null;
     }
 
     /** The owner key of a companion player's group, from a caller key, or null for anything else. */
@@ -114,7 +124,7 @@ public final class FileResults {
     private static ToolResult fetch(ToolContext context) throws Exception {
         String path = context.requireString("path");
         File file = new File(path).getCanonicalFile();
-        String requester = context.getPrincipal().isCompanion() ? HoldLedger.groupOf(context.callerKey()) : null;
+        String requester = ownerOf(context);
         if (!OutputFiles.mayRead(file.getPath(), requester) || !file.isFile()) {
             return ToolResult.error("'" + path + "' is not a file an MCMCP tool on this game handed you since it "
                 + "started. Only those can be read back.");

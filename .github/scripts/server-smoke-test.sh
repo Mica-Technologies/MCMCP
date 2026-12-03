@@ -1201,6 +1201,32 @@ case "$TILED_PLAN" in
   *'"heightRange":'*'"heights":'*'"tiles":'*) echo "    server_plan_view drew it in pieces, with its heights" ;;
   *) mcp_failure "the plan was not tiled or had no heights: ${TILED_PLAN}" ;;
 esac
+# The plan's file can be read back by its path, and is described by size and hash (#240).
+case "$TILED_PLAN" in
+  *'"bytes":'*'"sha256":'*) ;;
+  *) mcp_failure "the plan's file had no bytes and sha256 beside its path: ${TILED_PLAN}" ;;
+esac
+PLAN_FILE="$(printf '%s' "$TILED_PLAN" | grep -o '\\\?"path\\\?":\\\?"[^"\\]*' | head -n 1 | sed 's/.*"//')"
+FETCHED="$(mcp_call 6545 game_fetch_file "{\"path\":\"${PLAN_FILE}\",\"length\":16}")" \
+  || mcp_failure "game_fetch_file failed: ${FETCHED}"
+case "$FETCHED" in
+  *'"isError":true'*) mcp_failure "the plan's own file could not be read back (${PLAN_FILE}): ${FETCHED}" ;;
+  *'"length":16'*'"total":'*'"data":'*) echo "    game_fetch_file read the plan's file back" ;;
+  *) mcp_failure "game_fetch_file gave no piece: ${FETCHED}" ;;
+esac
+REFUSED_FETCH="$(mcp_call 6546 game_fetch_file '{"path":"server.properties"}')" || true
+case "$REFUSED_FETCH" in
+  *'"isError":true'*) echo "    game_fetch_file refused a file no tool handed out" ;;
+  *) mcp_failure "game_fetch_file read a file no tool handed out: ${REFUSED_FETCH}" ;;
+esac
+# Biomes per chunk over the same box, saying where each chunk came from and how long it took (#241).
+BIOME_CHUNKS="$(mcp_call 6547 server_get_biomes "{\"x\":${GX},\"z\":${GZ},\"toX\":$((GX + 127)),\"toZ\":$((GZ + 127)),\"format\":\"chunks\"}")" \
+  || mcp_failure "server_get_biomes chunks failed: ${BIOME_CHUNKS}"
+case "$BIOME_CHUNKS" in
+  *'"isError":true'*) mcp_failure "server_get_biomes chunks was refused: ${BIOME_CHUNKS}" ;;
+  *'"dominant":'*'"mixed":'*'"reads":'*'"ms":'*'"complete":true'*) echo "    server_get_biomes gave a dominant biome per chunk, with its reads and times" ;;
+  *) mcp_failure "server_get_biomes chunks had no per-chunk answer: ${BIOME_CHUNKS}" ;;
+esac
 case "$TILED_SURFACE" in
   *'"isError":true'*) mcp_failure "a surface read over the hold cap was refused: ${TILED_SURFACE}" ;;
   *'"mode":"surface"'*'"tiles":'*) echo "    server_get_blocks surface read it in pieces" ;;

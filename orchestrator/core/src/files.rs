@@ -133,6 +133,54 @@ pub fn save_target(save_to: &str, file_name: &str, several: bool) -> Result<Path
     Ok(if directory { target.join(file_name) } else { target })
 }
 
+/// Whether a copy may be written at `target`. The tools that take `saveTo` are read-only, and a
+/// client approves those without asking, so a copy never replaces a different kind of file (a source
+/// file, a config) and never goes into the orchestrator's own state (approvals, trusted roots). An
+/// earlier copy of the same kind of file may be replaced: saving a survey picture again is the point.
+pub fn check_target(target: &Path, file_name: &str, state_directory: Option<&Path>) -> Result<(), String> {
+    if let Some(state) = state_directory
+        && lexically_inside(target, state)
+    {
+        return Err(format!(
+            "{} is inside the orchestrator's own state folder; save it somewhere else",
+            shown(target)
+        ));
+    }
+    if target.is_dir() {
+        return Err(format!("{} is a folder", shown(target)));
+    }
+    if target.exists() {
+        let extension = |name: &str| {
+            Path::new(name)
+                .extension()
+                .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        };
+        let existing = target.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if extension(existing) != extension(file_name) {
+            return Err(format!(
+                "{} exists and is not a .{} file, so it is not replaced",
+                shown(target),
+                extension(file_name).unwrap_or_default()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` is `folder` or below it, compared on text without following links.
+fn lexically_inside(path: &Path, folder: &Path) -> bool {
+    let normal = |path: &Path| {
+        let text = shown(path).trim_end_matches('/').to_string();
+        if cfg!(windows) {
+            text.to_ascii_lowercase()
+        } else {
+            text
+        }
+    };
+    let (path, folder) = (normal(path), normal(folder));
+    path == folder || path.starts_with(&format!("{folder}/"))
+}
+
 /// Writes `bytes` to `target`, making its folder, through a temporary file renamed into place, so
 /// nothing ever reads half a copy.
 pub fn write_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -236,6 +284,35 @@ mod tests {
         assert!(!is_local(&elsewhere));
         write_atomically(&file, b"again").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"again");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_copy_never_replaces_another_kind_of_file_or_lands_in_the_orchestrators_state() {
+        let folder = std::env::temp_dir().join(format!("mcmcp-check-target-{}", std::process::id()));
+        let source = folder.join("main.rs");
+        write_atomically(&source, b"fn main() {}").unwrap();
+        assert!(check_target(&source, "plan-1.png", None).is_err());
+        let earlier = folder.join("survey.png");
+        write_atomically(&earlier, b"old").unwrap();
+        assert!(check_target(&earlier, "plan-1.png", None).is_ok());
+        assert!(check_target(&folder.join("new.png"), "plan-1.png", None).is_ok());
+        assert!(
+            check_target(
+                &folder.join("state/approvals.json"),
+                "a.json",
+                Some(&folder.join("state"))
+            )
+            .is_err()
+        );
+        assert!(
+            check_target(
+                &folder.join("stateful/a.png"),
+                "a.png",
+                Some(&folder.join("state"))
+            )
+            .is_ok()
+        );
         let _ = std::fs::remove_dir_all(&folder);
     }
 
