@@ -817,6 +817,284 @@ async function loadGameLog() {
 }
 
 // ---------------------------------------------------------------------------------
+// Pipelines
+// ---------------------------------------------------------------------------------
+
+let pipelines = [];
+/* Which pipelines and items a person opened, kept across the re-renders every change causes. */
+const pipelineOpen = new Set();
+const pipelineItemOpen = new Set();
+/* The log open under a step, as "pipeline|path". */
+let pipelineLog = null;
+let armedCancel = null;
+
+const ACTIVE_STATES = new Set(["queued", "running"]);
+const ATTENTION_STATES = new Set(["paused", "failed", "interrupted"]);
+
+async function renderPipelines() {
+  pipelines = await invoke("pipeline_list");
+  paintPipelineBadge();
+  if (activePanel !== "pipelines") return;
+  const stateFilter = $("pipeline-state").value;
+  const search = $("pipeline-search").value.trim().toLowerCase();
+  const visible = pipelines.filter((run) => {
+    if (stateFilter === "active" && !ACTIVE_STATES.has(run.state)) return false;
+    if (stateFilter === "attention" && !ATTENTION_STATES.has(run.state)) return false;
+    if (stateFilter === "done" && run.state !== "done") return false;
+    if (!search) return true;
+    const haystack = [run.id, run.label, run.submittedBy, ...(run.steps ?? []).map((item) => item.item)]
+      .join(" ").toLowerCase();
+    return haystack.includes(search);
+  });
+  const container = $("pipeline-list");
+  // An open log keeps its text and where its reader scrolled to across the re-render.
+  const previous = container.querySelector("pre.pipeline-log");
+  const kept = previous ? {
+    key: previous.dataset.log, text: previous.textContent, top: previous.scrollTop,
+    atEnd: previous.scrollTop + previous.clientHeight >= previous.scrollHeight - 4,
+  } : null;
+  container.innerHTML = "";
+  $("pipelines-empty").hidden = visible.length > 0;
+  for (const run of visible) container.appendChild(renderPipeline(run));
+  const target = pipelineLog && container.querySelector(`pre[data-log="${CSS.escape(pipelineLog)}"]`);
+  if (target) {
+    const same = kept && kept.key === pipelineLog;
+    if (same) {
+      target.textContent = kept.text;
+      target.scrollTop = kept.atEnd ? target.scrollHeight : kept.top;
+    }
+    // Read again only while its step is still writing to it.
+    if (!same || target.closest(".pipeline-step.status-running")) {
+      loadPipelineLog(target, pipelineLog.slice(pipelineLog.indexOf("|") + 1), !same || kept.atEnd);
+    }
+  }
+}
+
+/* The tab carries a count of pipelines running, and turns warning-coloured when one needs a person. */
+function paintPipelineBadge() {
+  const badge = $("pipelines-badge");
+  const running = pipelines.filter((run) => ACTIVE_STATES.has(run.state)).length;
+  const attention = pipelines.filter((run) => ATTENTION_STATES.has(run.state) && !run.ended).length;
+  const count = running + attention;
+  badge.hidden = count === 0;
+  badge.textContent = String(count);
+  badge.classList.toggle("is-attention", attention > 0);
+  badge.title = `${running} running or queued, ${attention} waiting for someone`;
+}
+
+function pipelineItems(run) {
+  return (run.steps ?? []).map((item) => {
+    // The steps it has records for, then the ones still to come, in the spec's order.
+    const recorded = new Map(item.steps.map((step) => [step.id, step]));
+    const steps = (run.plan ?? item.steps.map((step) => step.id))
+      .filter((id) => recorded.has(id) || !id.includes(".repair."))
+      .map((id) => recorded.get(id) ?? { id, status: "pending" });
+    for (const step of item.steps) if (!steps.some((known) => known.id === step.id)) steps.push(step);
+    return { ...item, steps };
+  });
+}
+
+function renderPipeline(run) {
+  const element = document.createElement("div");
+  element.className = `pipeline state-${run.state}`;
+  // Open by default while it runs or waits for someone; a person's own choice wins either way.
+  const open = pipelineOpen.has(run.id) || (!pipelineOpen.has(`!${run.id}`) &&
+    (ACTIVE_STATES.has(run.state) || (ATTENTION_STATES.has(run.state) && run === pipelines.find((r) => r.state === run.state))));
+  const items = pipelineItems(run);
+  const keyed = items.length > 1 || (items[0] && items[0].item);
+  const settled = run.items.ok + run.items.failed + run.items.skipped;
+  const elapsed = run.started ? (run.ended ?? Date.now()) - run.started : 0;
+  const stop = run.stop && run.state !== "done" ? run.stop : null;
+  element.innerHTML = `
+    <div class="pipeline-head">
+      <button class="ghost pipeline-toggle" title="${open ? "Fold" : "Open"}">${open ? "▾" : "▸"}</button>
+      <div class="pipeline-title">
+        <div><span class="pipeline-state">${escapeHtml(run.state)}</span>
+          <strong>${escapeHtml(run.label ?? run.id)}</strong>
+          ${run.label ? `<code>${escapeHtml(run.id)}</code>` : ""}</div>
+        <div class="task-list-meta">
+          <span title="The MCP client that submitted it">by ${escapeHtml(run.submittedBy || "unknown")}</span>
+          <span>started ${formatAgo(run.created)}</span>
+          ${elapsed ? `<span>${run.ended ? "took" : "running"} ${formatDuration(elapsed)}</span>` : ""}
+          ${keyed ? `<span>${settled}/${run.items.total} items</span>` : ""}
+          ${run.items.failed ? `<span class="bad">${run.items.failed} failed</span>` : ""}
+        </div>
+      </div>
+      <div class="actions"></div>
+    </div>
+    ${keyed ? progressBar({ progress: settled, total: run.items.total }) : ""}
+    ${run.activity ? `<div class="pipeline-activity">${escapeHtml(run.activity)}</div>` : ""}
+    ${stop ? `<div class="pipeline-stop kind-${escapeHtml(stop.kind)}">
+        <strong>${escapeHtml(stop.kind)}</strong>${stop.item || stop.step ? ` at ${escapeHtml([stop.item, stop.step].filter(Boolean).join(" / "))}` : ""}:
+        ${escapeHtml(stop.message)}</div>` : ""}
+    <div class="pipeline-body"${open ? "" : " hidden"}>
+      <pre class="pipeline-summary">${escapeHtml(run.summary)}</pre>
+      <div class="pipeline-items"></div>
+      ${run.directory ? `<div class="pipeline-files"><button class="ghost inline pipeline-folder">Open its folder</button>
+        <code>${escapeHtml(run.directory)}</code></div>` : ""}
+    </div>`;
+
+  element.querySelector(".pipeline-toggle").addEventListener("click", () => {
+    pipelineOpen.delete(open ? run.id : `!${run.id}`);
+    pipelineOpen.add(open ? `!${run.id}` : run.id);
+    renderPipelines();
+  });
+  element.querySelector(".pipeline-folder")?.addEventListener("click", () =>
+    call("pipeline_open", { path: run.directory }));
+
+  const actions = element.querySelector(".actions");
+  const button = (label, title, handler, className = "") => {
+    const control = document.createElement("button");
+    control.textContent = label;
+    control.title = title;
+    if (className) control.className = className;
+    control.addEventListener("click", handler);
+    actions.appendChild(control);
+    return control;
+  };
+  const control = async (op, extra = {}) => {
+    await call("pipeline_control", { id: run.id, op, ...extra });
+    renderPipelines();
+  };
+  if (ACTIVE_STATES.has(run.state)) {
+    button("Pause", "Pause once the step in flight ends", () => control("pause"));
+  }
+  if (run.state === "interrupted") {
+    button("Rerun step", "Run again the step that was in flight when the orchestrator stopped", () =>
+      control("resume", { rerun: true }));
+    button("Skip step", "Count that step done and go on", () => control("resume", { skip: true }));
+  } else if (run.state === "paused" || run.state === "failed") {
+    button("Resume", "Carry on from the step that stopped it", () => control("resume"));
+  }
+  if (!["done", "cancelled"].includes(run.state)) {
+    const cancel = button(armedCancel === run.id ? "Really cancel?" : "Cancel",
+      "Stop it now: the step in flight is stopped and every process it started is ended.", async () => {
+        if (armedCancel !== run.id) {
+          armedCancel = run.id;
+          renderPipelines();
+          setTimeout(() => {
+            if (armedCancel === run.id) {
+              armedCancel = null;
+              renderPipelines();
+            }
+          }, 3500);
+          return;
+        }
+        armedCancel = null;
+        await control("cancel");
+      }, "danger");
+    cancel.classList.toggle("is-armed", armedCancel === run.id);
+  }
+
+  if (!open) return element;
+  const list = element.querySelector(".pipeline-items");
+  for (const item of items) {
+    const key = `${run.id}|${item.item}`;
+    const current = item.status === "running" || (stop && stop.item === item.item);
+    const itemOpen = !keyed || pipelineItemOpen.has(key) || (current && !pipelineItemOpen.has(`!${key}`));
+    const block = document.createElement("div");
+    block.className = `pipeline-item status-${item.status}`;
+    const done = item.steps.filter((step) => ["ok", "skipped"].includes(step.status)).length;
+    if (keyed) {
+      const head = document.createElement("div");
+      head.className = "pipeline-item-head";
+      head.innerHTML = `<span class="pill status-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span>
+        <span class="pipeline-item-key">${escapeHtml(item.item)}</span>
+        <span class="muted">${done}/${item.steps.length} steps</span>`;
+      head.addEventListener("click", () => {
+        if (itemOpen) { pipelineItemOpen.delete(key); pipelineItemOpen.add(`!${key}`); }
+        else { pipelineItemOpen.add(key); pipelineItemOpen.delete(`!${key}`); }
+        renderPipelines();
+      });
+      block.appendChild(head);
+    }
+    if (itemOpen) {
+      const steps = document.createElement("div");
+      steps.className = "pipeline-steps";
+      for (const step of item.steps) steps.appendChild(renderPipelineStep(run, step));
+      block.appendChild(steps);
+    }
+    list.appendChild(block);
+  }
+  return element;
+}
+
+function renderPipelineStep(run, step) {
+  const row = document.createElement("div");
+  row.className = `pipeline-step status-${step.status}`;
+  const files = step.files ?? [];
+  row.innerHTML = `
+    <span class="pill status-${escapeHtml(step.status)}">${escapeHtml(step.status)}</span>
+    <span class="pipeline-step-id">${escapeHtml(step.id)}${step.attempts > 1 ? ` <span class="muted">×${step.attempts}</span>` : ""}</span>
+    <span class="pipeline-step-line">${escapeHtml(step.line ?? "")}</span>
+    <span class="muted">${step.ms != null ? formatDuration(step.ms) : ""}</span>`;
+  if (step.log || files.length) {
+    const links = document.createElement("div");
+    links.className = "pipeline-step-links";
+    if (step.log) {
+      const logKey = `${run.id}|${step.log}`;
+      const toggle = document.createElement("button");
+      toggle.className = "ghost inline";
+      toggle.textContent = pipelineLog === logKey ? "Hide log" : "Log";
+      toggle.addEventListener("click", () => {
+        pipelineLog = pipelineLog === logKey ? null : logKey;
+        renderPipelines();
+      });
+      links.appendChild(toggle);
+      const open = document.createElement("button");
+      open.className = "ghost inline";
+      open.textContent = "Open log";
+      open.addEventListener("click", () => call("pipeline_open", { path: step.log }));
+      links.appendChild(open);
+    }
+    for (const file of files.slice(0, 8)) {
+      const link = document.createElement("button");
+      link.className = "ghost inline";
+      link.textContent = file.split(/[\\/]/).pop();
+      link.title = file;
+      link.addEventListener("click", () => call("pipeline_open", { path: file }));
+      links.appendChild(link);
+    }
+    if (files.length > 8) links.append(` +${files.length - 8} more`);
+    row.appendChild(links);
+    if (step.log && pipelineLog === `${run.id}|${step.log}`) {
+      const pre = document.createElement("pre");
+      pre.className = "gamelog pipeline-log";
+      pre.dataset.log = pipelineLog;
+      pre.textContent = "Reading…";
+      row.appendChild(pre);
+    }
+  }
+  return row;
+}
+
+async function loadPipelineLog(target, path, toEnd) {
+  try {
+    const top = target.scrollTop;
+    target.textContent = (await invoke("pipeline_log", { path })) || "(empty)";
+    target.scrollTop = toEnd ? target.scrollHeight : top;
+  } catch (error) {
+    target.textContent = `Could not read the log: ${error}`;
+  }
+}
+
+$("pipeline-state").addEventListener("change", () => renderPipelines());
+$("pipeline-search").addEventListener("input", () => renderPipelines());
+
+/* Changes arrive up to four times a second while a job moves; one render per frame is plenty. */
+let pipelineRenderQueued = false;
+listen("mcmcp://pipelines", () => {
+  if (pipelineRenderQueued) return;
+  pipelineRenderQueued = true;
+  requestAnimationFrame(async () => {
+    pipelineRenderQueued = false;
+    await renderPipelines();
+  });
+});
+// For the tab's badge, whichever panel is showing.
+renderPipelines();
+
+// ---------------------------------------------------------------------------------
 // Tasks
 // ---------------------------------------------------------------------------------
 
@@ -1457,6 +1735,7 @@ async function refresh() {
   else if (activePanel === "log") await renderLog();
   else if (activePanel === "settings") await renderSettings();
   else if (activePanel === "tasks") await renderTasks();
+  else if (activePanel === "pipelines") await renderPipelines();
   else if (activePanel === "sessions") await renderSessions();
   else if (activePanel === "data") {
     if (!dataShown) await renderData();

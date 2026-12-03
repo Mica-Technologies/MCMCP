@@ -1906,6 +1906,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b454d911ac55068f53495488d8ccd0646eaa540c033a28ee15b07838afafb01f"
+
+[[package]]
 name = "js-sys"
 version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2096,7 +2102,10 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "futures-util",
+ "jpeg-encoder",
+ "libc",
  "png 0.17.16",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -2104,6 +2113,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

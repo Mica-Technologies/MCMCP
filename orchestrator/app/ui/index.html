@@ -26,6 +26,7 @@
       <nav class="tabs" role="tablist">
         <button class="tab is-active" data-panel="instances" role="tab">Instances</button>
         <button class="tab" data-panel="tasks" role="tab">Tasks</button>
+        <button class="tab" data-panel="pipelines" role="tab">Pipelines <span id="pipelines-badge" class="tab-badge" hidden></span></button>
         <button class="tab" data-panel="sessions" role="tab">Sessions</button>
         <button class="tab" data-panel="log" role="tab">Log</button>
         <button class="tab" data-panel="data" role="tab">Data</button>
@@ -124,6 +125,29 @@
           <button id="detail-log-refresh" class="ghost inline">Refresh</button>
         </h2>
         <pre id="detail-gamelog" class="snippet gamelog"></pre>
+      </section>
+
+      <!--
+        Build recipes agents handed over with mcmcp_pipeline, running unattended: which are running,
+        who started them, where each item is, what stopped one, and its logs. A person can pause,
+        resume and cancel here as an agent can with the tool.
+      -->
+      <section id="panel-pipelines" class="panel" hidden>
+        <div class="filters">
+          <select id="pipeline-state">
+            <option value="">All states</option>
+            <option value="active">Running or queued</option>
+            <option value="attention">Needs attention (paused, failed, interrupted)</option>
+            <option value="done">Done</option>
+          </select>
+          <input id="pipeline-search" type="text" placeholder="Search id, label, agent or item…" />
+        </div>
+        <div id="pipeline-list" class="pipeline-list"></div>
+        <p id="pipelines-empty" class="empty" hidden>
+          No pipelines yet. An agent hands the orchestrator a whole build recipe with
+          <code>mcmcp_pipeline</code>, and it runs here unattended, stopping at the first failed check.
+          A run step only runs under a folder you trust (Settings → Trusted folders).
+        </p>
       </section>
 
       <!--
@@ -239,6 +263,10 @@
             connects, without asking — for agent worktrees, add the repository's
             <code>.claude\worktrees</code> folder. Each is still logged and listed, and can be revoked.
             Ignored while every connection needs approval.
+          </p>
+          <p class="muted">
+            They are also the only folders a pipeline's <code>run</code> steps may run scripts in:
+            trust the folder holding an agent's build scripts to let its pipelines run them.
           </p>
           <ul id="trusted-roots" class="trusted-roots"></ul>
           <div class="filters">

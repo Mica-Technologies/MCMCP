@@ -137,6 +137,8 @@ pub struct Router {
     /// Where screenshot thumbnails go, for the flight recorder; `None` keeps none.
     thumbnails: Option<std::path::PathBuf>,
     next_thumbnail: AtomicU64,
+    /// Build recipes running unattended (#243). See [`crate::pipeline`].
+    pipelines: Arc<crate::pipeline::Pipelines>,
 }
 
 /// A routed call in flight: the instance handling it, the id that instance knows it by, and its
@@ -212,7 +214,24 @@ impl Router {
             announced: Mutex::new(HashMap::new()),
             thumbnails: None,
             next_thumbnail: AtomicU64::new(1),
+            pipelines: Arc::new(crate::pipeline::Pipelines::in_memory()),
         }
+    }
+
+    /// Keeps pipelines in this store, on disk. Attach it once the router is in its `Arc`
+    /// ([`Router::attach_pipelines`]): a pipeline's steps go through the router.
+    pub fn with_pipelines(mut self, pipelines: Arc<crate::pipeline::Pipelines>) -> Self {
+        self.pipelines = pipelines;
+        self
+    }
+
+    /// Lets the pipelines reach this router. Called once, after it is shared.
+    pub fn attach_pipelines(self: &Arc<Self>) {
+        self.pipelines.attach(Arc::downgrade(self));
+    }
+
+    pub fn pipelines(&self) -> Arc<crate::pipeline::Pipelines> {
+        Arc::clone(&self.pipelines)
     }
 
     /// Keeps a thumbnail of every screenshot a routed call takes, in `directory`.
@@ -343,6 +362,100 @@ impl Router {
     /// MCP client connected, quietly accumulating instances until one arrives.
     fn notify_downstream(&self, message: Value) {
         let _ = self.downstream.send(message);
+    }
+
+    /// [`Router::notify_downstream`], for the orchestrator's own parts (pipelines) to tell clients.
+    pub fn notify_clients(&self, message: Value) {
+        self.notify_downstream(message);
+    }
+
+    /// The tool surface as a client sees it now.
+    pub async fn tool_catalogue(&self) -> Aggregate {
+        self.current_aggregate().await
+    }
+
+    /// The tool a mistyped name most likely meant, from what is connected or cached.
+    pub fn closest_tool(&self, name: &str) -> Option<String> {
+        let names: Vec<String> = self
+            .tool_definitions()
+            .iter()
+            .filter_map(|tool| tool.get("name")?.as_str().map(str::to_string))
+            .collect();
+        closest_name(name, &names).map(str::to_string)
+    }
+
+    fn tool_definitions(&self) -> Vec<Value> {
+        let mut tools: Vec<Value> = self
+            .registry
+            .all()
+            .iter()
+            .flat_map(|instance| instance.catalogue().tools.clone())
+            .collect();
+        if let Some(cached) = self.cached_aggregate() {
+            tools.extend(cached.tools);
+        }
+        tools
+    }
+
+    fn tool_definition(&self, name: &str) -> Option<Value> {
+        self.tool_definitions()
+            .into_iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+    }
+
+    /// Whether a tool declares an argument, by its definition in any game.
+    pub fn tool_takes(&self, tool: &str, argument: &str) -> bool {
+        self.tool_definition(tool)
+            .and_then(|definition| {
+                definition
+                    .pointer("/inputSchema/properties")
+                    .and_then(Value::as_object)
+                    .map(|properties| properties.contains_key(argument))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether a tool is annotated read-only, so running it again changes nothing.
+    pub fn tool_is_read_only(&self, tool: &str) -> bool {
+        self.tool_definition(tool)
+            .and_then(|definition| {
+                definition
+                    .pointer("/annotations/readOnlyHint")
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Why the gating policy would stop a call to `tool` on `instance` before it ran, if it would:
+    /// a pipeline cannot answer a prompt half way through the night, so it is refused at submit.
+    pub fn would_gate(&self, tool: &str, instance: Option<&str>) -> Option<String> {
+        let requested = instance.map(|instance| self.canonical_instance(instance));
+        let FocusResolution::Resolved(id) = self.registry.resolve(requested.as_deref()) else {
+            return None;
+        };
+        let instance = self.registry.get(&id)?;
+        let definition = instance
+            .catalogue()
+            .tools
+            .iter()
+            .find(|candidate| candidate.get("name").and_then(Value::as_str) == Some(tool))
+            .cloned()?;
+        let decision = self.policy.lock().expect("policy lock").evaluate(
+            &instance.id(),
+            &instance.info().approval_id,
+            &definition,
+            requested.is_some(),
+        );
+        match decision {
+            Decision::Allow => None,
+            Decision::Deny { reason } => Some(format!(
+                "the orchestrator's policy refuses {tool} on {id}: {reason}"
+            )),
+            Decision::Ask { reason } => Some(format!(
+                "the orchestrator's policy asks a person before {tool} on {id} ({reason}), and a pipeline \
+                 cannot wait on a prompt. Ask the person to allow it for this instance, or run that step yourself."
+            )),
+        }
     }
 
     pub fn cached_aggregate(&self) -> Option<Aggregate> {
@@ -728,6 +841,22 @@ impl Router {
             .remove(INSTANCE_ARGUMENT)
             .and_then(|value| value.as_str().map(str::to_string))
             .map(|requested| self.canonical_instance(&requested));
+
+        if name == "mcmcp_pipeline" {
+            if let Some(refusal) = self.unknown_orchestrator_argument(name, &arguments) {
+                return Ok(refusal);
+            }
+            let submitted_by = caller
+                .and_then(|caller| {
+                    caller
+                        .to_meta()
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "agent".to_string());
+            return Ok(Arc::clone(&self.pipelines).tool(&arguments, &submitted_by).await);
+        }
 
         if ORCHESTRATOR_TOOLS.contains(&name) {
             // Put `instance` back: it was taken off above for routing, but `mcmcp_read_logs`

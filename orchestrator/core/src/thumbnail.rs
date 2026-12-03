@@ -60,7 +60,7 @@ pub fn downscale_png(bytes: &[u8], max_edge: u32) -> Result<Vec<u8>> {
 
 /// Averages each output pixel over the source pixels it covers. Fine for shrinking, which is all
 /// this is ever asked to do.
-fn box_filter(
+pub(crate) fn box_filter(
     pixels: &[u8],
     width: u32,
     height: u32,

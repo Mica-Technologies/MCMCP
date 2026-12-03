@@ -77,6 +77,8 @@ const ACTIVITY_RECENT: usize = 50;
 /// Emitted when a task list changes, by a model or by a person here. No payload: the Tasks tab
 /// re-reads the lists, which are few and small.
 const TASKS: &str = "mcmcp://tasks";
+/// A pipeline changed: started, moved on a step, stopped.
+const PIPELINES: &str = "mcmcp://pipelines";
 
 const EVENT_LOG_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -446,6 +448,112 @@ fn task_archive(state: State<'_, AppState>, list: String, archived: bool) -> Res
     let updated = state.router.tasks().set_archived(&list, archived)?;
     note_task_change(&state, &updated, if archived { "archived" } else { "restored" });
     Ok(updated)
+}
+
+/// Every pipeline, newest first, with every step: the Pipelines tab draws from this alone.
+#[tauri::command]
+fn pipeline_list(state: State<'_, AppState>) -> Vec<serde_json::Value> {
+    let now = mcmcp_orchestrator_core::events::now_millis();
+    state
+        .router
+        .pipelines()
+        .all()
+        .iter()
+        .take(100)
+        .map(|run| run.to_json(true, now))
+        .collect()
+}
+
+/// A person's pause, resume, cancel (and rerun, skip, from) on a pipeline, through the same code
+/// the tool uses, so the two cannot disagree about what is allowed.
+#[tauri::command]
+async fn pipeline_control(
+    state: State<'_, AppState>,
+    id: String,
+    op: String,
+    rerun: Option<bool>,
+    skip: Option<bool>,
+    from: Option<String>,
+) -> Result<serde_json::Value, String> {
+    if !matches!(op.as_str(), "pause" | "resume" | "cancel") {
+        return Err(format!("'{op}' is not something the panel does to a pipeline"));
+    }
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("op".into(), serde_json::json!(op));
+    arguments.insert("id".into(), serde_json::json!(id));
+    if let Some(rerun) = rerun {
+        arguments.insert("rerun".into(), serde_json::json!(rerun));
+    }
+    if let Some(skip) = skip {
+        arguments.insert("skip".into(), serde_json::json!(skip));
+    }
+    if let Some(from) = from.filter(|from| !from.trim().is_empty()) {
+        arguments.insert("from".into(), serde_json::json!(from));
+    }
+    let result = state.router.pipelines().tool(&arguments, "a person").await;
+    let text = result
+        .pointer("/content/0/text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err(text);
+    }
+    state
+        .events
+        .note(Actor::Human, None, format!("pipeline {id}: {op}"));
+    Ok(result
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null))
+}
+
+/// The end of a log a pipeline step wrote. Only files inside the pipelines folder: the panel must
+/// not become a way to read any file on the machine.
+#[tauri::command]
+fn pipeline_log(path: String) -> Result<String, String> {
+    let file = pipeline_file(&path)?;
+    let bytes = std::fs::read(&file).map_err(|error| format!("reading {}: {error}", file.display()))?;
+    const TAIL: usize = 64 * 1024;
+    let start = bytes.len().saturating_sub(TAIL);
+    let text = String::from_utf8_lossy(&bytes[start..]).into_owned();
+    Ok(if start > 0 {
+        format!("… (the last 64 KB)\n{text}")
+    } else {
+        text
+    })
+}
+
+/// Opens a pipeline's folder, or a file in it, with the system's own viewer.
+#[tauri::command]
+fn pipeline_open(path: String) -> Result<(), String> {
+    let target = pipeline_file(&path)?;
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(&target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("could not open {}: {error}", target.display()))
+}
+
+/// `path`, if it lies inside the pipelines folder.
+fn pipeline_file(path: &str) -> Result<std::path::PathBuf, String> {
+    let root = paths::pipelines_directory()
+        .and_then(|root| Ok(root.canonicalize()?))
+        .map_err(|error| error.to_string())?;
+    let file = std::path::Path::new(path)
+        .canonicalize()
+        .map_err(|error| format!("{path}: {error}"))?;
+    if !file.starts_with(&root) {
+        return Err("only files a pipeline wrote, in its own folder, open from here".into());
+    }
+    Ok(file)
 }
 
 /// Deletes a list and its file. The one task operation a model is never offered.
@@ -1394,8 +1502,13 @@ fn main() -> anyhow::Result<()> {
             .with_events(events.clone())
             .with_policy(Arc::clone(&policy))
             .with_tasks(Arc::new(TaskStore::load(paths::tasks_directory()?)?))
+            .with_pipelines(Arc::new(mcmcp_orchestrator_core::pipeline::Pipelines::load(
+                paths::pipelines_directory()?,
+                paths::state_directory()?,
+            )?))
             .with_thumbnails(paths::thumbnails_directory()?),
     );
+    router.attach_pipelines();
     if let Some(cached) = catalogue::load_cache(&paths::catalogue_cache_path()?) {
         router.restore_cache(cached);
     }
@@ -1450,6 +1563,10 @@ fn main() -> anyhow::Result<()> {
             task_create,
             task_archive,
             task_delete,
+            pipeline_list,
+            pipeline_control,
+            pipeline_log,
+            pipeline_open,
             undo_points,
             undo_restore,
             undo_image,
@@ -1765,6 +1882,18 @@ fn spawn_background(
                 // Whatever a person set to expire, hourly.
                 if let Ok(directory) = paths::state_directory() {
                     tokio::spawn(storage::retention_loop(Arc::clone(&router), directory));
+                }
+
+                // Pipelines, at most four times a second: a job's progress moves faster than that.
+                {
+                    let mut changes = router.pipelines().subscribe();
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        while changes.changed().await.is_ok() {
+                            let _ = app.emit(PIPELINES, ());
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                    });
                 }
 
                 // Task lists, whoever changed them.

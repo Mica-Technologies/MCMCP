@@ -183,6 +183,24 @@ enum Command {
         require_explicit_instance: Option<bool>,
     },
 
+    /// Run, watch and control build pipelines (`mcmcp_pipeline`) from a shell. Needs the app running.
+    ///
+    /// `wait` blocks until the pipeline stops and exits with what happened — 0 done, 1 failed,
+    /// 2 paused, 3 cancelled, 4 interrupted, 5 still running when --timeout-minutes passed — after
+    /// printing its short summary. Made for a watcher such as Claude Code's background commands:
+    /// the exit is the wake-up, and the summary is the whole report.
+    Pipeline {
+        #[command(subcommand)]
+        op: PipelineOp,
+
+        /// Port the orchestrator app's MCP socket listens on.
+        #[arg(long, default_value_t = mcmcp_orchestrator_core::mcp_socket::DEFAULT_MCP_PORT, global = true)]
+        port: u16,
+
+        /// Print the JSON status rather than the summary.
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Read the event log.
     Log {
         /// Only this instance.
@@ -204,6 +222,61 @@ enum Command {
         /// Print each entry as JSON, for pasting into a conversation or a bug report.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PipelineOp {
+    /// Submit a pipeline from a JSON file (its spec, or {"spec": ...}). Prints its id.
+    Submit {
+        /// The spec file; '-' reads stdin.
+        file: String,
+        /// Check and expand every step, run nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Then wait for it, as `pipeline wait` does.
+        #[arg(long)]
+        wait: bool,
+        /// With --wait: give up waiting after this many minutes (exit 5). The pipeline runs on.
+        #[arg(long)]
+        timeout_minutes: Option<u64>,
+    },
+    /// Block until the pipeline stops; print its summary; exit 0 done, 1 failed, 2 paused,
+    /// 3 cancelled, 4 interrupted, 5 timed out waiting.
+    Wait {
+        id: String,
+        /// Give up waiting after this many minutes (exit 5). The pipeline runs on.
+        #[arg(long)]
+        timeout_minutes: Option<u64>,
+    },
+    /// Its summary now.
+    Status {
+        id: String,
+        /// Every step of every item.
+        #[arg(long)]
+        detail: bool,
+    },
+    /// Recent pipelines, newest first.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: u64,
+    },
+    /// Stop it: the step in flight is stopped and every process it started is ended.
+    Cancel { id: String },
+    /// Pause it once the step in flight ends.
+    Pause { id: String },
+    /// Carry on from where it stopped.
+    Resume {
+        id: String,
+        /// Run again the step that was in flight when the orchestrator stopped.
+        #[arg(long)]
+        rerun: bool,
+        /// Count that step done instead.
+        #[arg(long)]
+        skip: bool,
+        /// Start again at this step: 'step' or 'item / step'.
+        #[arg(long)]
+        from: Option<String>,
     },
 }
 
@@ -330,6 +403,210 @@ async fn main() -> Result<()> {
             limit,
             json,
         } => show_log(instance, actor, grep, limit, json),
+        Command::Pipeline { op, port, json } => {
+            let code = match pipeline_command(op, port, json).await {
+                Ok(code) => code,
+                Err(error) => {
+                    let _ = writeln!(std::io::stderr(), "Error: {error:#}");
+                    6
+                }
+            };
+            std::process::exit(code);
+        }
+    }
+}
+
+/// One `mcmcp_pipeline` call through the app; the tool's structured result, or its error text.
+async fn pipeline_call(
+    call: &event_relay::SocketCall,
+    arguments: serde_json::Value,
+) -> Result<std::result::Result<serde_json::Value, String>> {
+    use event_relay::McpCall;
+    let result = call
+        .call(
+            "tools/call",
+            serde_json::json!({"name": "mcmcp_pipeline", "arguments": arguments}),
+        )
+        .await?;
+    let text = result
+        .pointer("/content/0/text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Ok(Err(text));
+    }
+    Ok(Ok(result
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)))
+}
+
+async fn connect_app(port: u16) -> Result<event_relay::SocketCall> {
+    use mcmcp_orchestrator_core::mcp_socket;
+    let token = mcp_socket::read_token(&paths::state_directory()?)
+        .context("reading the orchestrator's token; start the orchestrator app once to create it")?;
+    event_relay::SocketCall::connect(port, &token).await
+}
+
+fn print_pipeline(value: &serde_json::Value, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string(value).unwrap_or_default());
+    } else if let Some(summary) = value.get("summary").and_then(serde_json::Value::as_str) {
+        println!("{summary}");
+    } else {
+        println!("{}", serde_json::to_string(value).unwrap_or_default());
+    }
+}
+
+/// Runs `pipeline <op>`; the process's exit code.
+async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> {
+    use serde_json::json;
+    let call = connect_app(port).await?;
+    let (arguments, then_wait) = match op {
+        PipelineOp::Submit {
+            file,
+            dry_run,
+            wait,
+            timeout_minutes,
+        } => {
+            let text = if file == "-" {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+                text
+            } else {
+                std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?
+            };
+            let mut spec: serde_json::Value =
+                serde_json::from_str(&text).with_context(|| format!("{file} is not JSON"))?;
+            if let Some(inner) = spec.get("spec").filter(|_| spec.get("steps").is_none()) {
+                spec = inner.clone();
+            }
+            (
+                json!({"op": "submit", "spec": spec, "dryRun": dry_run}),
+                (wait && !dry_run).then_some(timeout_minutes),
+            )
+        }
+        PipelineOp::Wait { id, timeout_minutes } => {
+            return wait_for_pipeline(call, port, &id, timeout_minutes, json).await;
+        }
+        PipelineOp::Status { id, detail } => (json!({"op": "status", "id": id, "detail": detail}), None),
+        PipelineOp::List { limit } => {
+            match pipeline_call(&call, json!({"op": "list", "limit": limit})).await? {
+                Ok(value) => {
+                    if json {
+                        println!("{}", serde_json::to_string(&value).unwrap_or_default());
+                    } else {
+                        for run in value["pipelines"].as_array().into_iter().flatten() {
+                            println!(
+                                "{:<10} {:<11} {}",
+                                run["id"].as_str().unwrap_or(""),
+                                run["state"].as_str().unwrap_or(""),
+                                run["line"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                    return Ok(0);
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    return Ok(6);
+                }
+            }
+        }
+        PipelineOp::Cancel { id } => (json!({"op": "cancel", "id": id}), None),
+        PipelineOp::Pause { id } => (json!({"op": "pause", "id": id}), None),
+        PipelineOp::Resume {
+            id,
+            rerun,
+            skip,
+            from,
+        } => {
+            let mut arguments = json!({"op": "resume", "id": id, "rerun": rerun, "skip": skip});
+            if let Some(from) = from {
+                arguments["from"] = json!(from);
+            }
+            (arguments, None)
+        }
+    };
+    match pipeline_call(&call, arguments).await? {
+        Ok(value) => {
+            if let Some(timeout) = then_wait
+                && let Some(id) = value.get("id").and_then(serde_json::Value::as_str)
+            {
+                eprintln!("submitted {id}; waiting");
+                let id = id.to_string();
+                return wait_for_pipeline(call, port, &id, timeout, json).await;
+            }
+            if value.get("dryRun").is_some() {
+                println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+                return Ok(if value["ok"].as_bool() == Some(true) { 0 } else { 1 });
+            }
+            print_pipeline(&value, json);
+            Ok(0)
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            Ok(6)
+        }
+    }
+}
+
+/// Waits for a pipeline to stop, over as many two-minute status calls as it takes, reconnecting if
+/// the app restarts. Prints the summary and returns the state's exit code.
+async fn wait_for_pipeline(
+    mut call: event_relay::SocketCall,
+    port: u16,
+    id: &str,
+    timeout_minutes: Option<u64>,
+    json: bool,
+) -> Result<i32> {
+    use event_relay::McpCall;
+    use serde_json::json;
+    let deadline =
+        timeout_minutes.map(|minutes| tokio::time::Instant::now() + Duration::from_secs(minutes * 60));
+    let mut away_since: Option<tokio::time::Instant> = None;
+    loop {
+        let wait = match deadline {
+            Some(deadline) => deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_secs()
+                .min(110),
+            None => 110,
+        };
+        match pipeline_call(&call, json!({"op": "status", "id": id, "wait": wait})).await {
+            Ok(Ok(value)) => {
+                away_since = None;
+                let state = value["state"].as_str().unwrap_or("");
+                let stopped = !matches!(state, "queued" | "running");
+                let timed_out = deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+                if stopped || timed_out {
+                    print_pipeline(&value, json);
+                    return Ok(if stopped {
+                        value["exitCode"].as_i64().unwrap_or(5) as i32
+                    } else {
+                        5
+                    });
+                }
+            }
+            Ok(Err(message)) => {
+                eprintln!("{message}");
+                return Ok(6);
+            }
+            Err(error) => {
+                // The app went away: it restarts, and the pipeline comes back interrupted.
+                let since = *away_since.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() > Duration::from_secs(600) {
+                    return Err(error.context("the orchestrator app has been away for 10 minutes"));
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if call.is_closed()
+                    && let Ok(again) = connect_app(port).await
+                {
+                    call = again;
+                }
+            }
+        }
     }
 }
 
@@ -827,8 +1104,13 @@ async fn serve(link_port: u16, trust_on_first_use: bool, no_stdio: bool, events_
             .with_events(events.clone())
             .with_policy(Arc::clone(&policy))
             .with_tasks(Arc::new(TaskStore::load(paths::tasks_directory()?)?))
+            .with_pipelines(Arc::new(mcmcp_orchestrator_core::pipeline::Pipelines::load(
+                paths::pipelines_directory()?,
+                paths::state_directory()?,
+            )?))
             .with_thumbnails(paths::thumbnails_directory()?),
     );
+    router.attach_pipelines();
     tokio::spawn(Arc::clone(&router).watch_tasks());
     tokio::spawn(mcmcp_orchestrator_core::storage::retention_loop(
         Arc::clone(&router),

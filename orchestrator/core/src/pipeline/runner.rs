@@ -1,0 +1,3378 @@
+//! Running pipelines: the store that keeps them on disk, the executor, and `mcmcp_pipeline`.
+//!
+//! # How a step reaches a game
+//!
+//! Exactly as an agent's call does: a `tools/call` handed to the [`Router`] under the pipeline's own
+//! [`Caller`], so gating, the activity view, the event log and the game's per-agent accounting all see
+//! it. The pipeline is one more agent, with a name ("mcmcp-pipeline") and caps of its own.
+//!
+//! # Stopping
+//!
+//! The first failed gate stops the pipeline (or that item, with `onItemFail: next`), and nothing runs
+//! blindly past it. What needs a person — a lease not granted in time, an emergency stop, a game that
+//! went away, an owner's pause — *pauses* instead, which `resume` carries on from. A cancel stops the
+//! call in flight and kills every process a step started.
+//!
+//! # Resuming
+//!
+//! Every step's outcome is on disk as it happens. Resuming runs the pipeline again from the top and
+//! skips what is already done, so only the step that failed or paused, and what follows, runs. A step
+//! that was in flight when the orchestrator stopped has an unknown effect: a job step re-attaches to
+//! its server job, a step marked `idempotent` (or a read-only tool) runs again, and anything else
+//! waits for the agent to say `rerun` or `skip`.
+
+use anyhow::Result;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+use tokio::sync::watch;
+use tracing::{debug, warn};
+
+use super::expect;
+use super::images;
+use super::process;
+use super::record::{self, ItemRecord, Run, State, Status, Stop};
+use super::spec::{self, Kind, OnItemFail, Spec, Step};
+use super::template::{self, Scope};
+use crate::caller::Caller;
+use crate::control::Authority;
+use crate::events::{Actor, Event, EventKind, Level, now_millis};
+use crate::router::Router;
+
+/// Pipelines running at once. More wait their turn as `queued`.
+pub const MAX_RUNNING: usize = 4;
+
+/// The client name a pipeline's calls carry to the game.
+pub const CLIENT_NAME: &str = "mcmcp-pipeline";
+
+/// The longest `status` waits, in seconds; a client gives up on a call that says nothing for longer.
+pub const MAX_WAIT_SECONDS: u64 = 120;
+
+/// The most one `job` step sends in one submit, in bytes of ops: under the link's 4 MiB frame.
+const OPS_PER_SUBMIT_BYTES: usize = 2_500_000;
+
+/// How long a step keeps retrying a server that says it is busy before failing.
+const BUSY_PATIENCE: Duration = Duration::from_secs(30 * 60);
+
+/// The most of a step's result kept in the record, in bytes of JSON.
+const KEPT_RESULT_BYTES: usize = 16 * 1024;
+
+/// What stopped a step, and so the item and maybe the pipeline.
+#[derive(Debug)]
+enum Halt {
+    /// A gate failed or the step could not run: the pipeline's `failed`.
+    Failed {
+        step: String,
+        kind: &'static str,
+        message: String,
+    },
+    /// Needs a person: the pipeline's `paused`.
+    Pause {
+        step: String,
+        kind: &'static str,
+        message: String,
+    },
+    Cancelled,
+}
+
+/// The live controls of a run that is queued or running.
+struct Live {
+    cancel: watch::Sender<bool>,
+    pause: Arc<AtomicBool>,
+}
+
+struct Inner {
+    runs: BTreeMap<String, Run>,
+    live: HashMap<String, Live>,
+}
+
+pub struct Pipelines {
+    /// `None` keeps runs in memory only: tests.
+    directory: Option<PathBuf>,
+    /// For the trusted roots a `run` step must be under.
+    state_directory: Option<PathBuf>,
+    inner: Mutex<Inner>,
+    router: OnceLock<Weak<Router>>,
+    changed: watch::Sender<u64>,
+    slots: Arc<tokio::sync::Semaphore>,
+    next_request: AtomicU64,
+}
+
+impl Pipelines {
+    pub fn in_memory() -> Self {
+        Self::new(None, None, BTreeMap::new())
+    }
+
+    fn new(
+        directory: Option<PathBuf>,
+        state_directory: Option<PathBuf>,
+        runs: BTreeMap<String, Run>,
+    ) -> Self {
+        let (changed, _) = watch::channel(0);
+        Self {
+            directory,
+            state_directory,
+            inner: Mutex::new(Inner {
+                runs,
+                live: HashMap::new(),
+            }),
+            router: OnceLock::new(),
+            changed,
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING)),
+            next_request: AtomicU64::new(1),
+        }
+    }
+
+    /// Reads every run kept in `directory`. One that was running when the orchestrator stopped is
+    /// marked interrupted, with the step it was on.
+    pub fn load(directory: impl Into<PathBuf>, state_directory: impl Into<PathBuf>) -> Result<Self> {
+        let directory = directory.into();
+        std::fs::create_dir_all(&directory)?;
+        let mut runs = BTreeMap::new();
+        for entry in std::fs::read_dir(&directory)? {
+            let path = entry?.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            let loaded = std::fs::read_to_string(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|text| serde_json::from_str::<Run>(&text).map_err(Into::into));
+            match loaded {
+                Ok(mut run) => {
+                    if matches!(run.state, State::Running | State::Queued) {
+                        interrupt(&mut run);
+                        let text = serde_json::to_vec(&run).unwrap_or_default();
+                        let _ = write_atomically(&path, &text);
+                    }
+                    runs.insert(run.id.clone(), run);
+                }
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "skipped a pipeline record that would not load")
+                }
+            }
+        }
+        Ok(Self::new(Some(directory), Some(state_directory.into()), runs))
+    }
+
+    /// Gives the pipelines the router their steps go through. Called once, after both exist.
+    pub fn attach(&self, router: Weak<Router>) {
+        let _ = self.router.set(router);
+    }
+
+    fn router(&self) -> Option<Arc<Router>> {
+        self.router.get().and_then(Weak::upgrade)
+    }
+
+    /// Wakes whenever a run changes.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    pub fn get(&self, id: &str) -> Option<Run> {
+        self.inner.lock().expect("pipelines lock").runs.get(id).cloned()
+    }
+
+    /// Every run, newest first.
+    pub fn all(&self) -> Vec<Run> {
+        let mut runs: Vec<Run> = self
+            .inner
+            .lock()
+            .expect("pipelines lock")
+            .runs
+            .values()
+            .cloned()
+            .collect();
+        runs.sort_by_key(|run| std::cmp::Reverse(run.created_ms));
+        runs
+    }
+
+    /// Changes a run, saves it, and tells waiters. Returns the run as changed.
+    fn update(&self, id: &str, change: impl FnOnce(&mut Run)) -> Option<Run> {
+        let run = {
+            let mut inner = self.inner.lock().expect("pipelines lock");
+            let run = inner.runs.get_mut(id)?;
+            change(run);
+            run.version += 1;
+            run.clone()
+        };
+        self.save(&run);
+        self.changed.send_modify(|generation| *generation += 1);
+        Some(run)
+    }
+
+    fn save(&self, run: &Run) {
+        let Some(directory) = &self.directory else {
+            return;
+        };
+        match serde_json::to_vec(run) {
+            Ok(bytes) => {
+                if let Err(error) = write_atomically(&directory.join(format!("{}.json", run.id)), &bytes) {
+                    warn!(%error, id = %run.id, "could not save a pipeline record");
+                }
+            }
+            Err(error) => warn!(%error, "could not serialise a pipeline record"),
+        }
+    }
+
+    fn run_directory(&self, id: &str) -> PathBuf {
+        match &self.directory {
+            Some(directory) => directory.join(id),
+            None => std::env::temp_dir().join("mcmcp-pipelines").join(id),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // The tool
+    // ------------------------------------------------------------------
+
+    /// `mcmcp_pipeline`. Every refusal is a tool error naming what to do instead.
+    pub async fn tool(self: Arc<Self>, arguments: &Map<String, Value>, submitted_by: &str) -> Value {
+        let op = arguments.get("op").and_then(Value::as_str).unwrap_or("status");
+        let id = arguments
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let result = match op {
+            "submit" => self.submit(arguments, submitted_by).await,
+            "status" => self.status(id, arguments).await,
+            "list" => Ok(self.list(arguments)),
+            "cancel" => self.cancel(id),
+            "pause" => self.pause(id),
+            "resume" => self.resume(id, arguments),
+            "help" => Ok(json!({"help": HELP})),
+            other => Err(format!(
+                "'op' is submit, status, list, cancel, pause, resume or help, not '{other}'."
+            )),
+        };
+        match result {
+            Ok(value) => structured(value),
+            Err(message) => error_result(&message),
+        }
+    }
+
+    fn known(&self, id: &str) -> Result<Run, String> {
+        if id.is_empty() {
+            return Err("Give 'id': the pipeline's id, as submit returned it. op 'list' lists them.".into());
+        }
+        self.get(id).ok_or_else(|| {
+            let recent: Vec<String> = self.all().into_iter().take(5).map(|run| run.id).collect();
+            format!(
+                "There is no pipeline '{id}'.{}",
+                if recent.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Recent: {}.", recent.join(", "))
+                }
+            )
+        })
+    }
+
+    async fn submit(
+        self: &Arc<Self>,
+        arguments: &Map<String, Value>,
+        submitted_by: &str,
+    ) -> Result<Value, String> {
+        let Some(raw) = arguments.get("spec") else {
+            return Err(
+                "Give 'spec': the pipeline, {label?, instance?, cwd?, foreach?, steps: [...]}. op 'help' \
+                        describes it."
+                    .into(),
+            );
+        };
+        // A spec handed over as a JSON string (a model sometimes does) is read as the JSON it holds.
+        let raw = match raw {
+            Value::String(text) => serde_json::from_str::<Value>(text)
+                .map_err(|error| format!("'spec' is text that is not JSON: {error}"))?,
+            other => other.clone(),
+        };
+        let spec = spec::parse(&raw)?;
+        let router = self
+            .router()
+            .ok_or("The orchestrator is not ready to run pipelines yet.")?;
+        let check = self.check(&spec, &router).await;
+        let dry = arguments.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+        if dry {
+            return Ok(json!({
+                "dryRun": true,
+                "ok": check.problems.is_empty(),
+                "problems": check.problems,
+                "warnings": check.warnings,
+                "plan": check.plan,
+                "note": if check.problems.is_empty() {
+                    "Nothing ran. Submit the same spec without dryRun to run it."
+                } else {
+                    "Nothing ran. Fix the problems and dry-run again."
+                },
+            }));
+        }
+        if !check.problems.is_empty() {
+            return Err(format!(
+                "Not submitted; nothing ran. {} problem(s): {}",
+                check.problems.len(),
+                check
+                    .problems
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ));
+        }
+        let id = self.new_id();
+        let directory = self.run_directory(&id);
+        let items: Vec<ItemRecord> = match &spec.foreach {
+            Some(foreach) => foreach
+                .items
+                .iter()
+                .map(|item| ItemRecord::new(&item_key(item)))
+                .collect(),
+            None => vec![ItemRecord::new("")],
+        };
+        let run = Run {
+            id: id.clone(),
+            label: spec.label.clone(),
+            spec: raw,
+            state: State::Queued,
+            created_ms: now_millis(),
+            started_ms: None,
+            ended_ms: None,
+            submitted_by: submitted_by.to_string(),
+            items,
+            stop: None,
+            activity: None,
+            task_list: None,
+            directory: directory.display().to_string().replace('\\', "/"),
+            version: 0,
+        };
+        self.inner
+            .lock()
+            .expect("pipelines lock")
+            .runs
+            .insert(id.clone(), run.clone());
+        self.save(&run);
+        if spec.task_list {
+            self.create_task_list(&id, &spec, &router);
+        }
+        self.start(&id);
+        let mut answer = self
+            .get(&id)
+            .map(|run| run.to_json(false, now_millis()))
+            .unwrap_or_default();
+        answer["note"] = json!(format!(
+            "Started. Wait for it with op 'status' and 'wait' (up to {MAX_WAIT_SECONDS} s a call), or from a \
+             shell, `mcmcp-orchestrator pipeline wait {id}`, which blocks until it stops and exits 0 done, 1 \
+             failed, 2 paused, 3 cancelled, 4 interrupted."
+        ));
+        if !check.warnings.is_empty() {
+            answer["warnings"] = json!(check.warnings);
+        }
+        Ok(answer)
+    }
+
+    fn new_id(&self) -> String {
+        let inner = self.inner.lock().expect("pipelines lock");
+        let base = now_millis() / 1000 % 1_000_000;
+        let mut n = 0u64;
+        loop {
+            let id = format!("p{}", to_base36(base * 10 + n));
+            if !inner.runs.contains_key(&id) {
+                return id;
+            }
+            n += 1;
+        }
+    }
+
+    async fn status(&self, id: &str, arguments: &Map<String, Value>) -> Result<Value, String> {
+        let run = self.known(id)?;
+        let wait = arguments
+            .get("wait")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(MAX_WAIT_SECONDS);
+        let detail = arguments.get("detail").and_then(Value::as_bool).unwrap_or(false);
+        let run = if wait > 0 && !run.state.is_stopped() {
+            self.wait_until_stopped(id, Duration::from_secs(wait))
+                .await
+                .unwrap_or(run)
+        } else {
+            run
+        };
+        Ok(run.to_json(detail, now_millis()))
+    }
+
+    /// Waits until the run is no longer queued or running, or `limit` passes. The run as it is then.
+    pub async fn wait_until_stopped(&self, id: &str, limit: Duration) -> Option<Run> {
+        let mut changes = self.subscribe();
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let run = self.get(id)?;
+            if run.state.is_stopped() {
+                return Some(run);
+            }
+            match tokio::time::timeout_at(deadline, changes.changed()).await {
+                Ok(Ok(())) => continue,
+                _ => return self.get(id),
+            }
+        }
+    }
+
+    fn list(&self, arguments: &Map<String, Value>) -> Value {
+        let limit = arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .clamp(1, 200) as usize;
+        let now = now_millis();
+        let runs: Vec<Value> = self
+            .all()
+            .into_iter()
+            .take(limit)
+            .map(|run| {
+                let mut line = json!({
+                    "id": run.id,
+                    "state": run.state.name(),
+                    "created": run.created_ms,
+                    "line": run.summary(now).lines().next().unwrap_or("").to_string(),
+                });
+                if let Some(label) = &run.label {
+                    line["label"] = json!(label);
+                }
+                line
+            })
+            .collect();
+        json!({ "pipelines": runs })
+    }
+
+    fn cancel(&self, id: &str) -> Result<Value, String> {
+        let run = self.known(id)?;
+        if run.state.is_final() {
+            return Err(format!("Pipeline {id} has already ended ({}).", run.state.name()));
+        }
+        let live = {
+            let inner = self.inner.lock().expect("pipelines lock");
+            inner.live.get(id).map(|live| live.cancel.clone())
+        };
+        match live {
+            Some(cancel) => {
+                let _ = cancel.send(true);
+                self.update(id, |run| {
+                    run.activity = Some("cancelling: stopping the step in flight".into())
+                });
+            }
+            None => {
+                self.update(id, |run| {
+                    run.state = State::Cancelled;
+                    run.ended_ms = Some(now_millis());
+                    run.stop = Some(Stop {
+                        item: String::new(),
+                        step: String::new(),
+                        kind: "cancelled".into(),
+                        message: "Cancelled while it was stopped.".into(),
+                    });
+                });
+            }
+        }
+        Ok(self
+            .get(id)
+            .map(|run| run.to_json(false, now_millis()))
+            .unwrap_or_default())
+    }
+
+    fn pause(&self, id: &str) -> Result<Value, String> {
+        let run = self.known(id)?;
+        let flag = {
+            let inner = self.inner.lock().expect("pipelines lock");
+            inner.live.get(id).map(|live| Arc::clone(&live.pause))
+        };
+        let Some(flag) = flag else {
+            return Err(format!("Pipeline {id} is not running ({}).", run.state.name()));
+        };
+        flag.store(true, Ordering::SeqCst);
+        self.update(id, |run| {
+            run.activity = Some("pausing once the step in flight ends".into());
+        });
+        let mut answer = self
+            .get(id)
+            .map(|run| run.to_json(false, now_millis()))
+            .unwrap_or_default();
+        answer["note"] =
+            json!("It pauses when the step in flight ends; a process or a write is not cut off half way.");
+        Ok(answer)
+    }
+
+    fn resume(self: &Arc<Self>, id: &str, arguments: &Map<String, Value>) -> Result<Value, String> {
+        let run = self.known(id)?;
+        if !matches!(run.state, State::Paused | State::Failed | State::Interrupted) {
+            return Err(format!(
+                "Pipeline {id} is {}; only a paused, failed or interrupted one resumes.",
+                run.state.name()
+            ));
+        }
+        let spec = spec::parse(&run.spec)?;
+        let rerun = arguments.get("rerun").and_then(Value::as_bool).unwrap_or(false);
+        let skip = arguments.get("skip").and_then(Value::as_bool).unwrap_or(false);
+        if rerun && skip {
+            return Err("Say rerun or skip, not both.".into());
+        }
+        let from = arguments
+            .get("from")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|from| !from.is_empty());
+        let all_steps = spec::walk(&spec.steps);
+        // What was in flight when it stopped and needs a decision.
+        let mut undecided = Vec::new();
+        for item in &run.items {
+            for record in &item.steps {
+                if record.status != Status::Interrupted {
+                    continue;
+                }
+                let Some(step) = all_steps.iter().find(|step| step.id == record.id) else {
+                    continue;
+                };
+                if !safe_to_rerun(step, record) {
+                    undecided.push(where_(&item.key, &record.id));
+                }
+            }
+        }
+        if !undecided.is_empty() && !rerun && !skip && from.is_none() {
+            return Err(format!(
+                "These were running when the orchestrator stopped, so whether they took effect is unknown: {}. \
+                 Check the world, then resume with rerun: true to run them again, or skip: true to count them \
+                 done.",
+                undecided.join(", ")
+            ));
+        }
+        let order: Vec<String> = all_steps.iter().map(|step| step.id.clone()).collect();
+        let mut problem = None;
+        self.update(id, |run| {
+            if let Some(from) = from {
+                let (item_key, step_id) = match from.split_once('/') {
+                    Some((item, step)) => (Some(item.trim().to_string()), step.trim().to_string()),
+                    None => (None, from.to_string()),
+                };
+                let item_index = match &item_key {
+                    Some(key) => run.items.iter().position(|item| &item.key == key),
+                    None => run
+                        .stop
+                        .as_ref()
+                        .and_then(|stop| run.items.iter().position(|item| item.key == stop.item))
+                        .or_else(|| run.items.iter().position(|item| item.status != Status::Ok)),
+                };
+                let Some(item_index) = item_index else {
+                    problem = Some(format!(
+                        "'from': there is no item '{}'.",
+                        item_key.unwrap_or_default()
+                    ));
+                    return;
+                };
+                let Some(position) = order.iter().position(|id| *id == step_id) else {
+                    problem = Some(format!(
+                        "'from': there is no step '{step_id}'. Steps: {}.",
+                        order.join(", ")
+                    ));
+                    return;
+                };
+                let item = &mut run.items[item_index];
+                for later in &order[position..] {
+                    if let Some(record) = item.steps.iter_mut().find(|record| &record.id == later) {
+                        record.status = Status::Pending;
+                    }
+                }
+                // A player block around a reset step runs again too, to take the lease.
+                for step in &all_steps {
+                    if let Kind::Player { steps, .. } = &step.kind
+                        && spec::walk(steps)
+                            .iter()
+                            .any(|inner| order[position..].contains(&inner.id))
+                        && let Some(record) = item.steps.iter_mut().find(|record| record.id == step.id)
+                    {
+                        record.status = Status::Pending;
+                    }
+                }
+                item.status = Status::Pending;
+            }
+            for item in &mut run.items {
+                for record in &mut item.steps {
+                    match record.status {
+                        Status::Interrupted if skip => {
+                            record.status = Status::Ok;
+                            record.line =
+                                "counted done by resume (was in flight when the orchestrator stopped)".into();
+                        }
+                        Status::Interrupted | Status::Failed | Status::Running => {
+                            record.status = Status::Pending
+                        }
+                        _ => {}
+                    }
+                }
+                if matches!(
+                    item.status,
+                    Status::Failed | Status::Interrupted | Status::Running
+                ) {
+                    item.status = Status::Pending;
+                }
+            }
+            run.state = State::Queued;
+            run.stop = None;
+            run.ended_ms = None;
+            run.activity = Some("resumed".into());
+        });
+        if let Some(problem) = problem {
+            return Err(problem);
+        }
+        self.start(id);
+        Ok(self
+            .get(id)
+            .map(|run| run.to_json(false, now_millis()))
+            .unwrap_or_default())
+    }
+
+    // ------------------------------------------------------------------
+    // Checking before running
+    // ------------------------------------------------------------------
+
+    async fn check(&self, spec: &Spec, router: &Router) -> Check {
+        let mut check = Check::default();
+        let aggregate = router.tool_catalogue().await;
+        let definitions: HashMap<String, &Value> = aggregate
+            .tools
+            .iter()
+            .filter_map(|tool| Some((tool.get("name")?.as_str()?.to_string(), tool)))
+            .collect();
+        let roots = self.trusted_roots();
+        let items: Vec<Value> = match &spec.foreach {
+            Some(foreach) => foreach.items.clone(),
+            None => vec![Value::Null],
+        };
+        let all_steps = spec::walk(&spec.steps);
+        let step_ids: Vec<&str> = all_steps.iter().map(|step| step.id.as_str()).collect();
+        for (index, item) in items.iter().enumerate() {
+            let key = item_key(item);
+            let mut scope = match base_scope(spec, "pDRY", "", index, item) {
+                Ok(scope) => scope,
+                Err(problem) => {
+                    check.problems.push(problem);
+                    continue;
+                }
+            };
+            let cwd = match resolve_cwd(spec, &scope, None) {
+                Ok(cwd) => cwd,
+                Err(problem) => {
+                    check.problems.push(problem);
+                    continue;
+                }
+            };
+            if let Err(problem) = load_with(spec, &mut scope, cwd.as_deref()) {
+                check.problems.push(where_note(&key, &problem));
+                continue;
+            }
+            let mut plan_steps = Vec::new();
+            for step in &all_steps {
+                let problems_before = check.problems.len();
+                // Placeholders naming later results are checked by name only: there is nothing to
+                // read yet.
+                for text in strings_of(step) {
+                    for placeholder in template::placeholders(&text) {
+                        let root = placeholder.split('.').next().unwrap_or("");
+                        if root == "steps" {
+                            let named = placeholder.split('.').nth(1).unwrap_or("");
+                            if !step_ids.contains(&named) {
+                                check.problems.push(where_note(
+                                    &key,
+                                    &format!(
+                                        "step '{}': '${{{placeholder}}}' names no step. Steps: {}.",
+                                        step.id,
+                                        step_ids.join(", ")
+                                    ),
+                                ));
+                            }
+                        } else if root == "lease" {
+                            if !in_player_block(&spec.steps, &step.id) {
+                                check.problems.push(where_note(
+                                    &key,
+                                    &format!(
+                                        "step '{}': '${{{placeholder}}}' is only set inside a player block.",
+                                        step.id
+                                    ),
+                                ));
+                            }
+                        } else if let Err(problem) = scope.lookup(&placeholder) {
+                            check
+                                .problems
+                                .push(where_note(&key, &format!("step '{}': {problem}", step.id)));
+                        }
+                    }
+                }
+                let mut planned = json!({"id": step.id, "kind": step.kind.name()});
+                match &step.kind {
+                    Kind::Tool {
+                        tool, args, instance, ..
+                    } => {
+                        planned["tool"] = json!(tool);
+                        let instance = instance.clone().or_else(|| spec.instance.clone());
+                        planned["instance"] = json!(instance);
+                        match definitions.get(tool.as_str()) {
+                            None => check.problems.push(format!(
+                                "step '{}': no connected game offers '{tool}'{}.",
+                                step.id,
+                                router
+                                    .closest_tool(tool)
+                                    .map(|close| format!("; did you mean '{close}'?"))
+                                    .unwrap_or_default()
+                            )),
+                            Some(definition) => {
+                                if index == 0
+                                    && let Some(unknown) = unknown_arguments(definition, args)
+                                {
+                                    check.problems.push(format!("step '{}': {unknown}", step.id));
+                                }
+                            }
+                        }
+                        if index == 0
+                            && let Some(problem) = router.would_gate(tool, instance.as_deref())
+                        {
+                            check.problems.push(format!("step '{}': {problem}", step.id));
+                        }
+                    }
+                    Kind::Job { kind, ops_file, .. } => {
+                        planned["job"] = json!(kind);
+                        if !definitions.contains_key("server_job_submit") {
+                            check.problems.push(format!(
+                                "step '{}': no connected game offers server_job_submit.",
+                                step.id
+                            ));
+                        }
+                        if let Some(file) = ops_file {
+                            match template::expand_text(file, &scope) {
+                                Ok(file) => {
+                                    let path = resolve_path(cwd.as_deref(), &file);
+                                    if !path.is_file() {
+                                        check.problems.push(where_note(
+                                            &key,
+                                            &format!(
+                                                "step '{}': the ops file {} does not exist.",
+                                                step.id,
+                                                path.display()
+                                            ),
+                                        ));
+                                    } else {
+                                        planned["opsFile"] = json!(path.display().to_string());
+                                    }
+                                }
+                                Err(problem) if problem.contains("steps.") => {}
+                                Err(problem) => check.problems.push(where_note(&key, &problem)),
+                            }
+                        }
+                    }
+                    Kind::Run {
+                        argv, cwd: step_cwd, ..
+                    } => {
+                        let expanded: Vec<String> = argv
+                            .iter()
+                            .map(|part| template::expand_text(part, &scope).unwrap_or_else(|_| part.clone()))
+                            .collect();
+                        planned["run"] = json!(expanded);
+                        match resolve_cwd(spec, &scope, step_cwd.as_deref()) {
+                            Ok(Some(directory)) => {
+                                planned["cwd"] = json!(directory.display().to_string());
+                                if !directory.is_dir() {
+                                    check.problems.push(where_note(
+                                        &key,
+                                        &format!("step '{}': the folder {} does not exist.", step.id, directory.display()),
+                                    ));
+                                }
+                                if let Err(problem) = trusted(&roots, &directory, &expanded) {
+                                    check.problems.push(format!("step '{}': {problem}", step.id));
+                                }
+                            }
+                            Ok(None) => check.problems.push(format!(
+                                "step '{}': a run step needs a folder to run in: give 'cwd' on the pipeline or \
+                                 the step.",
+                                step.id
+                            )),
+                            Err(problem) => check.problems.push(where_note(&key, &problem)),
+                        }
+                    }
+                    Kind::Player { player, instance, .. } => {
+                        planned["player"] = json!(player);
+                        if !definitions.contains_key("server_player_lease") {
+                            check.problems.push(format!(
+                                "step '{}': no connected game offers server_player_lease, which a player block \
+                                 needs.",
+                                step.id
+                            ));
+                        }
+                        if instance.is_none() && spec.instance.is_none() {
+                            check.warnings.push(format!(
+                                "step '{}': the lease goes to the focused instance; name the server with \
+                                 'player.instance' or the pipeline's 'instance' so focus cannot move it.",
+                                step.id
+                            ));
+                        }
+                    }
+                    Kind::Sleep { .. } | Kind::Note { .. } => {}
+                }
+                if check.problems.len() > problems_before + 20 {
+                    break;
+                }
+                if index == 0 {
+                    plan_steps.push(planned);
+                }
+            }
+            if index == 0 {
+                check.plan.push(json!({"item": key, "steps": plan_steps}));
+            } else if index < 3 {
+                check.plan.push(json!({"item": key}));
+            }
+            if check.problems.len() > 40 {
+                check.problems.push("... and more; fix these first.".into());
+                break;
+            }
+        }
+        if items.len() > 3 {
+            check.plan.push(json!({"more": items.len() - 3}));
+        }
+        check
+    }
+
+    fn trusted_roots(&self) -> crate::trust::TrustedRoots {
+        self.state_directory
+            .as_ref()
+            .map(|directory| crate::trust::trusted_roots_path(directory))
+            .and_then(|path| crate::trust::TrustedRoots::load(&path).ok())
+            .unwrap_or_default()
+    }
+
+    // ------------------------------------------------------------------
+    // Running
+    // ------------------------------------------------------------------
+
+    fn start(self: &Arc<Self>, id: &str) {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let pause = Arc::new(AtomicBool::new(false));
+        self.inner.lock().expect("pipelines lock").live.insert(
+            id.to_string(),
+            Live {
+                cancel: cancel_tx,
+                pause: Arc::clone(&pause),
+            },
+        );
+        let pipelines = Arc::clone(self);
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let permit = tokio::select! {
+                permit = Arc::clone(&pipelines.slots).acquire_owned() => permit.ok(),
+                _ = wait_cancel(cancel_rx.clone()) => None,
+            };
+            let outcome = match permit {
+                Some(_permit) => pipelines.execute(&id, cancel_rx, pause).await,
+                None => Err(Halt::Cancelled),
+            };
+            pipelines.finish(&id, outcome);
+        });
+    }
+
+    fn finish(&self, id: &str, outcome: Result<(), Halt>) {
+        self.inner.lock().expect("pipelines lock").live.remove(id);
+        let run = self.update(id, |run| {
+            run.activity = None;
+            match outcome {
+                Ok(()) => {
+                    let failed = run.items.iter().any(|item| item.status == Status::Failed);
+                    if failed {
+                        // onItemFail: next — the batch ran to its end with failures on the way.
+                        run.state = State::Failed;
+                        let first = run.items.iter().find(|item| item.status == Status::Failed);
+                        let step = first
+                            .and_then(|item| item.steps.iter().find(|step| step.status == Status::Failed && !step.optional))
+                            .map(|step| (step.id.clone(), step.line.clone()))
+                            .unwrap_or_default();
+                        run.stop = Some(Stop {
+                            item: first.map(|item| item.key.clone()).unwrap_or_default(),
+                            step: step.0,
+                            kind: "gate".into(),
+                            message: format!(
+                                "{} item(s) failed and were passed over (onItemFail: next). First: {}",
+                                run.items.iter().filter(|item| item.status == Status::Failed).count(),
+                                step.1
+                            ),
+                        });
+                    } else {
+                        run.state = State::Done;
+                        run.stop = None;
+                    }
+                    run.ended_ms = Some(now_millis());
+                }
+                Err(Halt::Failed { step, kind, message }) => {
+                    run.state = State::Failed;
+                    run.ended_ms = Some(now_millis());
+                    let item = current_item(run);
+                    run.stop = Some(Stop { item, step, kind: kind.into(), message });
+                }
+                Err(Halt::Pause { step, kind, message }) => {
+                    run.state = State::Paused;
+                    let item = current_item(run);
+                    run.stop = Some(Stop { item, step, kind: kind.into(), message });
+                }
+                Err(Halt::Cancelled) => {
+                    run.state = State::Cancelled;
+                    run.ended_ms = Some(now_millis());
+                    let item = current_item(run);
+                    let step = run.position().map(|at| at.rsplit(" / ").next().unwrap_or("").to_string()).unwrap_or_default();
+                    for record in run.items.iter_mut().flat_map(|item| item.steps.iter_mut()) {
+                        if record.status == Status::Running {
+                            record.status = Status::Failed;
+                            record.line = "cancelled while it ran; what it did before stays".into();
+                        }
+                    }
+                    for item in &mut run.items {
+                        if item.status == Status::Running {
+                            item.status = Status::Failed;
+                        }
+                    }
+                    run.stop = Some(Stop {
+                        item,
+                        step,
+                        kind: "cancelled".into(),
+                        message: "Cancelled. The step in flight was stopped and every process it started was ended."
+                            .into(),
+                    });
+                }
+            }
+        });
+        if let Some(run) = run {
+            self.announce(&run, true);
+            self.mirror_end(&run);
+        }
+    }
+
+    async fn execute(
+        self: &Arc<Self>,
+        id: &str,
+        cancel: watch::Receiver<bool>,
+        pause: Arc<AtomicBool>,
+    ) -> Result<(), Halt> {
+        let Some(run) = self.get(id) else {
+            return Err(Halt::Cancelled);
+        };
+        let spec = spec::parse(&run.spec).map_err(|message| Halt::Failed {
+            step: String::new(),
+            kind: "error",
+            message,
+        })?;
+        let Some(router) = self.router() else {
+            return Err(Halt::Pause {
+                step: String::new(),
+                kind: "error",
+                message: "The orchestrator was shutting down.".into(),
+            });
+        };
+        let caller = Arc::new(Caller::new());
+        caller.observe(&json!({
+            "method": "initialize",
+            "params": {"clientInfo": {"name": format!("{CLIENT_NAME} {id}")}},
+        }));
+        self.update(id, |run| {
+            run.state = State::Running;
+            if run.started_ms.is_none() {
+                run.started_ms = Some(now_millis());
+            }
+            run.activity = None;
+        });
+        if let Some(run) = self.get(id) {
+            self.announce(&run, true);
+        }
+        let exec = Exec {
+            pipelines: Arc::clone(self),
+            router,
+            id: id.to_string(),
+            spec,
+            caller,
+            cancel,
+            pause,
+            directory: self.run_directory(id),
+        };
+        exec.run_items().await
+    }
+
+    /// Tells attached clients and the event log about a change worth hearing about.
+    fn announce(&self, run: &Run, log: bool) {
+        let Some(router) = self.router() else {
+            return;
+        };
+        let now = now_millis();
+        let first = run.summary(now).lines().next().unwrap_or("").to_string();
+        router.notify_clients(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+                "level": if run.state == State::Failed { "warning" } else { "info" },
+                "logger": "mcmcp.pipeline",
+                "data": {"message": first, "pipeline": run.to_json(false, now)},
+            },
+        }));
+        if log {
+            router.events().record(Event::new(
+                Actor::System,
+                match run.state {
+                    State::Failed => Level::Warn,
+                    _ => Level::Info,
+                },
+                None,
+                EventKind::Note { message: first },
+            ));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // The task list a person watches
+    // ------------------------------------------------------------------
+
+    fn create_task_list(&self, id: &str, spec: &Spec, router: &Router) {
+        let titles: Vec<String> = match &spec.foreach {
+            Some(foreach) => foreach.items.iter().map(item_key).collect(),
+            None => spec.steps.iter().map(|step| step.id.clone()).collect(),
+        };
+        if titles.len() > crate::tasks::MAX_TASKS {
+            return;
+        }
+        let instances: Vec<String> = spec::walk(&spec.steps)
+            .iter()
+            .filter_map(|step| match &step.kind {
+                Kind::Tool { instance, .. } | Kind::Job { instance, .. } | Kind::Player { instance, .. } => {
+                    instance.clone()
+                }
+                _ => None,
+            })
+            .chain(spec.instance.clone())
+            .filter(|instance| !instance.contains("${"))
+            .fold(Vec::new(), |mut all, instance| {
+                if !all.contains(&instance) {
+                    all.push(instance);
+                }
+                all
+            });
+        let title = format!(
+            "Pipeline {id}{}",
+            spec.label
+                .as_deref()
+                .map(|label| format!(": {label}"))
+                .unwrap_or_default()
+        );
+        let title: String = title.chars().take(crate::tasks::MAX_TITLE_CHARS).collect();
+        let titles: Vec<String> = titles
+            .into_iter()
+            .map(|title| {
+                let title = if title.trim().is_empty() {
+                    "item".to_string()
+                } else {
+                    title
+                };
+                title.chars().take(crate::tasks::MAX_TITLE_CHARS).collect()
+            })
+            .collect();
+        match router
+            .tasks()
+            .create(&title, &titles, &instances, Authority::Model)
+        {
+            Ok(list) => {
+                self.update(id, |run| run.task_list = Some(list.id));
+            }
+            Err(error) => debug!(%error, "no task list for a pipeline"),
+        }
+    }
+
+    /// Marks a task (an item, or a step of a pipeline with no foreach) as it changes.
+    fn mirror(&self, run_id: &str, task_index: usize, status: crate::tasks::Status, note: Option<String>) {
+        let (Some(router), Some(list)) = (self.router(), self.get(run_id).and_then(|run| run.task_list))
+        else {
+            return;
+        };
+        let update = crate::tasks::TaskUpdate {
+            task: (task_index + 1).to_string(),
+            status: Some(status),
+            note: note.map(|note| record::first_chars(&note, crate::tasks::MAX_NOTE_CHARS)),
+            title: None,
+        };
+        if let Err(error) = router.tasks().update(&list, &[update], Authority::Model) {
+            debug!(%error, "could not mirror a pipeline into its task list");
+        }
+    }
+
+    fn mirror_end(&self, run: &Run) {
+        if run.task_list.is_none() {
+            return;
+        }
+        if let Some(stop) = &run.stop
+            && run.state != State::Done
+        {
+            let index = if run.items.len() > 1 || !run.items[0].key.is_empty() {
+                run.items.iter().position(|item| item.key == stop.item)
+            } else {
+                let spec = spec::parse(&run.spec).ok();
+                spec.and_then(|spec| {
+                    spec.steps.iter().position(|step| {
+                        stop.step == step.id || stop.step.starts_with(&format!("{}.", step.id))
+                    })
+                })
+            };
+            if let Some(index) = index {
+                self.mirror(
+                    &run.id,
+                    index,
+                    crate::tasks::Status::Blocked,
+                    Some(format!("{}: {}", run.state.name(), stop.message)),
+                );
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Check {
+    problems: Vec<String>,
+    warnings: Vec<String>,
+    plan: Vec<Value>,
+}
+
+/// One run being executed: what every step needs to hand.
+struct Exec {
+    pipelines: Arc<Pipelines>,
+    router: Arc<Router>,
+    id: String,
+    spec: Spec,
+    caller: Arc<Caller>,
+    cancel: watch::Receiver<bool>,
+    pause: Arc<AtomicBool>,
+    directory: PathBuf,
+}
+
+/// The item being run and what its steps can see.
+struct ItemCtx {
+    index: usize,
+    key: String,
+    scope: Scope,
+    cwd: Option<PathBuf>,
+    lease: Option<LeaseCtx>,
+}
+
+#[derive(Clone)]
+struct LeaseCtx {
+    player: String,
+    instance: Option<String>,
+    token: String,
+    lost: Arc<AtomicBool>,
+}
+
+/// What one attempt of a step came to.
+struct Attempt {
+    passed: bool,
+    line: String,
+    result: Value,
+    files: Vec<String>,
+    log: Option<String>,
+    /// Output a `retryOn` can match: a process's output, a tool's text.
+    output: String,
+}
+
+impl Attempt {
+    fn failed(line: impl Into<String>) -> Self {
+        Self {
+            passed: false,
+            line: line.into(),
+            result: Value::Null,
+            files: Vec::new(),
+            log: None,
+            output: String::new(),
+        }
+    }
+}
+
+/// A tool's answer, taken apart.
+struct Called {
+    is_error: bool,
+    text: String,
+    structured: Option<Value>,
+}
+
+impl Called {
+    /// The structured result, else the JSON the text holds, else the text itself.
+    fn value(&self) -> Value {
+        if let Some(structured) = &self.structured {
+            return structured.clone();
+        }
+        let body = strip_banner(&self.text);
+        serde_json::from_str::<Value>(body)
+            .ok()
+            .filter(|value| value.is_object())
+            .unwrap_or_else(|| json!({"text": body}))
+    }
+}
+
+type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+impl Exec {
+    fn cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
+    fn activity(&self, text: impl Into<String>) {
+        let text = text.into();
+        self.pipelines.update(&self.id, |run| run.activity = Some(text));
+    }
+
+    async fn run_items(&self) -> Result<(), Halt> {
+        let items: Vec<Value> = match &self.spec.foreach {
+            Some(foreach) => foreach.items.clone(),
+            None => vec![Value::Null],
+        };
+        let keyed = self.spec.foreach.is_some();
+        for (index, item) in items.iter().enumerate() {
+            let status = self.pipelines.get(&self.id).map(|run| run.items[index].status);
+            if matches!(status, Some(Status::Ok | Status::Skipped)) {
+                continue;
+            }
+            if status == Some(Status::Failed) && self.spec.on_item_fail == OnItemFail::Next {
+                continue;
+            }
+            let key = item_key(item);
+            let mut scope = base_scope(
+                &self.spec,
+                &self.id,
+                &self.directory.display().to_string(),
+                index,
+                item,
+            )
+            .map_err(|message| Halt::Failed {
+                step: String::new(),
+                kind: "error",
+                message,
+            })?;
+            let cwd = resolve_cwd(&self.spec, &scope, None).map_err(|message| Halt::Failed {
+                step: String::new(),
+                kind: "error",
+                message,
+            })?;
+            if let Err(message) = load_with(&self.spec, &mut scope, cwd.as_deref()) {
+                self.set_item(index, Status::Failed);
+                let halt = Halt::Failed {
+                    step: "foreach.with".into(),
+                    kind: "error",
+                    message,
+                };
+                if self.spec.on_item_fail == OnItemFail::Next {
+                    self.item_failed(index, keyed, &halt);
+                    continue;
+                }
+                return Err(halt);
+            }
+            // Earlier results of this item, for a resumed run whose done steps are skipped.
+            if let Some(run) = self.pipelines.get(&self.id) {
+                for record in &run.items[index].steps {
+                    if matches!(record.status, Status::Ok | Status::Failed | Status::Skipped) {
+                        scope.set_in("steps", &record.id, step_scope(record));
+                    }
+                }
+            }
+            self.set_item(index, Status::Running);
+            if keyed {
+                self.pipelines
+                    .mirror(&self.id, index, crate::tasks::Status::Doing, None);
+            }
+            let mut ctx = ItemCtx {
+                index,
+                key: key.clone(),
+                scope,
+                cwd,
+                lease: None,
+            };
+            match self.run_steps(&self.spec.steps, &mut ctx, true).await {
+                Ok(()) => {
+                    self.set_item(index, Status::Ok);
+                    if keyed {
+                        self.pipelines
+                            .mirror(&self.id, index, crate::tasks::Status::Done, None);
+                    }
+                }
+                Err(Halt::Failed { step, kind, message }) => {
+                    self.set_item(index, Status::Failed);
+                    let halt = Halt::Failed { step, kind, message };
+                    if self.spec.on_item_fail == OnItemFail::Next {
+                        self.item_failed(index, keyed, &halt);
+                        continue;
+                    }
+                    return Err(halt);
+                }
+                Err(Halt::Pause { step, kind, message }) => {
+                    // Back to pending: resume runs this item again from the step that paused.
+                    self.set_item(index, Status::Pending);
+                    return Err(Halt::Pause { step, kind, message });
+                }
+                Err(Halt::Cancelled) => return Err(Halt::Cancelled),
+            }
+        }
+        Ok(())
+    }
+
+    fn item_failed(&self, index: usize, keyed: bool, halt: &Halt) {
+        if let Halt::Failed { step, message, .. } = halt {
+            if keyed {
+                self.pipelines.mirror(
+                    &self.id,
+                    index,
+                    crate::tasks::Status::Blocked,
+                    Some(format!("{step}: {message}")),
+                );
+            }
+            if let Some(run) = self.pipelines.get(&self.id) {
+                self.pipelines.announce(&run, false);
+            }
+        }
+    }
+
+    fn set_item(&self, index: usize, status: Status) {
+        self.pipelines.update(&self.id, |run| {
+            if let Some(item) = run.items.get_mut(index) {
+                item.status = status;
+            }
+        });
+    }
+
+    fn record(&self, ctx: &ItemCtx, id: &str, change: impl FnOnce(&mut record::StepRecord)) {
+        let index = ctx.index;
+        self.pipelines.update(&self.id, |run| {
+            if let Some(item) = run.items.get_mut(index) {
+                change(item.step_mut(id));
+            }
+        });
+    }
+
+    fn record_of(&self, ctx: &ItemCtx, id: &str) -> Option<record::StepRecord> {
+        self.pipelines
+            .get(&self.id)?
+            .items
+            .get(ctx.index)?
+            .step(id)
+            .cloned()
+    }
+
+    fn run_steps<'a>(
+        &'a self,
+        steps: &'a [Step],
+        ctx: &'a mut ItemCtx,
+        top: bool,
+    ) -> Boxed<'a, Result<(), Halt>> {
+        Box::pin(async move {
+            for (position, step) in steps.iter().enumerate() {
+                if self.cancelled() {
+                    return Err(Halt::Cancelled);
+                }
+                if self.pause.swap(false, Ordering::SeqCst) {
+                    return Err(Halt::Pause {
+                        step: step.id.clone(),
+                        kind: "owner",
+                        message: format!("Paused by request before '{}'. Resume to go on.", step.id),
+                    });
+                }
+                if let Some(record) = self.record_of(ctx, &step.id)
+                    && matches!(record.status, Status::Ok | Status::Skipped)
+                {
+                    continue;
+                }
+                if let Some(lease) = &ctx.lease
+                    && lease.lost.load(Ordering::SeqCst)
+                {
+                    return Err(Halt::Pause {
+                        step: step.id.clone(),
+                        kind: "lease",
+                        message: format!(
+                            "The lease on {} was lost (it ran out or was taken over), so '{}' did not run as \
+                             that player. Resume to take the lease again and go on.",
+                            lease.player, step.id
+                        ),
+                    });
+                }
+                if !self.condition_holds(step, ctx) {
+                    self.record(ctx, &step.id, |record| {
+                        record.status = Status::Skipped;
+                        record.line = "skipped: its condition did not hold".into();
+                    });
+                    continue;
+                }
+                let single = top && self.spec.foreach.is_none();
+                if single {
+                    self.pipelines
+                        .mirror(&self.id, position, crate::tasks::Status::Doing, None);
+                }
+                self.run_step(step, ctx).await?;
+                if single {
+                    self.pipelines
+                        .mirror(&self.id, position, crate::tasks::Status::Done, None);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn condition_holds(&self, step: &Step, ctx: &ItemCtx) -> bool {
+        let truthy = |text: &str| -> bool {
+            match template::expand_str(text, &ctx.scope) {
+                Ok(Value::Bool(value)) => value,
+                Ok(Value::Null) => false,
+                Ok(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
+                Ok(Value::String(text)) => !text.is_empty() && text != "false" && text != "0",
+                Ok(Value::Array(items)) => !items.is_empty(),
+                Ok(Value::Object(map)) => !map.is_empty(),
+                Err(_) => false,
+            }
+        };
+        if let Some(when) = &step.when
+            && !truthy(when)
+        {
+            return false;
+        }
+        if let Some(unless) = &step.unless
+            && truthy(unless)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// One step, with its attempts, repairs and retries; recorded as it goes.
+    fn run_step<'a>(&'a self, step: &'a Step, ctx: &'a mut ItemCtx) -> Boxed<'a, Result<(), Halt>> {
+        Box::pin(async move {
+            if let Kind::Player { .. } = step.kind {
+                return self.run_player(step, ctx).await;
+            }
+            let previous_attempts = self
+                .record_of(ctx, &step.id)
+                .map(|record| record.attempts)
+                .unwrap_or(0);
+            let mut attempt_number = 0u32;
+            loop {
+                attempt_number += 1;
+                self.record(ctx, &step.id, |record| {
+                    record.status = Status::Running;
+                    record.attempts = previous_attempts + attempt_number;
+                    record.started_ms = Some(now_millis());
+                    record.ended_ms = None;
+                    record.optional = step.optional;
+                });
+                self.activity(format!(
+                    "{}{}{}",
+                    if ctx.key.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} / ", ctx.key)
+                    },
+                    step.id,
+                    if attempt_number > 1 {
+                        format!(" (attempt {attempt_number})")
+                    } else {
+                        String::new()
+                    }
+                ));
+                let attempt = self.attempt_with_retries(step, ctx).await?;
+                let passed = attempt.passed;
+                let line = attempt.line.clone();
+                self.record(ctx, &step.id, |record| {
+                    record.status = if passed { Status::Ok } else { Status::Failed };
+                    record.ended_ms = Some(now_millis());
+                    record.line = attempt.line.clone();
+                    record.result = keep_small(attempt.result.clone());
+                    if !attempt.files.is_empty() {
+                        record.files = attempt.files.clone();
+                    }
+                    if attempt.log.is_some() {
+                        record.log = attempt.log.clone();
+                    }
+                });
+                if let Some(record) = self.record_of(ctx, &step.id) {
+                    ctx.scope.set_in("steps", &step.id, step_scope(&record));
+                }
+                if passed {
+                    return Ok(());
+                }
+                if attempt_number < step.attempts {
+                    if !step.repair.is_empty() {
+                        self.activity(format!("{} failed ({line}); repairing", step.id));
+                        self.run_steps(&step.repair, ctx, false).await?;
+                    }
+                    continue;
+                }
+                if step.optional {
+                    return Ok(());
+                }
+                return Err(Halt::Failed {
+                    step: step.id.clone(),
+                    kind: "gate",
+                    message: if step.attempts > 1 {
+                        format!("{line} (after {} attempts)", step.attempts)
+                    } else {
+                        line
+                    },
+                });
+            }
+        })
+    }
+
+    /// One attempt, retried while its output matches `retryOn` (passing trouble, not a failure).
+    async fn attempt_with_retries(&self, step: &Step, ctx: &mut ItemCtx) -> Result<Attempt, Halt> {
+        let mut retries = 0u32;
+        loop {
+            let attempt = match tokio::time::timeout(
+                Duration::from_secs(step.timeout_seconds),
+                self.attempt(step, ctx),
+            )
+            .await
+            {
+                Ok(attempt) => attempt?,
+                Err(_) => Attempt::failed(format!(
+                    "did not finish within timeoutSeconds ({} s); it was stopped",
+                    step.timeout_seconds
+                )),
+            };
+            if attempt.passed || step.retry_on.is_empty() || retries >= step.retry_max {
+                return Ok(attempt);
+            }
+            let haystack = format!("{}\n{}", attempt.output, attempt.line);
+            let Some(matched) = step
+                .retry_on
+                .iter()
+                .find(|pattern| expect::text_matches(pattern, &haystack))
+            else {
+                return Ok(attempt);
+            };
+            retries += 1;
+            self.activity(format!(
+                "{}: '{matched}' — retrying in {} s ({retries} of {})",
+                step.id, step.retry_delay_seconds, step.retry_max
+            ));
+            self.sleep(Duration::from_secs(step.retry_delay_seconds)).await?;
+        }
+    }
+
+    async fn sleep(&self, duration: Duration) -> Result<(), Halt> {
+        let mut cancel = self.cancel.clone();
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => Ok(()),
+            _ = wait_cancel_ref(&mut cancel) => Err(Halt::Cancelled),
+        }
+    }
+
+    async fn attempt(&self, step: &Step, ctx: &mut ItemCtx) -> Result<Attempt, Halt> {
+        let expand = |value: &Value| {
+            template::expand(value, &ctx.scope).map_err(|message| Halt::Failed {
+                step: step.id.clone(),
+                kind: "error",
+                message,
+            })
+        };
+        let expand_text = |text: &str| {
+            template::expand_text(text, &ctx.scope).map_err(|message| Halt::Failed {
+                step: step.id.clone(),
+                kind: "error",
+                message,
+            })
+        };
+        match &step.kind {
+            Kind::Note { text } => {
+                let text = expand_text(text)?;
+                Ok(Attempt {
+                    passed: true,
+                    line: text.clone(),
+                    result: json!({"text": text}),
+                    files: Vec::new(),
+                    log: None,
+                    output: String::new(),
+                })
+            }
+            Kind::Sleep { seconds } => {
+                self.sleep(Duration::from_secs(*seconds)).await?;
+                Ok(Attempt {
+                    passed: true,
+                    line: format!("slept {seconds} s"),
+                    result: Value::Null,
+                    files: Vec::new(),
+                    log: None,
+                    output: String::new(),
+                })
+            }
+            Kind::Tool {
+                tool,
+                args,
+                instance,
+                copy,
+            } => {
+                let mut arguments = match expand(args)? {
+                    Value::Object(map) => map,
+                    _ => Map::new(),
+                };
+                let instance = match instance.as_ref().or(self.spec.instance.as_ref()) {
+                    Some(instance) => Some(expand_text(instance)?),
+                    None => None,
+                };
+                if let Some(lease) = &ctx.lease
+                    && self.router.tool_takes(tool, "leaseToken")
+                    && !arguments.contains_key("leaseToken")
+                {
+                    arguments.insert("leaseToken".into(), json!(lease.token));
+                }
+                let called = self
+                    .call(step, tool, arguments, instance.as_deref(), true)
+                    .await?;
+                let value = called.value();
+                let mut failures = Vec::new();
+                if called.is_error {
+                    failures.push(record::first_chars(strip_banner(&called.text), 400));
+                }
+                failures.extend(gate(&step.expect, &value, &called.text, false));
+                let mut files = Vec::new();
+                if failures.is_empty()
+                    && let Some(copy) = copy
+                {
+                    let target = resolve_path(ctx.cwd.as_deref(), &expand_text(&copy.directory)?);
+                    match images::copy_all(&images::files_in(&value), copy, &target) {
+                        Ok(written) => files = written,
+                        Err(error) => failures.push(format!("copyTo: {error:#}")),
+                    }
+                }
+                let passed = failures.is_empty();
+                Ok(Attempt {
+                    passed,
+                    line: if passed {
+                        tool_line(&value, &called.text, files.len())
+                    } else {
+                        failures.join("; ")
+                    },
+                    result: value,
+                    files,
+                    log: None,
+                    output: called.text,
+                })
+            }
+            Kind::Job {
+                kind,
+                args,
+                instance,
+                ops_file,
+                label,
+            } => {
+                let arguments = match expand(args)? {
+                    Value::Object(map) => map,
+                    _ => Map::new(),
+                };
+                let instance = match instance.as_ref().or(self.spec.instance.as_ref()) {
+                    Some(instance) => Some(expand_text(instance)?),
+                    None => None,
+                };
+                let ops = match ops_file {
+                    Some(file) => {
+                        let path = resolve_path(ctx.cwd.as_deref(), &expand_text(file)?);
+                        Some(read_ops(&path).map_err(|message| Halt::Failed {
+                            step: step.id.clone(),
+                            kind: "error",
+                            message,
+                        })?)
+                    }
+                    None => None,
+                };
+                let label = match label {
+                    Some(label) => expand_text(label)?,
+                    None => format!(
+                        "pipeline {} {}{}",
+                        self.id,
+                        if ctx.key.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} ", ctx.key)
+                        },
+                        step.id
+                    ),
+                };
+                self.run_job(step, ctx, kind, arguments, instance.as_deref(), ops, &label)
+                    .await
+            }
+            Kind::Run { argv, cwd, env } => self.run_process(step, ctx, argv, cwd.as_deref(), env).await,
+            Kind::Player { .. } => unreachable!("player blocks run in run_player"),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Tool calls
+    // ------------------------------------------------------------------
+
+    /// One tool call through the router, as this pipeline. Waits out a busy server and a game that
+    /// is away; pauses the pipeline on an emergency stop.
+    async fn call(
+        &self,
+        step: &Step,
+        tool: &str,
+        arguments: Map<String, Value>,
+        instance: Option<&str>,
+        retry_busy: bool,
+    ) -> Result<Called, Halt> {
+        let started = tokio::time::Instant::now();
+        let mut away_since: Option<tokio::time::Instant> = None;
+        loop {
+            if self.cancelled() {
+                return Err(Halt::Cancelled);
+            }
+            let mut sent = arguments.clone();
+            if let Some(instance) = instance {
+                sent.insert("instance".into(), json!(instance));
+            }
+            let request_id = format!(
+                "pipeline-{}-{}",
+                self.id,
+                self.pipelines.next_request.fetch_add(1, Ordering::Relaxed)
+            );
+            let message = json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": Value::Object(sent)},
+            });
+            let router = Arc::clone(&self.router);
+            let caller = Arc::clone(&self.caller);
+            let handled = tokio::spawn(async move { router.handle_from(Some(&caller), message).await });
+            let mut cancel = self.cancel.clone();
+            let response = tokio::select! {
+                response = handled => response,
+                _ = wait_cancel_ref(&mut cancel) => {
+                    self.router.handle(json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": {"requestId": request_id, "reason": "the pipeline was cancelled"},
+                    })).await;
+                    return Err(Halt::Cancelled);
+                }
+            };
+            let called = match response {
+                Ok(Some(response)) => match response.get("result") {
+                    Some(result) => Called {
+                        is_error: result.get("isError").and_then(Value::as_bool).unwrap_or(false),
+                        text: text_of(result),
+                        structured: result.get("structuredContent").cloned(),
+                    },
+                    None => Called {
+                        is_error: true,
+                        text: response
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("the call failed")
+                            .to_string(),
+                        structured: None,
+                    },
+                },
+                _ => Called {
+                    is_error: true,
+                    text: "the orchestrator did not answer the call".into(),
+                    structured: None,
+                },
+            };
+            if !called.is_error {
+                return Ok(called);
+            }
+            let text = called.text.as_str();
+            let busy = called
+                .structured
+                .as_ref()
+                .and_then(|structured| structured.get("busy"));
+            if called
+                .structured
+                .as_ref()
+                .is_some_and(|structured| structured.get("estop").is_some())
+                || text.contains("emergency-stopped")
+            {
+                return Err(Halt::Pause {
+                    step: step.id.clone(),
+                    kind: "estop",
+                    message: format!(
+                        "MCMCP is emergency-stopped: {}. Once an operator lifts it, resume.",
+                        record::first_chars(strip_banner(text), 300)
+                    ),
+                });
+            }
+            let away = text.contains("There is no connected instance")
+                || text.contains("No Minecraft instance is connected")
+                || text.contains("could not reach that instance")
+                || text.contains("disconnected just now")
+                || text.contains("is not connected")
+                || (text.contains("did not complete that call") && self.router.tool_is_read_only(tool));
+            if away {
+                let since = *away_since.get_or_insert_with(tokio::time::Instant::now);
+                let limit = Duration::from_secs(self.spec.instance_wait_seconds);
+                if since.elapsed() >= limit {
+                    return Err(Halt::Pause {
+                        step: step.id.clone(),
+                        kind: "instance",
+                        message: format!(
+                            "{} for {} s: {}. Start it (or reconnect it), then resume.",
+                            instance
+                                .map(|name| format!("{name} was not reachable"))
+                                .unwrap_or_else(|| "The game was not reachable".into()),
+                            limit.as_secs(),
+                            record::first_chars(strip_banner(text), 200)
+                        ),
+                    });
+                }
+                self.activity(format!(
+                    "{}: waiting for {} to connect",
+                    step.id,
+                    instance.unwrap_or("the game")
+                ));
+                self.sleep(Duration::from_secs(5)).await?;
+                continue;
+            }
+            away_since = None;
+            if retry_busy
+                && let Some(busy) = busy
+                && !busy
+                    .get("effectUnknown")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                && !busy
+                    .get("earlierStepsRan")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                && started.elapsed() < BUSY_PATIENCE
+            {
+                let wait = busy
+                    .get("retryAfterMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5000)
+                    .clamp(1000, 60_000);
+                let reason = busy.get("reason").and_then(Value::as_str).unwrap_or("busy");
+                self.activity(format!(
+                    "{}: server busy ({reason}); retrying in {} s",
+                    step.id,
+                    wait / 1000
+                ));
+                self.sleep(Duration::from_millis(wait)).await?;
+                continue;
+            }
+            return Ok(called);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Server jobs
+    // ------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_job(
+        &self,
+        step: &Step,
+        ctx: &mut ItemCtx,
+        kind: &str,
+        arguments: Map<String, Value>,
+        instance: Option<&str>,
+        ops: Option<Vec<String>>,
+        label: &str,
+    ) -> Result<Attempt, Halt> {
+        // The pieces: one submit per piece of ops small enough for one link frame, else one.
+        let pieces: Vec<Map<String, Value>> = match ops {
+            Some(ops) => chunk_ops(ops)
+                .into_iter()
+                .map(|piece| {
+                    let mut args = arguments.clone();
+                    args.insert("ops".into(), json!(piece));
+                    args
+                })
+                .collect(),
+            None => vec![arguments],
+        };
+        // Jobs this step already started (a resumed or re-attached step), by piece.
+        let earlier: Vec<Value> = self
+            .record_of(ctx, &step.id)
+            .and_then(|record| record.result.get("jobs").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let mut jobs: Vec<Value> = earlier.clone();
+        let mut totals = Map::new();
+        let mut last_status = Value::Null;
+        for (piece_index, args) in pieces.into_iter().enumerate() {
+            let known = jobs
+                .iter()
+                .find(|job| job.get("piece").and_then(Value::as_u64) == Some(piece_index as u64))
+                .cloned();
+            let job_id = match known {
+                Some(job) if job.get("state").and_then(Value::as_str) == Some("done") => {
+                    if let Some(map) = job.get("totals").and_then(Value::as_object) {
+                        add_totals(&mut totals, map);
+                    }
+                    continue;
+                }
+                Some(job) => job.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                None => String::new(),
+            };
+            let job_id = if job_id.is_empty() {
+                let mut submit = Map::new();
+                submit.insert("kind".into(), json!(kind));
+                submit.insert("args".into(), Value::Object(args));
+                submit.insert("label".into(), json!(label));
+                submit.insert("waitForSlot".into(), json!(120));
+                self.activity(format!("{}: submitting job piece {}", step.id, piece_index + 1));
+                let called = self
+                    .call(step, "server_job_submit", submit, instance, true)
+                    .await?;
+                if called.is_error {
+                    return Ok(Attempt::failed(format!(
+                        "the job was not submitted: {}",
+                        record::first_chars(strip_banner(&called.text), 400)
+                    )));
+                }
+                let id = called
+                    .value()
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if id.is_empty() {
+                    return Ok(Attempt::failed(
+                        "server_job_submit returned no job id".to_string(),
+                    ));
+                }
+                jobs.retain(|job| job.get("piece").and_then(Value::as_u64) != Some(piece_index as u64));
+                jobs.push(json!({"piece": piece_index, "id": id, "state": "queued"}));
+                // Kept before waiting, so a restart re-attaches to this job instead of writing twice.
+                let kept = json!({"jobs": jobs.clone()});
+                self.record(ctx, &step.id, |record| record.result = kept);
+                id
+            } else {
+                job_id
+            };
+            // Wait for it.
+            loop {
+                let mut status_args = Map::new();
+                status_args.insert("id".into(), json!(job_id));
+                status_args.insert("wait".into(), json!(60));
+                let called = self
+                    .call(step, "server_job_status", status_args, instance, true)
+                    .await?;
+                if called.is_error {
+                    return Ok(Attempt::failed(format!(
+                        "could not read job {job_id}: {}",
+                        record::first_chars(strip_banner(&called.text), 300)
+                    )));
+                }
+                let status = called.value();
+                let state = status
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                for job in jobs.iter_mut() {
+                    if job.get("id").and_then(Value::as_str) == Some(job_id.as_str()) {
+                        job["state"] = json!(state);
+                        if let Some(totals) = status.get("totals") {
+                            job["totals"] = totals.clone();
+                        }
+                    }
+                }
+                match state.as_str() {
+                    "done" => {
+                        if let Some(map) = status.get("totals").and_then(Value::as_object) {
+                            add_totals(&mut totals, map);
+                        }
+                        last_status = status;
+                        let kept = json!({"jobs": jobs.clone()});
+                        self.record(ctx, &step.id, |record| record.result = kept);
+                        break;
+                    }
+                    "failed" | "cancelled" | "interrupted" => {
+                        let why = status
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("no reason given");
+                        let mut attempt = Attempt::failed(format!(
+                            "job {job_id} {state}: {}",
+                            record::first_chars(why, 400)
+                        ));
+                        attempt.result = json!({"jobs": jobs, "status": status});
+                        return Ok(attempt);
+                    }
+                    "paused" => {
+                        let by: Vec<String> = status
+                            .get("pausedBy")
+                            .and_then(Value::as_array)
+                            .map(|by| by.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                            .unwrap_or_default();
+                        let kept = json!({"jobs": jobs.clone()});
+                        self.record(ctx, &step.id, |record| record.result = kept);
+                        // A job paused by its owner is this pipeline's to resume; one an operator or
+                        // an emergency stop paused waits for them, and so does the pipeline.
+                        if by.iter().all(|by| by == "owner") {
+                            let mut resume = Map::new();
+                            resume.insert("id".into(), json!(job_id));
+                            let _ = self
+                                .call(step, "server_job_resume", resume, instance, true)
+                                .await?;
+                            continue;
+                        }
+                        return Err(Halt::Pause {
+                            step: step.id.clone(),
+                            kind: if by.iter().any(|by| by == "estop") {
+                                "estop"
+                            } else {
+                                "job"
+                            },
+                            message: format!(
+                                "Server job {job_id} is paused by {}. Once it may run again, resume the pipeline; \
+                                 it picks the same job up.",
+                                if by.is_empty() {
+                                    "the server".to_string()
+                                } else {
+                                    by.join(" and ")
+                                }
+                            ),
+                        });
+                    }
+                    _ => {
+                        let percent = status.get("percent").and_then(Value::as_f64).unwrap_or(0.0);
+                        let message = status.get("message").and_then(Value::as_str).unwrap_or("");
+                        self.activity(format!(
+                            "{}: job {job_id} {state} {percent:.0}% {}",
+                            step.id,
+                            record::first_chars(message, 80)
+                        ));
+                    }
+                }
+            }
+        }
+        let mut result = last_status;
+        if !result.is_object() {
+            result = json!({});
+        }
+        result["totals"] = Value::Object(totals.clone());
+        result["jobs"] = json!(jobs);
+        result["state"] = json!("done");
+        let failures = gate(&step.expect, &result, "", false);
+        let passed = failures.is_empty();
+        let mut counts: Vec<String> = totals
+            .iter()
+            .filter(|(_, value)| value.is_number())
+            .take(4)
+            .map(|(key, value)| format!("{key} {value}"))
+            .collect();
+        if jobs.len() > 1 {
+            counts.push(format!("{} jobs", jobs.len()));
+        }
+        Ok(Attempt {
+            passed,
+            line: if passed {
+                counts.join(", ")
+            } else {
+                failures.join("; ")
+            },
+            result,
+            files: Vec::new(),
+            log: None,
+            output: String::new(),
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Local processes
+    // ------------------------------------------------------------------
+
+    async fn run_process(
+        &self,
+        step: &Step,
+        ctx: &mut ItemCtx,
+        argv: &[String],
+        step_cwd: Option<&str>,
+        step_env: &BTreeMap<String, String>,
+    ) -> Result<Attempt, Halt> {
+        let failed = |message: String| Halt::Failed {
+            step: step.id.clone(),
+            kind: "error",
+            message,
+        };
+        let argv: Vec<String> = argv
+            .iter()
+            .map(|part| template::expand_text(part, &ctx.scope))
+            .collect::<Result<_, _>>()
+            .map_err(failed)?;
+        let Some(cwd) = resolve_cwd(&self.spec, &ctx.scope, step_cwd).map_err(failed)? else {
+            return Err(failed("a run step needs a folder to run in: give 'cwd'.".into()));
+        };
+        // Checked again here, not only at submit: a root can be removed while a pipeline waits.
+        trusted(&self.pipelines.trusted_roots(), &cwd, &argv).map_err(|message| Halt::Failed {
+            step: step.id.clone(),
+            kind: "policy",
+            message,
+        })?;
+        let mut env = BTreeMap::new();
+        for (name, value) in self.spec.env.iter().chain(step_env.iter()) {
+            env.insert(
+                name.clone(),
+                template::expand_text(value, &ctx.scope).map_err(failed)?,
+            );
+        }
+        env.insert("MCMCP_PIPELINE_ID".into(), self.id.clone());
+        env.insert("MCMCP_PIPELINE_ITEM".into(), ctx.key.clone());
+        env.insert("MCMCP_PIPELINE_DIR".into(), self.directory.display().to_string());
+        if let Some(lease) = &ctx.lease {
+            env.insert("MCMCP_LEASE_TOKEN".into(), lease.token.clone());
+            env.insert("MCMCP_LEASE_PLAYER".into(), lease.player.clone());
+            if let Some(instance) = &lease.instance {
+                env.insert("MCMCP_LEASE_INSTANCE".into(), instance.clone());
+            }
+        }
+        let attempt_number = self
+            .record_of(ctx, &step.id)
+            .map(|record| record.attempts)
+            .unwrap_or(1);
+        let log = self.directory.join("logs").join(format!(
+            "{}{}-{}.log",
+            if ctx.key.is_empty() {
+                String::new()
+            } else {
+                format!("{}-", safe_file(&ctx.key))
+            },
+            safe_file(&step.id),
+            attempt_number
+        ));
+        let outcome = process::run(
+            &argv,
+            &cwd,
+            &env,
+            &log,
+            Duration::from_secs(step.timeout_seconds),
+            self.cancel.clone(),
+        )
+        .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let mut attempt = Attempt::failed(format!("{error:#}"));
+                attempt.log = Some(log.display().to_string().replace('\\', "/"));
+                return Ok(attempt);
+            }
+        };
+        if outcome.cancelled {
+            return Err(Halt::Cancelled);
+        }
+        let log_text = log.display().to_string().replace('\\', "/");
+        let json_line = expect::last_json_line(&outcome.output);
+        let mut result = json_line.clone().unwrap_or_else(|| json!({}));
+        if let Some(map) = result.as_object_mut() {
+            map.insert("exit".into(), json!(outcome.exit));
+        }
+        let mut failures = Vec::new();
+        if outcome.timed_out {
+            failures.push(format!(
+                "timed out after {} s; it was stopped with everything it started",
+                step.timeout_seconds
+            ));
+        } else {
+            let wanted = step.expect.get("exit").and_then(Value::as_i64).unwrap_or(0);
+            if outcome.exit != Some(wanted as i32) {
+                failures.push(match outcome.exit {
+                    Some(code) => format!("exit {code}, expected {wanted}"),
+                    None => "ended without an exit code".to_string(),
+                });
+            }
+        }
+        for (key, matcher) in &step.expect {
+            match key.as_str() {
+                "exit" => {}
+                "stdout" => failures.extend(expect::check_text("stdout", matcher, &outcome.output, false)),
+                "notStdout" => {
+                    failures.extend(expect::check_text("notStdout", matcher, &outcome.output, true))
+                }
+                "json" => match (&json_line, matcher.as_object()) {
+                    (Some(line), Some(map)) => failures.extend(expect::check(map, line)),
+                    (None, _) => failures.push("expect.json: the script printed no JSON line".into()),
+                    _ => {}
+                },
+                path => {
+                    let mut one = Map::new();
+                    one.insert(path.to_string(), matcher.clone());
+                    failures.extend(expect::check(&one, &result));
+                }
+            }
+        }
+        let last_line = outcome
+            .output
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let passed = failures.is_empty();
+        let line = if passed {
+            record::first_chars(&last_line, 120)
+        } else {
+            let mut text = failures.join("; ");
+            if !last_line.is_empty() {
+                text.push_str(&format!(
+                    " — last output: {}",
+                    record::first_chars(&last_line, 200)
+                ));
+            }
+            text
+        };
+        Ok(Attempt {
+            passed,
+            line,
+            result,
+            files: Vec::new(),
+            log: Some(log_text),
+            output: outcome.output,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Player blocks
+    // ------------------------------------------------------------------
+
+    async fn run_player(&self, step: &Step, ctx: &mut ItemCtx) -> Result<(), Halt> {
+        let Kind::Player {
+            player,
+            instance,
+            slots,
+            wait_minutes,
+            lease_seconds,
+            purpose,
+            steps,
+        } = &step.kind
+        else {
+            return Ok(());
+        };
+        let instance = match instance.as_ref().or(self.spec.instance.as_ref()) {
+            Some(instance) => {
+                Some(
+                    template::expand_text(instance, &ctx.scope).map_err(|message| Halt::Failed {
+                        step: step.id.clone(),
+                        kind: "error",
+                        message,
+                    })?,
+                )
+            }
+            None => None,
+        };
+        let player = template::expand_text(player, &ctx.scope).map_err(|message| Halt::Failed {
+            step: step.id.clone(),
+            kind: "error",
+            message,
+        })?;
+        let purpose = match purpose {
+            Some(purpose) => template::expand_text(purpose, &ctx.scope).unwrap_or_else(|_| purpose.clone()),
+            None => format!(
+                "pipeline {}{}{}",
+                self.id,
+                self.spec
+                    .label
+                    .as_deref()
+                    .map(|label| format!(" ({label})"))
+                    .unwrap_or_default(),
+                if ctx.key.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", ctx.key)
+                }
+            ),
+        };
+        self.record(ctx, &step.id, |record| {
+            record.status = Status::Running;
+            record.started_ms = Some(now_millis());
+            record.attempts += 1;
+        });
+        // Queue for the lease: one acquire per two minutes keeps the place in line.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_minutes * 60);
+        let token = loop {
+            let mut args = Map::new();
+            args.insert("op".into(), json!("acquire"));
+            args.insert("player".into(), json!(player));
+            args.insert("slots".into(), json!(slots));
+            args.insert("leaseSeconds".into(), json!(lease_seconds));
+            args.insert("purpose".into(), json!(purpose));
+            args.insert("waitSeconds".into(), json!(110));
+            let called = self
+                .call(step, "server_player_lease", args, instance.as_deref(), false)
+                .await?;
+            if !called.is_error
+                && let Some(token) = called.value().get("leaseToken").and_then(Value::as_str)
+            {
+                break token.to_string();
+            }
+            let text = strip_banner(&called.text).to_string();
+            let queued = called
+                .structured
+                .as_ref()
+                .and_then(|structured| structured.get("busy"))
+                .is_some();
+            if !queued || tokio::time::Instant::now() >= deadline {
+                self.record(ctx, &step.id, |record| {
+                    record.status = Status::Pending;
+                    record.line = record::first_chars(&text, 300);
+                });
+                return Err(Halt::Pause {
+                    step: step.id.clone(),
+                    kind: "lease",
+                    message: if queued {
+                        format!(
+                            "Waited {wait_minutes} min for {player}'s lease without getting it: {}. Nothing ran \
+                             as {player}. Resume to queue again.",
+                            record::first_chars(&text, 300)
+                        )
+                    } else {
+                        format!(
+                            "Could not lease {player}: {}. Resume once that is fixed.",
+                            record::first_chars(&text, 300)
+                        )
+                    },
+                });
+            }
+            self.activity(format!(
+                "{}: waiting for {player}'s lease — {}",
+                step.id,
+                record::first_chars(&text, 160)
+            ));
+        };
+        let lost = Arc::new(AtomicBool::new(false));
+        let lease = LeaseCtx {
+            player: player.clone(),
+            instance: instance.clone(),
+            token: token.clone(),
+            lost: Arc::clone(&lost),
+        };
+        ctx.scope.set("lease", json!({"token": token, "player": player}));
+        self.activity(format!("{}: holding {player}'s lease", step.id));
+        // Kept alive while the block runs: a long process inside it does not touch the player
+        // through MCMCP, and the lease would run out under it.
+        let keepalive = {
+            let router = Arc::clone(&self.router);
+            let caller = Arc::clone(&self.caller);
+            let lost = Arc::clone(&lost);
+            let player = player.clone();
+            let instance = instance.clone();
+            let every = Duration::from_secs((*lease_seconds / 3).max(10));
+            let slots = slots.clone();
+            let lease_seconds = *lease_seconds;
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(every).await;
+                    let mut args = json!({"op": "acquire", "player": player, "slots": slots,
+                                          "leaseSeconds": lease_seconds, "waitSeconds": 0});
+                    if let Some(instance) = &instance {
+                        args["instance"] = json!(instance);
+                    }
+                    let response = router
+                        .handle_from(
+                            Some(&caller),
+                            json!({"jsonrpc": "2.0", "id": format!("pipeline-keepalive-{}", now_millis()),
+                                   "method": "tools/call",
+                                   "params": {"name": "server_player_lease", "arguments": args}}),
+                        )
+                        .await;
+                    let renewed = response
+                        .as_ref()
+                        .and_then(|response| response.get("result"))
+                        .is_some_and(|result| {
+                            !result.get("isError").and_then(Value::as_bool).unwrap_or(false)
+                                && result
+                                    .pointer("/structuredContent/leased")
+                                    .and_then(Value::as_bool)
+                                    == Some(true)
+                        });
+                    if !renewed {
+                        lost.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            })
+        };
+        let outer = ctx.lease.replace(lease);
+        let outcome = self.run_steps(steps, ctx, false).await;
+        ctx.lease = outer;
+        keepalive.abort();
+        // Released however the block ended, so nothing holds the player after the pipeline stops.
+        let mut release = Map::new();
+        release.insert("op".into(), json!("release"));
+        release.insert("player".into(), json!(player));
+        release.insert("leaseToken".into(), json!(token));
+        let released = match self
+            .call(
+                step,
+                "server_player_lease",
+                release.clone(),
+                instance.as_deref(),
+                true,
+            )
+            .await
+        {
+            Ok(called) => !called.is_error,
+            Err(Halt::Cancelled) => {
+                // A cancel still releases: spawned so the cancel does not wait on it.
+                let router = Arc::clone(&self.router);
+                let caller = Arc::clone(&self.caller);
+                let mut args = Value::Object(release);
+                if let Some(instance) = &instance {
+                    args["instance"] = json!(instance);
+                }
+                tokio::spawn(async move {
+                    router
+                        .handle_from(
+                            Some(&caller),
+                            json!({"jsonrpc": "2.0", "id": format!("pipeline-release-{}", now_millis()),
+                                   "method": "tools/call",
+                                   "params": {"name": "server_player_lease", "arguments": args}}),
+                        )
+                        .await;
+                });
+                true
+            }
+            Err(_) => false,
+        };
+        ctx.scope.set("lease", Value::Null);
+        let status = match &outcome {
+            Ok(()) => Status::Ok,
+            Err(Halt::Pause { .. }) => Status::Pending,
+            Err(_) => Status::Failed,
+        };
+        self.record(ctx, &step.id, |record| {
+            record.status = status;
+            record.ended_ms = Some(now_millis());
+            record.line = format!(
+                "{player} leased{}",
+                if released {
+                    " and released"
+                } else {
+                    "; the release was not confirmed (it runs out by itself)"
+                }
+            );
+        });
+        outcome
+    }
+}
+
+// ----------------------------------------------------------------------
+// Helpers
+// ----------------------------------------------------------------------
+
+/// Marks a run that was in flight when the orchestrator stopped.
+fn interrupt(run: &mut Run) {
+    run.state = State::Interrupted;
+    run.activity = None;
+    let mut at = None;
+    for item in &mut run.items {
+        for record in &mut item.steps {
+            if record.status == Status::Running {
+                record.status = Status::Interrupted;
+                at = Some((item.key.clone(), record.id.clone()));
+            }
+        }
+        if item.status == Status::Running {
+            item.status = Status::Interrupted;
+        }
+    }
+    let (item, step) = at.unwrap_or_default();
+    run.stop = Some(Stop {
+        item,
+        step,
+        kind: "interrupted".into(),
+        message: "The orchestrator stopped while this pipeline ran.".into(),
+    });
+}
+
+/// Whether a step that was in flight can run again without asking.
+fn safe_to_rerun(step: &Step, record: &record::StepRecord) -> bool {
+    if step.idempotent {
+        return true;
+    }
+    match &step.kind {
+        // Re-attaches to the job it started rather than writing twice.
+        Kind::Job { .. } => record
+            .result
+            .get("jobs")
+            .is_some_and(|jobs| jobs.as_array().is_some_and(|jobs| !jobs.is_empty())),
+        Kind::Sleep { .. } | Kind::Note { .. } | Kind::Player { .. } => true,
+        Kind::Tool { tool, .. } => {
+            tool.ends_with("_status")
+                || tool.starts_with("server_get_")
+                || tool == "server_verify"
+                || tool == "server_check_walk"
+                || tool == "server_find_blocks"
+                || tool == "server_count_blocks"
+        }
+        Kind::Run { .. } => false,
+    }
+}
+
+fn current_item(run: &Run) -> String {
+    run.items
+        .iter()
+        .find(|item| {
+            matches!(
+                item.status,
+                Status::Running | Status::Failed | Status::Interrupted
+            )
+        })
+        .or_else(|| {
+            run.items
+                .iter()
+                .find(|item| item.status == Status::Pending && !item.steps.is_empty())
+        })
+        .map(|item| item.key.clone())
+        .unwrap_or_default()
+}
+
+fn where_(item: &str, step: &str) -> String {
+    if item.is_empty() {
+        step.to_string()
+    } else {
+        format!("{item} / {step}")
+    }
+}
+
+fn where_note(item: &str, problem: &str) -> String {
+    if item.is_empty() {
+        problem.to_string()
+    } else {
+        format!("[{item}] {problem}")
+    }
+}
+
+/// What a person calls an item: a string as itself, an object by its `id`, `pid`, `name` or `key`.
+fn item_key(item: &Value) -> String {
+    match item {
+        Value::String(text) => text.clone(),
+        Value::Object(map) => ["id", "pid", "name", "key"]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(|value| value.as_str().map(str::to_string)))
+            .unwrap_or_else(|| record::first_chars(&item.to_string(), 40)),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn base_scope(spec: &Spec, id: &str, directory: &str, index: usize, item: &Value) -> Result<Scope, String> {
+    let mut scope = Scope::new();
+    scope.set("vars", Value::Object(spec.vars.clone()));
+    scope.set("index", json!(index));
+    scope.set(
+        "pipeline",
+        json!({"id": id, "directory": directory.replace('\\', "/"), "label": spec.label}),
+    );
+    scope.set("steps", json!({}));
+    if let Some(foreach) = &spec.foreach {
+        scope.set("item", item.clone());
+        if foreach.name != "item" {
+            scope.set(&foreach.name, item.clone());
+        }
+    }
+    Ok(scope)
+}
+
+/// Reads the foreach's per-item JSON file into `item`, merged over an object item.
+fn load_with(spec: &Spec, scope: &mut Scope, cwd: Option<&Path>) -> Result<(), String> {
+    let Some(with) = spec.foreach.as_ref().and_then(|foreach| foreach.with.as_ref()) else {
+        return Ok(());
+    };
+    let path = resolve_path(cwd, &template::expand_text(with, scope)?);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("foreach.with: reading {}: {error}", path.display()))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("foreach.with: {} is not JSON: {error}", path.display()))?;
+    let merged = match (scope.get("item").cloned(), value) {
+        (Some(Value::Object(mut base)), Value::Object(extra)) => {
+            for (key, value) in extra {
+                base.insert(key, value);
+            }
+            Value::Object(base)
+        }
+        (_, value) => value,
+    };
+    scope.set("item", merged);
+    Ok(())
+}
+
+/// The folder a step runs in: the step's own, else the pipeline's; relative to the pipeline's.
+fn resolve_cwd(spec: &Spec, scope: &Scope, step_cwd: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let base = match &spec.cwd {
+        Some(cwd) => Some(PathBuf::from(template::expand_text(cwd, scope)?)),
+        None => None,
+    };
+    if let Some(base) = &base
+        && !base.is_absolute()
+    {
+        return Err(format!(
+            "'cwd' must be an absolute folder, not '{}'.",
+            base.display()
+        ));
+    }
+    Ok(match step_cwd {
+        Some(cwd) => Some(resolve_path(base.as_deref(), &template::expand_text(cwd, scope)?)),
+        None => base,
+    })
+}
+
+fn resolve_path(base: Option<&Path>, path: &str) -> PathBuf {
+    let path = PathBuf::from(path);
+    match base {
+        Some(base) if path.is_relative() => base.join(path),
+        _ => path,
+    }
+}
+
+/// Refuses a process outside the person's trusted roots.
+fn trusted(roots: &crate::trust::TrustedRoots, cwd: &Path, argv: &[String]) -> Result<(), String> {
+    if roots.roots.is_empty() {
+        return Err(
+            "run steps only run under a folder a person trusts, and none is trusted. Ask the person to run \
+             `mcmcp-orchestrator trust-root <folder>` (or add the folder in the app) for the folder holding \
+             the scripts."
+                .into(),
+        );
+    }
+    let cwd_text = cwd.display().to_string();
+    if roots.covering(&cwd_text).is_none() {
+        return Err(format!(
+            "{cwd_text} is not under a trusted folder ({}). Ask the person to trust it with \
+             `mcmcp-orchestrator trust-root <folder>`.",
+            roots.roots.join(", ")
+        ));
+    }
+    // A program named by a path must be under one too; a bare name (py, python) is looked up on PATH.
+    if let Some(program) = argv.first()
+        && (program.contains('/') || program.contains('\\'))
+    {
+        let resolved = resolve_path(Some(cwd), program);
+        if roots.covering(&resolved.display().to_string()).is_none() {
+            return Err(format!(
+                "the program {} is not under a trusted folder.",
+                resolved.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Every string in a step's definition, for checking its placeholders.
+fn strings_of(step: &Step) -> Vec<String> {
+    fn gather(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(text) => out.push(text.clone()),
+            Value::Array(items) => items.iter().for_each(|item| gather(item, out)),
+            Value::Object(map) => map.iter().for_each(|(key, item)| {
+                out.push(key.clone());
+                gather(item, out);
+            }),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    match &step.kind {
+        Kind::Tool {
+            args, instance, copy, ..
+        } => {
+            gather(args, &mut out);
+            out.extend(instance.clone());
+            out.extend(copy.as_ref().map(|copy| copy.directory.clone()));
+        }
+        Kind::Job {
+            args,
+            instance,
+            ops_file,
+            label,
+            ..
+        } => {
+            gather(args, &mut out);
+            out.extend(instance.clone());
+            out.extend(ops_file.clone());
+            out.extend(label.clone());
+        }
+        Kind::Run { argv, cwd, env } => {
+            out.extend(argv.iter().cloned());
+            out.extend(cwd.clone());
+            out.extend(env.values().cloned());
+        }
+        Kind::Player {
+            player,
+            instance,
+            purpose,
+            ..
+        } => {
+            out.push(player.clone());
+            out.extend(instance.clone());
+            out.extend(purpose.clone());
+        }
+        Kind::Note { text } => out.push(text.clone()),
+        Kind::Sleep { .. } => {}
+    }
+    out.extend(step.when.clone());
+    out.extend(step.unless.clone());
+    out
+}
+
+fn in_player_block(steps: &[Step], id: &str) -> bool {
+    steps.iter().any(|step| match &step.kind {
+        Kind::Player { steps, .. } => spec::walk(steps).iter().any(|inner| inner.id == id),
+        _ => false,
+    })
+}
+
+/// Argument names a tool's schema does not declare, said as one sentence.
+fn unknown_arguments(definition: &Value, args: &Value) -> Option<String> {
+    let properties = definition.pointer("/inputSchema/properties")?.as_object()?;
+    if definition.pointer("/inputSchema/additionalProperties") == Some(&Value::Bool(true)) {
+        return None;
+    }
+    let unknown: Vec<&String> = args
+        .as_object()?
+        .keys()
+        .filter(|key| !properties.contains_key(*key) && key.as_str() != "instance")
+        .collect();
+    if unknown.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = properties.keys().cloned().collect();
+    Some(format!(
+        "{} {} not {}'s argument{}. It takes: {}.",
+        unknown
+            .iter()
+            .map(|key| format!("'{key}'"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        if unknown.len() == 1 { "is" } else { "are" },
+        definition
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("the tool"),
+        if unknown.len() == 1 { "" } else { "s" },
+        names.join(", ")
+    ))
+}
+
+/// Applies a tool or job step's `expect`: paths into the result, `text`/`notText` on its text.
+fn gate(expect: &Map<String, Value>, value: &Value, text: &str, _: bool) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut paths = Map::new();
+    for (key, matcher) in expect {
+        match key.as_str() {
+            "text" => failures.extend(expect::check_text("text", matcher, strip_banner(text), false)),
+            "notText" => failures.extend(expect::check_text("notText", matcher, strip_banner(text), true)),
+            _ => {
+                paths.insert(key.clone(), matcher.clone());
+            }
+        }
+    }
+    failures.extend(expect::check(&paths, value));
+    failures
+}
+
+/// A tool result's text: its text content joined.
+fn text_of(result: &Value) -> String {
+    result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|content| {
+            content
+                .iter()
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// The text without the orchestrator's "[Game · instance]" line and its notes.
+fn strip_banner(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('[')
+        && let Some(end) = trimmed.find('\n')
+        && trimmed[..end].contains(']')
+        && !trimmed[..end].trim_end().ends_with("}]")
+    {
+        let mut rest = trimmed[end + 1..].trim_start();
+        // Routing notes the router puts under the banner: "(Routed to ...)".
+        while rest.starts_with('(') {
+            match rest.find('\n') {
+                Some(end) => rest = rest[end + 1..].trim_start(),
+                None => break,
+            }
+        }
+        return rest;
+    }
+    trimmed
+}
+
+/// A short line for a tool's success: its counts, or its first line of text.
+fn tool_line(value: &Value, text: &str, copied: usize) -> String {
+    let mut parts: Vec<String> = value
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .filter(|(key, value)| value.is_number() && key.as_str() != "dimension")
+                .take(4)
+                .map(|(key, value)| format!("{key} {value}"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if copied > 0 {
+        parts.push(format!("{copied} file(s) copied"));
+    }
+    if parts.is_empty() {
+        return record::first_chars(strip_banner(text).lines().next().unwrap_or(""), 100);
+    }
+    parts.join(", ")
+}
+
+fn step_scope(record: &record::StepRecord) -> Value {
+    json!({
+        "status": record.status.name(),
+        "line": record.line,
+        "result": record.result,
+        "files": record.files,
+        "log": record.log,
+    })
+}
+
+fn keep_small(value: Value) -> Value {
+    if serde_json::to_vec(&value).map(|bytes| bytes.len()).unwrap_or(0) <= KEPT_RESULT_BYTES {
+        return value;
+    }
+    // Too big to keep whole: its top-level scalars, which is what gates and summaries read.
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(_, value)| !value.is_array() && !value.is_object())
+                .collect(),
+        ),
+        _ => json!({"truncated": true}),
+    }
+}
+
+fn add_totals(into: &mut Map<String, Value>, from: &Map<String, Value>) {
+    for (key, value) in from {
+        let Some(n) = value.as_f64() else {
+            continue;
+        };
+        let before = into.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        let sum = before + n;
+        into.insert(
+            key.clone(),
+            if sum.fract() == 0.0 {
+                json!(sum as i64)
+            } else {
+                json!(sum)
+            },
+        );
+    }
+}
+
+/// A file's ops: one per line, blank lines and '#' comments left out.
+fn read_ops(path: &Path) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("reading the ops file {}: {error}", path.display()))?;
+    let ops: Vec<String> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    if ops.is_empty() {
+        return Err(format!("the ops file {} holds no ops.", path.display()));
+    }
+    Ok(ops)
+}
+
+/// Ops in pieces small enough for one submit each, in order.
+fn chunk_ops(ops: Vec<String>) -> Vec<Vec<String>> {
+    let mut pieces = Vec::new();
+    let mut piece = Vec::new();
+    let mut bytes = 0usize;
+    for op in ops {
+        let size = op.len() + 4;
+        if !piece.is_empty() && bytes + size > OPS_PER_SUBMIT_BYTES {
+            pieces.push(std::mem::take(&mut piece));
+            bytes = 0;
+        }
+        bytes += size;
+        piece.push(op);
+    }
+    if !piece.is_empty() {
+        pieces.push(piece);
+    }
+    pieces
+}
+
+fn safe_file(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect()
+}
+
+fn to_base36(mut n: u64) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if n == 0 {
+        return "0".into();
+    }
+    let mut out = Vec::new();
+    while n > 0 {
+        out.push(DIGITS[(n % 36) as usize]);
+        n /= 36;
+    }
+    out.reverse();
+    String::from_utf8(out).expect("ascii digits")
+}
+
+async fn wait_cancel(mut cancel: watch::Receiver<bool>) {
+    wait_cancel_ref(&mut cancel).await
+}
+
+async fn wait_cancel_ref(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            // The sender is gone: nothing will ever cancel, so never resolve.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, bytes)?;
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+fn structured(value: Value) -> Value {
+    let text = value
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| serde_json::to_string(&value).unwrap_or_default());
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": value,
+    })
+}
+
+fn error_result(message: &str) -> Value {
+    json!({
+        "content": [{"type": "text", "text": message}],
+        "isError": true,
+    })
+}
+
+/// What `op: help` returns: the spec, briefly. Kept out of the tool's description, which every
+/// request pays for.
+pub const HELP: &str = r#"A pipeline runs a build recipe unattended and stops at the first failed gate.
+
+spec: {label?, instance? (default for tool/job/player steps), cwd? (absolute; run steps start here),
+  env? {NAME: text}, vars? {...}, foreach? {items: [...], as?: "pid", with?: "out/${pid}/info.json"},
+  onItemFail?: "stop"|"next", instanceWaitSeconds? (600), taskList? (true), steps: [...]}
+
+Every step: id?, expect?, attempts? (1; 2 with a repair), repair? [steps run between attempts],
+  optional?, retryOn? [text or /regex/ marking passing trouble], retryDelaySeconds? (40), retryMax? (12),
+  timeoutSeconds?, when?/unless? (a ${...} placeholder), idempotent? (safe to run again after a restart).
+And exactly one of:
+  {tool: "server_verify", args: {...}, instance?, copyTo?: dir, format?: png|jpg, quality? (85), maxEdge? (1600)}
+  {job: "apply_ops", args: {...}, opsFile?: "out/${pid}/B.ops.txt", instance?}  submit + wait; big files split
+  {run: ["py", "crun.py", "${pid}"], cwd?, env?}  no shell; must be under a trusted folder
+  {player: {name, slots?, waitMinutes? (30), leaseSeconds? (300), instance?, purpose?}, steps: [...]}
+     holds server_player_lease while its steps run; tool steps get leaseToken, run steps get
+     MCMCP_LEASE_TOKEN / MCMCP_LEASE_PLAYER; not granted in time -> the pipeline pauses
+  {sleep: seconds}   {note: "text"}
+
+expect: {"path.in.result": value | {eq, ne, min, max, lt, gt, in, contains, matches, exists, len, minLen, maxLen}}
+  tool/job: also text / notText. run: exit (0), stdout / notStdout, json {paths in the last JSON line}.
+Placeholders: ${pid} ${item.x} ${vars.x} ${index} ${steps.<id>.result.x} ${steps.<id>.line}
+  ${lease.token} ${pipeline.id} ${pipeline.directory}; "$${" is a literal "${".
+A busy server is retried by itself; an emergency stop, a lease wait or a missing game pauses.
+ops: submit {spec, dryRun?} | status {id, wait? (<=120 s), detail?} | list | cancel {id} |
+  pause {id} | resume {id, rerun? | skip? (a step in flight at a restart), from? "item / step"}.
+Shell: mcmcp-orchestrator pipeline wait <id> blocks and exits 0 done, 1 failed, 2 paused, 3 cancelled."#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ops_are_split_under_one_link_frame_and_keep_their_order() {
+        let op = "x".repeat(1000);
+        let ops: Vec<String> = (0..6000).map(|n| format!("{n} {op}")).collect();
+        let pieces = chunk_ops(ops);
+        assert!(pieces.len() >= 3);
+        for piece in &pieces {
+            assert!(piece.iter().map(|op| op.len() + 4).sum::<usize>() <= OPS_PER_SUBMIT_BYTES);
+        }
+        assert!(pieces[1][0].starts_with(&format!("{} ", pieces[0].len())));
+    }
+
+    #[test]
+    fn an_item_is_named_by_itself_or_its_id() {
+        assert_eq!(item_key(&json!("sa_blk_06_15_p1w")), "sa_blk_06_15_p1w");
+        assert_eq!(item_key(&json!({"pid": "a", "at": [1, 2]})), "a");
+        assert_eq!(item_key(&Value::Null), "");
+    }
+
+    #[test]
+    fn the_banner_and_routing_notes_are_left_out_of_gates() {
+        let text = "[AltoTEST · altotest.server]\n(Routed to x: y.)\n{\"differ\": 0}";
+        assert_eq!(strip_banner(text), "{\"differ\": 0}");
+        assert_eq!(strip_banner("plain text"), "plain text");
+    }
+
+    #[test]
+    fn a_run_step_outside_the_trusted_folders_is_refused() {
+        let roots = crate::trust::TrustedRoots {
+            roots: vec!["E:/kb".into()],
+        };
+        let inside = Path::new("E:/kb/builds");
+        assert!(trusted(&roots, inside, &["py".into(), "crun.py".into()]).is_ok());
+        assert!(
+            trusted(&roots, Path::new("E:/other"), &["py".into()])
+                .unwrap_err()
+                .contains("not under a trusted")
+        );
+        assert!(
+            trusted(&roots, inside, &["C:/Windows/System32/cmd.exe".into()])
+                .unwrap_err()
+                .contains("program")
+        );
+        let none = crate::trust::TrustedRoots::default();
+        assert!(
+            trusted(&none, inside, &["py".into()])
+                .unwrap_err()
+                .contains("none is trusted")
+        );
+    }
+
+    #[test]
+    fn a_job_step_that_started_its_job_resumes_without_asking() {
+        let spec = spec::parse(&json!({"steps": [{"id": "w", "job": "apply_ops", "args": {}},
+                                                  {"id": "r", "run": ["py", "x.py"]}]}))
+        .unwrap();
+        let mut record = record::StepRecord::new("w");
+        assert!(!safe_to_rerun(&spec.steps[0], &record));
+        record.result = json!({"jobs": [{"piece": 0, "id": "j1"}]});
+        assert!(safe_to_rerun(&spec.steps[0], &record));
+        assert!(!safe_to_rerun(&spec.steps[1], &record::StepRecord::new("r")));
+    }
+
+    #[test]
+    fn a_large_result_keeps_only_its_scalars() {
+        let big = json!({"differ": 0, "cells": vec![1; 20_000]});
+        assert_eq!(keep_small(big), json!({"differ": 0}));
+    }
+
+    #[test]
+    fn unknown_tool_arguments_are_named_with_what_the_tool_takes() {
+        let definition =
+            json!({"name": "server_verify", "inputSchema": {"properties": {"target": {}, "box": {}}}});
+        let message = unknown_arguments(&definition, &json!({"target": "x", "targte": "y"})).unwrap();
+        assert!(
+            message.contains("'targte' is not server_verify's argument"),
+            "{message}"
+        );
+        assert!(unknown_arguments(&definition, &json!({"target": "x", "instance": "a"})).is_none());
+    }
+}
+
+/// The executor end to end: a real router with no game behind it, and steps that need none.
+#[cfg(test)]
+mod end_to_end {
+    use super::*;
+    use crate::registry::Registry;
+    use crate::store::ApprovalStore;
+
+    struct Bench {
+        pipelines: Arc<Pipelines>,
+        work: PathBuf,
+        _router: Arc<Router>,
+    }
+
+    fn bench(name: &str) -> Bench {
+        let root = std::env::temp_dir().join(format!("mcmcp-pipeline-e2e-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        let state = root.join("state");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let mut roots = crate::trust::TrustedRoots::default();
+        roots.add(&work.display().to_string());
+        roots.save(&crate::trust::trusted_roots_path(&state)).unwrap();
+        let pipelines = Arc::new(Pipelines::load(state.join("pipelines"), &state).unwrap());
+        let router = Arc::new(
+            Router::new(
+                Arc::new(Registry::new()),
+                Arc::new(Mutex::new(
+                    ApprovalStore::load(root.join("approvals.json")).unwrap(),
+                )),
+            )
+            .with_pipelines(Arc::clone(&pipelines)),
+        );
+        router.attach_pipelines();
+        Bench {
+            pipelines,
+            work,
+            _router: router,
+        }
+    }
+
+    /// A command for the platform's shell: `cmd /C` on Windows, `sh -c` elsewhere.
+    fn shell(windows: &str, unix: &str) -> Value {
+        if cfg!(windows) {
+            json!(["cmd", "/C", windows])
+        } else {
+            json!(["sh", "-c", unix])
+        }
+    }
+
+    impl Bench {
+        async fn submit(&self, mut spec: Value) -> Result<String, String> {
+            spec["cwd"] = json!(self.work.display().to_string());
+            let mut arguments = Map::new();
+            arguments.insert("op".into(), json!("submit"));
+            arguments.insert("spec".into(), spec);
+            let answer = Arc::clone(&self.pipelines).tool(&arguments, "test").await;
+            if answer.get("isError").and_then(Value::as_bool) == Some(true) {
+                return Err(text_of(&answer));
+            }
+            Ok(answer["structuredContent"]["id"].as_str().unwrap().to_string())
+        }
+
+        async fn settle(&self, id: &str) -> Run {
+            self.pipelines
+                .wait_until_stopped(id, Duration::from_secs(60))
+                .await
+                .unwrap()
+        }
+
+        async fn op(&self, op: &str, id: &str, extra: Value) -> Value {
+            let mut arguments = extra.as_object().cloned().unwrap_or_default();
+            arguments.insert("op".into(), json!(op));
+            arguments.insert("id".into(), json!(id));
+            Arc::clone(&self.pipelines).tool(&arguments, "test").await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_runs_each_item_and_passes_over_a_failed_one_when_told_to() {
+        let bench = bench("batch");
+        // A script file: `cmd /C` takes the quotes of an inline JSON echo literally.
+        if cfg!(windows) {
+            std::fs::write(
+                bench.work.join("gen.cmd"),
+                "@echo building %1\r\n@echo {\"pid\": \"%1\", \"differ\": 0}\r\n",
+            )
+            .unwrap();
+        } else {
+            std::fs::write(
+                bench.work.join("gen.sh"),
+                "echo building $1\necho \"{\\\"pid\\\": \\\"$1\\\", \\\"differ\\\": 0}\"\n",
+            )
+            .unwrap();
+        }
+        let generate = if cfg!(windows) {
+            // `.\`: with NoDefaultCurrentDirectoryInExePath set, as Claude Code sets it, cmd will
+            // not run a bare name from the folder it is in.
+            json!(["cmd", "/C", ".\\gen.cmd", "${pid}"])
+        } else {
+            json!(["sh", "gen.sh", "${pid}"])
+        };
+        let id = bench
+            .submit(json!({
+                "label": "wings",
+                "foreach": {"items": ["a", "bad", "c"], "as": "pid"},
+                "onItemFail": "next",
+                "steps": [
+                    {"id": "gen", "run": generate,
+                     "expect": {"json": {"differ": 0}, "notStdout": "building bad"}},
+                    {"id": "say", "note": "${pid} built: ${steps.gen.result.pid}"},
+                ],
+            }))
+            .await
+            .unwrap();
+        let run = bench.settle(&id).await;
+        assert_eq!(run.state, State::Failed, "{}", run.summary(now_millis()));
+        let statuses: Vec<Status> = run.items.iter().map(|item| item.status).collect();
+        assert_eq!(
+            statuses,
+            vec![Status::Ok, Status::Failed, Status::Ok],
+            "{}",
+            run.summary(now_millis())
+        );
+        assert_eq!(run.items[2].step("say").unwrap().line, "c built: c");
+        let summary = run.summary(now_millis());
+        assert!(
+            summary.contains("bad") && summary.contains("notStdout"),
+            "{summary}"
+        );
+        assert!(summary.lines().count() <= 12, "{summary}");
+        assert!(
+            run.items[0]
+                .step("gen")
+                .unwrap()
+                .log
+                .as_ref()
+                .is_some_and(|log| Path::new(log).is_file())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repair_runs_between_attempts_and_a_passing_retry_counts() {
+        let bench = bench("repair");
+        let id = bench
+            .submit(json!({"steps": [{
+                "id": "check",
+                "run": shell("if exist fixed.txt (echo fine) else (echo broken & exit 1)",
+                             "if [ -f fixed.txt ]; then echo fine; else echo broken; exit 1; fi"),
+                "repair": [{"id": "fix", "run": shell("echo x> fixed.txt", "echo x > fixed.txt")}],
+            }]}))
+            .await
+            .unwrap();
+        let run = bench.settle(&id).await;
+        assert_eq!(run.state, State::Done, "{}", run.summary(now_millis()));
+        let check = run.items[0].step("check").unwrap();
+        assert_eq!(check.attempts, 2);
+        assert_eq!(check.line, "fine");
+        assert_eq!(run.items[0].step("check.repair.fix").unwrap().status, Status::Ok);
+    }
+
+    #[tokio::test]
+    async fn passing_trouble_named_by_retry_on_is_retried_not_failed() {
+        let bench = bench("retry");
+        let id = bench
+            .submit(json!({"steps": [{
+                "id": "flaky",
+                "run": shell(
+                    "if exist once.txt (echo ok) else (echo x> once.txt & echo server overloaded & exit 1)",
+                    "if [ -f once.txt ]; then echo ok; else echo x > once.txt; echo server overloaded; exit 1; fi"),
+                "retryOn": ["/overload(ed)?/"],
+                "retryDelaySeconds": 1,
+            }]}))
+            .await
+            .unwrap();
+        let run = bench.settle(&id).await;
+        assert_eq!(run.state, State::Done, "{}", run.summary(now_millis()));
+    }
+
+    #[tokio::test]
+    async fn a_failure_resumes_from_the_step_that_failed_and_done_steps_do_not_run_again() {
+        let bench = bench("resume");
+        let id = bench
+            .submit(json!({"steps": [
+                {"id": "count", "run": shell("echo x>> count.txt", "echo x >> count.txt")},
+                {"id": "need", "run": shell("if exist ready.txt (echo ready) else (echo not ready & exit 1)",
+                                            "if [ -f ready.txt ]; then echo ready; else echo not ready; exit 1; fi")},
+            ]}))
+            .await
+            .unwrap();
+        let run = bench.settle(&id).await;
+        assert_eq!(run.state, State::Failed);
+        assert_eq!(run.stop.as_ref().unwrap().step, "need");
+        std::fs::write(bench.work.join("ready.txt"), "x").unwrap();
+        let answer = bench.op("resume", &id, json!({})).await;
+        assert!(answer.get("isError").is_none(), "{answer}");
+        let run = bench.settle(&id).await;
+        assert_eq!(run.state, State::Done, "{}", run.summary(now_millis()));
+        let count = std::fs::read_to_string(bench.work.join("count.txt")).unwrap();
+        assert_eq!(count.lines().count(), 1, "the done step ran again");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_stops_a_long_step_at_once() {
+        let bench = bench("cancel");
+        let id = bench
+            .submit(json!({"steps": [
+                {"id": "long", "run": shell("ping -n 120 127.0.0.1 > nul", "sleep 120")},
+                {"id": "after", "note": "never"},
+            ]}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let started = std::time::Instant::now();
+        let answer = bench.op("cancel", &id, json!({})).await;
+        assert!(answer.get("isError").is_none(), "{answer}");
+        let run = bench.settle(&id).await;
+        assert_eq!(run.state, State::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(run.items[0].step("after").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_owner_can_pause_between_steps_and_resume() {
+        let bench = bench("pause");
+        let id = bench
+            .submit(json!({"steps": [{"id": "wait", "sleep": 2}, {"id": "after", "note": "went on"}]}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        bench.op("pause", &id, json!({})).await;
+        let run = bench.settle(&id).await;
+        assert_eq!(run.state, State::Paused, "{}", run.summary(now_millis()));
+        assert_eq!(run.stop.as_ref().unwrap().kind, "owner");
+        bench.op("resume", &id, json!({})).await;
+        let run = bench.settle(&id).await;
+        assert_eq!(run.state, State::Done);
+        assert_eq!(run.items[0].step("after").unwrap().line, "went on");
+    }
+
+    #[tokio::test]
+    async fn problems_are_found_before_anything_runs() {
+        let bench = bench("check");
+        let error = bench
+            .submit(json!({"steps": [
+                {"id": "a", "note": "${pdi}"},
+                {"id": "b", "run": ["py", "x.py"], "cwd": "C:/not/trusted/anywhere"},
+                {"id": "c", "note": "${steps.nope.line}"},
+            ]}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("Not submitted"), "{error}");
+        assert!(error.contains("pdi"), "{error}");
+        assert!(error.contains("names no step"), "{error}");
+        assert!(bench.pipelines.all().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_run_in_flight_at_a_restart_is_interrupted_and_waits_for_a_decision() {
+        let bench = bench("restart");
+        let id = bench
+            .submit(
+                json!({"steps": [{"id": "long", "run": shell("ping -n 120 127.0.0.1 > nul", "sleep 120")}]}),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        // What a restart finds on disk: the record as it was while the step ran.
+        let directory = bench.pipelines.directory.clone().unwrap();
+        let state = directory.parent().unwrap().to_path_buf();
+        let reloaded = Arc::new(Pipelines::load(&directory, &state).unwrap());
+        bench.op("cancel", &id, json!({})).await;
+        let run = reloaded.get(&id).unwrap();
+        assert_eq!(run.state, State::Interrupted);
+        assert_eq!(run.items[0].step("long").unwrap().status, Status::Interrupted);
+        let mut arguments = Map::new();
+        arguments.insert("op".into(), json!("resume"));
+        arguments.insert("id".into(), json!(id));
+        let answer = Arc::clone(&reloaded).tool(&arguments, "test").await;
+        assert!(text_of(&answer).contains("rerun: true"), "{answer}");
+    }
+}

@@ -23,6 +23,7 @@ pub const NAMES: &[&str] = &[
     "mcmcp_compare_instances",
     "mcmcp_read_logs",
     "mcmcp_tasks",
+    "mcmcp_pipeline",
 ];
 
 /// The prompt the orchestrator offers, for the workflow it exists to support.
@@ -203,6 +204,32 @@ pub fn definitions() -> Vec<Value> {
                 },
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
+        })),
+        own(json!({
+            "name": "mcmcp_pipeline",
+            "title": "Run a build recipe unattended",
+            "description": "Hand the orchestrator a whole recipe to run on its own: tool calls on any game, \
+                server jobs (an ops file of any size), local scripts under a trusted folder, and steps as a \
+                shared player under its lease, over a foreach of items. It stops at the first failed gate \
+                (expect), pauses when it needs a person (lease wait, emergency stop, game gone), keeps its \
+                progress across restarts, and its status is a ~10-line summary. Use it instead of driving \
+                a fixed sequence call by call. op 'help' gives the spec; dryRun checks without running.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["submit", "status", "list", "cancel", "pause", "resume", "help"], "default": "status"},
+                    "spec": {"type": "object", "description": "submit: the pipeline. See op 'help'."},
+                    "dryRun": {"type": "boolean", "description": "submit: check and expand every step; run nothing."},
+                    "id": {"type": "string", "description": "status, cancel, pause, resume: the pipeline's id."},
+                    "wait": {"type": "integer", "minimum": 0, "maximum": 120, "description": "status: wait this many seconds for it to stop (done, failed, paused...)."},
+                    "detail": {"type": "boolean", "description": "status: every step of every item."},
+                    "rerun": {"type": "boolean", "description": "resume: run again the step that was in flight when the orchestrator stopped."},
+                    "skip": {"type": "boolean", "description": "resume: count that step done instead."},
+                    "from": {"type": "string", "description": "resume: start again at this step, as 'step' or 'item / step'."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "list: how many, newest first. Default 20."},
+                },
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false },
         })),
     ]
 }

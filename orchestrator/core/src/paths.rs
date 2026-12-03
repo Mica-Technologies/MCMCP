@@ -100,6 +100,11 @@ pub fn tasks_directory() -> Result<PathBuf> {
     Ok(state_directory()?.join("tasks"))
 }
 
+/// Where pipelines are kept, one JSON record each and a folder of logs. See [`crate::pipeline`].
+pub fn pipelines_directory() -> Result<PathBuf> {
+    Ok(state_directory()?.join("pipelines"))
+}
+
 /// The diagnostic log, as distinct from [`event_log_path`].
 ///
 /// `events.jsonl` is the record of what happened *to instances* — links, tool calls, approvals — and

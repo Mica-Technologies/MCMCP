@@ -34,6 +34,7 @@ pub mod logging;
 pub mod mcp_socket;
 pub mod orchestrator_tools;
 pub mod paths;
+pub mod pipeline;
 pub mod policy;
 pub mod registry;
 pub mod router;
