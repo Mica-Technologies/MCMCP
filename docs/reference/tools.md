@@ -120,6 +120,36 @@ property's allowed values, `validStates` counts them, and `unstoredStates` count
 hold, worked out in `getActualState` or lost on save. With `namespace` the result is the file's path,
 SHA-256 and block count.
 
+### Files a tool writes
+
+`server_plan_view`, `game_dump_registries`, `game_block_states` with `namespace`, `game_cpu_sample`,
+`game_heap_histogram` and the `surface` job write a file on the game's machine and return its path. Beside
+that `path` (or `file`) every one of them puts the same two fields, `bytes` and `sha256`, and through the
+companion `pathOn: "server"`, since the path is then on the server's disk, not yours.
+
+Those tools take **`saveTo`**: an absolute path on the orchestrator's machine (the one your agent runs
+on), or a folder (an existing one, or one written with a trailing `/`), which keeps the file's name. The
+orchestrator takes `saveTo` off the call, and once the call returns it copies the file there: from disk
+when the game is on the same machine, otherwise through `game_fetch_file` in 1 MiB pieces, checked
+against the `sha256` before the copy is put in place. The reply gains `savedTo` and a line saying so. A
+relative `saveTo` is refused: the orchestrator does not share your working directory.
+
+Without `saveTo`, a reply whose file is not on the orchestrator's machine says so under its banner, so a
+path you cannot open is never a surprise. A pipeline step's `copyTo` fetches a remote game's file the same
+way.
+
+A game reached without the orchestrator reports `saveTo` as not done.
+
+### `game_fetch_file`
+
+:material-eye: Read-only · `path` required · optional `offset`, `length`
+
+A piece of a file an MCMCP tool on this game wrote (up to 1 MiB, the default), as base64 in
+`structuredContent.data`, with `offset`, `length` and `total`. Only files handed out since the game
+started can be read, and through the companion only those handed to the same player; no other path is
+served. The orchestrator uses it to carry out `saveTo`. Reading it yourself puts the bytes in your
+context, which is what `inline: false` was meant to avoid: prefer `saveTo`.
+
 ### `game_read_log`
 
 :material-eye: Read-only
@@ -594,15 +624,21 @@ refused.
 #### `server_get_biomes`
 
 :material-eye: Read-only · `x`, `z` required · optional `toX`, `toZ`, `step`, `dimension`, `format`,
-`predict`, `match`, `villageBiomes`
+`predict`, `match`, `villageBiomes`, `budgetMs`, `cursor`
 
 Which biomes cover a box of columns, sampled every `step` blocks (default: whatever keeps the box near
-4,096 samples). Nothing is loaded, generated or written. Each sample comes from the cheapest place that
-knows it:
+4,096 samples). Nothing is loaded, generated or written. Each chunk's biome array is read once, whatever
+the step, from the freshest copy there is:
 
 - a **loaded** chunk's own biome array;
-- a generated chunk's array as **saved** in its region file, read off the server thread. A region
-  file that does not exist is never created;
+- an **unsaved** chunk: unloaded, but still waiting in memory to be written. Its region file is behind
+  until the save thread gets to it, and reading the file then gave the biome from before a
+  `/csm biome set` for up to a minute;
+- a generated chunk's array as **saved** in its region file, read off the server thread with MCMCP's
+  own read-only file handles (vanilla's region cache closes every open file when it overflows, including
+  one the save thread is writing). Only the `Biomes` tag is decoded, not the whole chunk. A chunk caught
+  half-rewritten fails its checksum, is tried again, and counts as `unreadable` rather than as a biome.
+  A region file that does not exist is never created;
 - for a column not generated yet, the world's biome provider, which is what generation will use. These
   are counted as **predicted**. `predict: false` leaves them unknown instead.
 
@@ -614,7 +650,31 @@ unknown.
 `sources` counts the samples from each. `format: "summary"` (default) lists each biome with its
 `count` and `share` of the known samples, most common first, for up to 65,536 samples. `format:
 "grid"` returns `grid.palette`, a flat `grid.indexes` array (rows along X from the lowest Z, `-1` for
-unknown), and `grid.source`, one letter per sample (`L`, `S`, `P`, `-`), for up to 16,384 samples.
+unknown), and `grid.source`, one letter per sample (`L`, `U`, `S`, `P`, `-`), for up to 16,384 samples.
+
+`format: "chunks"` is the cheap check for a large box, such as after a biome paint: one entry per chunk,
+up to 16,384 chunks, with the chunk's **dominant** biome over its columns inside the box (every column,
+whatever the step) and whether it is **mixed** (more than one biome there).
+
+```json
+{"chunks": {"chunkX": 4, "chunkZ": 299, "width": 24, "depth": 21,
+  "palette": ["minecraft:ocean", "minecraft:plains"], "dominant": [0, 0, 1, ...],
+  "mixed": [2, 26], "source": "SSUL..."}}
+```
+
+`dominant` runs in rows along X from the lowest Z (`-1` unknown); `mixed` lists the indexes into it of
+the mixed chunks; `source` is one letter per chunk.
+
+**Every reply says what the read cost.** `reads.memory` and `reads.disk` count the chunks read from
+memory and from region files (plus `notSaved`, `unreadable` and `possiblyStale`: a chunk the save thread
+was writing as it was read, whose disk copy may be the one from before). `ms` splits the time between
+`memory`, `disk` and `predict`.
+
+**A call works for at most `budgetMs`** (default 10,000, up to 60,000), then returns the whole rows of
+chunks it has read with `complete: false`, the rows covered (`rows`, or `chunkRows` for `chunks`) and a
+`cursor`. Call again with the same box and that cursor for the next page; counts and shares are each
+page's own. A companion worker is shared by every player on the server, and one survey of 600 saved
+chunks used to hold one for up to 100 seconds while the other players' calls waited.
 
 `match: ["minecraft:plains", ...]` adds the share of samples in those biomes. `villageBiomes: true`
 adds `villageBiomes`: the share in the biomes a village may start in, as this game has them (vanilla's
@@ -1303,7 +1363,10 @@ needs no player and no render distance.
 before anything is loaded, with a message pointing at the `plan_view` kind of
 [`server_job_submit`](#server_job_submit), which draws any size.
 
-The PNG is also written under `mcmcp-plans/` in the game directory, and its path returned.
+The PNG is also written under `mcmcp-plans/` in the game directory, and its path returned with its
+`bytes` and `sha256`. That path is on the game's machine: through the companion it is on the server.
+`saveTo` (an absolute path on your machine, or a folder) has the orchestrator copy the file there; see
+[files a tool writes](#files-a-tool-writes).
 
 #### Building components
 

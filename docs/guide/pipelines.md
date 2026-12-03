@@ -86,7 +86,9 @@ Each step does exactly one of these things:
 `tool`
 :   Any tool of any connected game: `{tool, args, instance?}`. With `copyTo` (a folder), the files the
     result names are copied there. `format: "jpg"`, `quality` (85) and `maxEdge` (1600) turn
-    screenshots into capped JPEGs on the way.
+    screenshots into capped JPEGs on the way. A file on another machine (a companion server's
+    `server_plan_view`) is fetched first, by the `bytes` and `sha256` its result gives; see
+    [files a tool writes](../reference/tools.md#files-a-tool-writes).
 
 `job`
 :   A [server job](jobs.md), submitted and waited for: `{job: "apply_ops", args?, opsFile?}`. An ops file
