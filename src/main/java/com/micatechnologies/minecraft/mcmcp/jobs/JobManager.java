@@ -278,7 +278,8 @@ public final class JobManager {
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8);
             java.nio.file.Files.write(file.toPath(), bytes);
             result.addProperty("path", file.getAbsolutePath());
-            result.addProperty("bytes", bytes.length);
+            String owner = com.micatechnologies.minecraft.mcmcp.tools.FileResults.ownerOf(job.ownerKey);
+            com.micatechnologies.minecraft.mcmcp.tools.FileResults.describe(result, file, bytes, owner, owner != null);
             result.add("origin", merged.get("origin"));
             result.add("sizeX", merged.get("sizeX"));
             result.add("sizeZ", merged.get("sizeZ"));

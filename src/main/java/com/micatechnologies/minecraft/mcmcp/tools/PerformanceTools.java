@@ -488,6 +488,7 @@ public final class PerformanceTools {
                 .number("min_percent", "Prune tree branches below this share. Default 2.", 0.1D, 50.0D)
                 .integer("max_lines", "Cap on tree lines returned. Default 60.", 10, 300)
                 .integer("top", "Rows in hottestFrames and byPackage. Default 15.", 1, 50)
+                .string("saveTo", FileResults.SAVE_TO_DESCRIPTION + " The full tree's file.")
                 .build())
             .readOnly()
             .closedWorld()
@@ -597,8 +598,10 @@ public final class PerformanceTools {
             dump.addProperty("samples", tree.samples());
             dump.addProperty("intervalMs", intervalMillis);
             dump.add("tree", tree.toJson());
-            Files.write(target.toPath(), Json.writePretty(dump).getBytes(StandardCharsets.UTF_8));
+            byte[] bytes = Json.writePretty(dump).getBytes(StandardCharsets.UTF_8);
+            Files.write(target.toPath(), bytes);
             into.addProperty("file", target.getAbsolutePath());
+            FileResults.describe(context, into, target, bytes);
         } catch (IOException e) {
             // The inline summary is the answer; the file is the appendix. Losing the
             // appendix is worth a field, not a failed call.
@@ -635,6 +638,7 @@ public final class PerformanceTools {
                 .integer("top", "Rows per list. Default 20.", 1, 50)
                 .string("filter", "Only classes whose name contains this, e.g. 'com.mymod'.")
                 .bool("live_only", "Count reachable objects only. Forces a full GC pause. Default false.")
+                .string("saveTo", FileResults.SAVE_TO_DESCRIPTION + " The full table's file.")
                 .build())
             .readOnly()
             .closedWorld()
@@ -701,8 +705,10 @@ public final class PerformanceTools {
                     }
                     // The JVM's own text, untouched: it is the format every heap tool and every
                     // search result about one already speaks.
-                    Files.write(target.toPath(), raw.getBytes(StandardCharsets.UTF_8));
+                    byte[] bytes = raw.getBytes(StandardCharsets.UTF_8);
+                    Files.write(target.toPath(), bytes);
                     result.addProperty("file", target.getAbsolutePath());
+                    FileResults.describe(context, result, target, bytes);
                 } catch (IOException e) {
                     result.addProperty("fileError", e.getMessage());
                 }

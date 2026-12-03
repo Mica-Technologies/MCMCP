@@ -1,0 +1,247 @@
+//! Files a game wrote, brought to this machine (#240).
+//!
+//! A tool that saves a picture or a dump returns the file's path, and that path is on the game's
+//! machine. Through the companion it is on the server, which is usually somewhere else entirely, so an
+//! agent asked for `inline: false` to keep a plan view out of its context got a path it could not
+//! open. Every such result now describes the file the same way beside its `path` (or `file`): `bytes`
+//! and `sha256`. A call that passes `saveTo` has the orchestrator fetch the bytes through the game's
+//! `game_fetch_file` in pieces small enough for any link frame, check the hash, and write the copy
+//! here. A call that does not, and whose file is not on this machine, is told so in its result.
+//!
+//! This file holds the parts that need no game: finding the descriptors, deciding where a copy goes,
+//! and writing it so a reader never sees half a file.
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+/// The game tool that reads a file back in pieces.
+pub const FETCH_TOOL: &str = "game_fetch_file";
+
+/// The argument the orchestrator takes off a call and carries out itself.
+pub const SAVE_TO_ARGUMENT: &str = "saveTo";
+
+/// Bytes asked for per piece: the game's own limit, and a third of a link frame once in base64.
+pub const PIECE_BYTES: u64 = 1024 * 1024;
+
+/// Largest file fetched, so a mistaken saveTo on a huge dump does not move it piece by piece for
+/// minutes through a player's game connection.
+pub const MAX_FETCH_BYTES: u64 = 256 * 1024 * 1024;
+
+/// One file a result describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Descriptor {
+    /// The path on the game's machine.
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+impl Descriptor {
+    /// The file's own name, from a path written with either separator.
+    pub fn file_name(&self) -> String {
+        file_name(&self.path)
+    }
+}
+
+/// The last part of a path written with `/` or `\`, whichever machine wrote it.
+pub fn file_name(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or("file")
+        .to_string()
+}
+
+/// The files a structured result describes: every object, to a few levels down, that has a `path` or
+/// `file` string beside a `bytes` number and a `sha256` string.
+pub fn descriptors(structured: &Value) -> Vec<Descriptor> {
+    let mut found = Vec::new();
+    collect(structured, 0, &mut found);
+    found.dedup();
+    found
+}
+
+fn collect(value: &Value, depth: usize, found: &mut Vec<Descriptor>) {
+    if depth > 3 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            let path = map
+                .get("path")
+                .or_else(|| map.get("file"))
+                .and_then(Value::as_str);
+            let bytes = map.get("bytes").and_then(Value::as_u64);
+            let sha256 = map.get("sha256").and_then(Value::as_str);
+            if let (Some(path), Some(bytes), Some(sha256)) = (path, bytes, sha256) {
+                found.push(Descriptor {
+                    path: path.to_string(),
+                    bytes,
+                    sha256: sha256.to_ascii_lowercase(),
+                });
+            }
+            for item in map.values() {
+                if item.is_object() || item.is_array() {
+                    collect(item, depth + 1, found);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect(item, depth + 1, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the file a descriptor names is on this machine: there, the same size, the same hash.
+pub fn is_local(descriptor: &Descriptor) -> bool {
+    let path = Path::new(&descriptor.path);
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() == descriptor.bytes => std::fs::read(path)
+            .map(|bytes| sha256_hex(&bytes) == descriptor.sha256)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Lowercase hex SHA-256, as the game writes it.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Where a copy goes. `save_to` must be absolute: the orchestrator's working directory is not the
+/// agent's. A directory (one that exists, or one written with a trailing separator), or any target
+/// when the result names several files, keeps each file's own name.
+pub fn save_target(save_to: &str, file_name: &str, several: bool) -> Result<PathBuf, String> {
+    let trimmed = save_to.trim();
+    if trimmed.is_empty() {
+        return Err("saveTo is empty".to_string());
+    }
+    let target = PathBuf::from(trimmed);
+    if !target.is_absolute() {
+        return Err(format!(
+            "saveTo must be an absolute path, such as E:/repo/shots/ or /home/me/repo/plan.png: the \
+             orchestrator does not share your working directory. '{trimmed}' is relative."
+        ));
+    }
+    let directory = several || trimmed.ends_with(['/', '\\']) || target.is_dir();
+    Ok(if directory { target.join(file_name) } else { target })
+}
+
+/// Writes `bytes` to `target`, making its folder, through a temporary file renamed into place, so
+/// nothing ever reads half a copy.
+pub fn write_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut temporary = target.as_os_str().to_owned();
+    temporary.push(".mcmcp-part");
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, bytes)?;
+    if let Err(error) = std::fs::rename(&temporary, target) {
+        // Windows will not rename over an existing file on every file system; replace it.
+        if target.exists() {
+            std::fs::remove_file(target)?;
+            std::fs::rename(&temporary, target)?;
+        } else {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// A path for showing and for JSON, with forward slashes on every platform.
+pub fn shown(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_described_file_is_found_at_the_top_or_inside_a_job_result() {
+        let top = json!({"path": "/srv/a/plan-1.png", "bytes": 3, "sha256": "ABC", "width": 4});
+        assert_eq!(
+            descriptors(&top),
+            vec![Descriptor {
+                path: "/srv/a/plan-1.png".into(),
+                bytes: 3,
+                sha256: "abc".into()
+            }]
+        );
+        let job = json!({"job": {"result": {"file": "C:\\g\\surface-1.json", "bytes": 9, "sha256": "d"}}});
+        assert_eq!(descriptors(&job)[0].file_name(), "surface-1.json");
+    }
+
+    #[test]
+    fn a_path_with_no_hash_beside_it_is_not_taken_for_a_file_to_fetch() {
+        let screenshot = json!({"path": "/g/screenshots/a.png", "resourceUri": "minecraft://x"});
+        assert!(descriptors(&screenshot).is_empty());
+    }
+
+    #[test]
+    fn a_relative_save_to_is_refused_because_the_orchestrator_has_another_working_directory() {
+        let refused = save_target("shots/plan.png", "plan-1.png", false).unwrap_err();
+        assert!(refused.contains("absolute"));
+    }
+
+    #[test]
+    fn a_folder_keeps_the_files_own_name_and_a_file_path_is_used_as_it_is() {
+        let root = std::env::temp_dir();
+        let root_text = shown(&root);
+        assert_eq!(
+            save_target(&format!("{root_text}/"), "plan-1.png", false).unwrap(),
+            PathBuf::from(format!("{root_text}/")).join("plan-1.png")
+        );
+        assert_eq!(
+            save_target(&root_text, "plan-1.png", false).unwrap(),
+            root.join("plan-1.png")
+        );
+        let file = format!("{root_text}/survey/plan.png");
+        assert_eq!(
+            save_target(&file, "plan-1.png", false).unwrap(),
+            PathBuf::from(&file)
+        );
+        assert_eq!(
+            save_target(&file, "plan-1.png", true).unwrap(),
+            PathBuf::from(&file).join("plan-1.png")
+        );
+    }
+
+    #[test]
+    fn a_file_is_local_only_when_its_size_and_hash_match_here() {
+        let folder = std::env::temp_dir().join(format!("mcmcp-files-test-{}", std::process::id()));
+        let file = folder.join("plan.png");
+        write_atomically(&file, b"hello").unwrap();
+        let described = Descriptor {
+            path: file.display().to_string(),
+            bytes: 5,
+            sha256: sha256_hex(b"hello"),
+        };
+        assert!(is_local(&described));
+        let elsewhere = Descriptor {
+            sha256: sha256_hex(b"other"),
+            ..described.clone()
+        };
+        assert!(!is_local(&elsewhere));
+        write_atomically(&file, b"again").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"again");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_file_name_is_taken_from_either_kind_of_separator() {
+        assert_eq!(file_name("C:\\a\\b\\plan-2.png"), "plan-2.png");
+        assert_eq!(file_name("/a/b/plan-3.png"), "plan-3.png");
+    }
+}

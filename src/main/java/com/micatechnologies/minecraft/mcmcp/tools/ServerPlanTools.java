@@ -86,7 +86,8 @@ public final class ServerPlanTools {
                     ScreenshotImages.MIN_MAX_DIMENSION, ScreenshotImages.PROVIDER_CEILING)
                 .integer("dimension", "Dimension id. Default 0, or the target's.")
                 .bool("heights", "Add the top y of every sampled column, packed. Default false.")
-                .bool("inline","Include the image in the response. Default true; false returns only the file path."))
+                .bool("inline","Include the image in the response. Default true; false returns only the file path.")
+                .string("saveTo", FileResults.SAVE_TO_DESCRIPTION))
                 .build())
             .serverOnly()
             .readOnly()
@@ -324,6 +325,7 @@ public final class ServerPlanTools {
                 json.addProperty("layout", "pixel (px, py) is block x = box[0] + floor(px / pixelsPerBlock) * scale, "
                     + "z likewise from py; north is up");
                 json.addProperty("path", file.getAbsolutePath());
+                FileResults.describe(context, json, file, png);
                 if (diffTarget != null) {
                     json.addProperty("differCells", differCells[0]);
                     json.addProperty("differColumns", differing.size());

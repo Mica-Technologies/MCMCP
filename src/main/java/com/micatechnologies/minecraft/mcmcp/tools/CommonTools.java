@@ -40,6 +40,7 @@ public final class CommonTools {
         registerReadLog();
         registerSetLogLevel();
         RegistryDumpTools.register();
+        FileResults.register();
         PerformanceTools.register();
         GameEventTools.register();
 

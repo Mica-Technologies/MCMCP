@@ -871,7 +871,17 @@ impl Router {
             return Ok(self.call_orchestrator_tool(name, &arguments).await);
         }
 
+        // Carried out here, after the call, on this machine: the game cannot write to it (#240).
+        let save_to = arguments
+            .remove(crate::files::SAVE_TO_ARGUMENT)
+            .and_then(|value| value.as_str().map(str::to_string));
+
         if requested_instance.as_deref() == Some(ALL_INSTANCES) {
+            if save_to.is_some() {
+                return Ok(tool_error(
+                    "saveTo copies one game's file, so it cannot go with instance 'all'. Name the instance.",
+                ));
+            }
             return Ok(self.fan_out(name, &arguments).await);
         }
 
@@ -1146,6 +1156,12 @@ impl Router {
                 } else {
                     last_progress.and_then(|progress| progress.message)
                 };
+                if !is_error {
+                    notes.extend(
+                        self.place_files(&instance, &mut result, save_to.as_deref(), declares_output_schema)
+                            .await,
+                    );
+                }
                 let thumbnail = self.keep_thumbnail(&result);
                 annotate_result(&mut result, &info.id, &info.label, declares_output_schema);
                 stamp_process(&mut result, info.pid, info.started_at.as_deref());
@@ -1460,6 +1476,186 @@ impl Router {
             }
             Err(message) => tool_error(&message),
         }
+    }
+
+    /// Carries out `saveTo` for the files a result describes, or says when a file is not on this
+    /// machine (#240). Returns the notes for the model; with no output schema in the way, the paths
+    /// written also go in the structured result as `savedTo`.
+    async fn place_files(
+        &self,
+        instance: &Arc<Instance>,
+        result: &mut Value,
+        save_to: Option<&str>,
+        declares_output_schema: bool,
+    ) -> Vec<String> {
+        use crate::files;
+        let found = result
+            .get("structuredContent")
+            .map(files::descriptors)
+            .unwrap_or_default();
+        let mut notes = Vec::new();
+        let Some(save_to) = save_to else {
+            // Only checked here when nobody asked for a copy: a path the agent cannot open, said as
+            // such, rather than discovered by a failed read later.
+            for descriptor in &found {
+                let local = {
+                    let descriptor = descriptor.clone();
+                    tokio::task::spawn_blocking(move || files::is_local(&descriptor))
+                        .await
+                        .unwrap_or(false)
+                };
+                if !local {
+                    notes.push(format!(
+                        "({} is on the game's machine, not this one. Pass saveTo, an absolute path here, \
+                         to have the orchestrator copy it.)",
+                        descriptor.path
+                    ));
+                }
+            }
+            return notes;
+        };
+        if found.is_empty() {
+            notes.push("(saveTo: this result names no file to copy.)".to_string());
+            return notes;
+        }
+        let several = found.len() > 1;
+        let mut saved = Vec::new();
+        for descriptor in &found {
+            match self.save_one(instance, descriptor, save_to, several).await {
+                Ok(target) => {
+                    notes.push(format!(
+                        "(Saved {} to {} on this machine: {} bytes, SHA-256 checked.)",
+                        descriptor.file_name(),
+                        target,
+                        descriptor.bytes
+                    ));
+                    saved.push(target);
+                }
+                Err(error) => notes.push(format!(
+                    "(saveTo failed for {}: {error:#}. The file is still at path on the game's machine.)",
+                    descriptor.path
+                )),
+            }
+        }
+        if !declares_output_schema
+            && !saved.is_empty()
+            && let Some(structured) = result.get_mut("structuredContent").and_then(Value::as_object_mut)
+        {
+            structured.insert(
+                "savedTo".into(),
+                if saved.len() == 1 {
+                    json!(saved[0])
+                } else {
+                    json!(saved)
+                },
+            );
+        }
+        notes
+    }
+
+    /// Copies one described file to where `save_to` says, fetching it from the game when it is not
+    /// on this machine. Returns the path written.
+    async fn save_one(
+        &self,
+        instance: &Arc<Instance>,
+        descriptor: &crate::files::Descriptor,
+        save_to: &str,
+        several: bool,
+    ) -> anyhow::Result<String> {
+        use crate::files;
+        let target = files::save_target(save_to, &descriptor.file_name(), several)
+            .map_err(|message| anyhow::anyhow!(message))?;
+        let local = {
+            let descriptor = descriptor.clone();
+            tokio::task::spawn_blocking(move || files::is_local(&descriptor)).await?
+        };
+        let bytes = if local {
+            tokio::fs::read(&descriptor.path).await?
+        } else {
+            self.fetch_file(instance, descriptor).await?
+        };
+        let written = target.clone();
+        tokio::task::spawn_blocking(move || files::write_atomically(&written, &bytes)).await??;
+        Ok(files::shown(&target))
+    }
+
+    /// A file a game handed out, read back in pieces through its `game_fetch_file` and checked
+    /// against the hash its result gave. Not gated and not recorded as activity: it is part of the
+    /// call that produced the file, which was.
+    pub async fn fetch_file(
+        &self,
+        instance: &Arc<Instance>,
+        descriptor: &crate::files::Descriptor,
+    ) -> anyhow::Result<Vec<u8>> {
+        use crate::files;
+        use base64::Engine;
+        if !instance.catalogue().has_tool(files::FETCH_TOOL) {
+            anyhow::bail!(
+                "instance '{}' has no {} (its MCMCP is older than this orchestrator), so its files cannot \
+                 be copied here",
+                instance.id(),
+                files::FETCH_TOOL
+            );
+        }
+        if descriptor.bytes > files::MAX_FETCH_BYTES {
+            anyhow::bail!(
+                "the file is {} bytes, over the {} bytes the orchestrator copies",
+                descriptor.bytes,
+                files::MAX_FETCH_BYTES
+            );
+        }
+        let mut bytes = Vec::with_capacity(descriptor.bytes as usize);
+        while (bytes.len() as u64) < descriptor.bytes || (descriptor.bytes == 0 && bytes.is_empty()) {
+            let offset = bytes.len() as u64;
+            let answer = instance
+                .request(
+                    "tools/call",
+                    Some(json!({
+                        "name": files::FETCH_TOOL,
+                        "arguments": {
+                            "path": descriptor.path,
+                            "offset": offset,
+                            "length": files::PIECE_BYTES,
+                        },
+                    })),
+                )
+                .await?;
+            if answer.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+                anyhow::bail!("{}", first_text(&answer).unwrap_or("the game refused to read it"));
+            }
+            let data = answer
+                .pointer("/structuredContent/data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("the game's answer carried no data"))?;
+            let piece = base64::engine::general_purpose::STANDARD.decode(data)?;
+            if piece.is_empty() {
+                if descriptor.bytes == 0 {
+                    break;
+                }
+                anyhow::bail!(
+                    "the file ended at {offset} bytes, short of the {}",
+                    descriptor.bytes
+                );
+            }
+            bytes.extend_from_slice(&piece);
+        }
+        if bytes.len() as u64 != descriptor.bytes || files::sha256_hex(&bytes) != descriptor.sha256 {
+            anyhow::bail!("the bytes read back do not match the file the tool described (it changed since)");
+        }
+        Ok(bytes)
+    }
+
+    /// [`Router::fetch_file`] for an instance named by id, for the pipeline runner.
+    pub async fn fetch_file_from(
+        &self,
+        instance_id: &str,
+        descriptor: &crate::files::Descriptor,
+    ) -> anyhow::Result<Vec<u8>> {
+        let instance = self
+            .registry
+            .get(instance_id)
+            .ok_or_else(|| anyhow::anyhow!("instance '{instance_id}' is not connected"))?;
+        self.fetch_file(&instance, descriptor).await
     }
 
     /// Starts a thumbnail of the screenshot a result carries, if it carries one, and returns the
@@ -2749,10 +2945,16 @@ fn screenshot_in(result: &Value) -> Option<Screenshot> {
     if let Some(bytes) = inline {
         return Some(Screenshot::Inline(bytes));
     }
-    let path = result
-        .get("structuredContent")
-        .and_then(|content| content.get("path"))
+    // A copy saveTo wrote here first: a game's own path may be on another machine (#240).
+    let structured = result.get("structuredContent");
+    let path = structured
+        .and_then(|content| content.get("savedTo"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            structured
+                .and_then(|content| content.get("path"))
+                .and_then(Value::as_str)
+        })
         .filter(|path| path.to_ascii_lowercase().ends_with(".png"))?;
     Some(Screenshot::File(std::path::PathBuf::from(path)))
 }
@@ -3908,6 +4110,121 @@ mod tests {
         }));
         calling.await.unwrap().expect("an answer");
         request
+    }
+
+    /// Answers one forwarded request with `result`, returning the request.
+    async fn answer_next(
+        alpha: &Arc<Instance>,
+        outbound: &mut tokio::sync::mpsc::Receiver<Value>,
+        result: Value,
+    ) -> Value {
+        let request = outbound.recv().await.expect("a request reaches the game");
+        alpha.complete(json!({
+            "jsonrpc": "2.0",
+            "id": jsonrpc::id_of(&request).unwrap(),
+            "result": result,
+        }));
+        request
+    }
+
+    #[tokio::test]
+    async fn save_to_copies_a_file_from_a_remote_game_here_in_pieces_and_checks_its_hash() {
+        use base64::Engine;
+        let (router, alpha, mut outbound) = router_with("alpha");
+        alpha.set_catalogue(Catalogue {
+            tools: vec![
+                json!({ "name": "server_plan_view", "description": "plan" }),
+                json!({ "name": crate::files::FETCH_TOOL, "description": "fetch" }),
+            ],
+            ..Catalogue::default()
+        });
+        let folder = std::env::temp_dir().join(format!("mcmcp-save-to-{}", std::process::id()));
+        let save_to = format!("{}/", crate::files::shown(&folder));
+        let calling = {
+            let router = Arc::clone(&router);
+            let save_to = save_to.clone();
+            tokio::spawn(async move {
+                router
+                    .handle(json!({
+                        "jsonrpc": "2.0", "id": "p1", "method": "tools/call",
+                        "params": { "name": "server_plan_view",
+                                    "arguments": { "x": 0, "z": 0, "inline": false, "saveTo": save_to } },
+                    }))
+                    .await
+            })
+        };
+        let picture = b"not really a png, but bytes".to_vec();
+        let described = json!({
+            "path": "/srv/other-machine/mcmcp-plans/plan-7.png",
+            "bytes": picture.len(),
+            "sha256": crate::files::sha256_hex(&picture),
+        });
+        let call = answer_next(
+            &alpha,
+            &mut outbound,
+            json!({ "content": [{"type": "text", "text": "{}"}], "structuredContent": described }),
+        )
+        .await;
+        assert!(
+            call["params"]["arguments"].get("saveTo").is_none(),
+            "saveTo is the orchestrator's to carry out, not the game's: {call}"
+        );
+        let (first, rest) = picture.split_at(10);
+        let fetch = answer_next(
+            &alpha,
+            &mut outbound,
+            json!({ "content": [], "structuredContent": {
+                "data": base64::engine::general_purpose::STANDARD.encode(first) } }),
+        )
+        .await;
+        assert_eq!(fetch["params"]["name"], crate::files::FETCH_TOOL);
+        assert_eq!(fetch["params"]["arguments"]["offset"], 0);
+        let second = answer_next(
+            &alpha,
+            &mut outbound,
+            json!({ "content": [], "structuredContent": {
+                "data": base64::engine::general_purpose::STANDARD.encode(rest) } }),
+        )
+        .await;
+        assert_eq!(second["params"]["arguments"]["offset"], 10);
+        let response = calling.await.unwrap().expect("an answer");
+        let saved = folder.join("plan-7.png");
+        assert_eq!(std::fs::read(&saved).unwrap(), picture);
+        assert_eq!(
+            response["result"]["structuredContent"]["savedTo"],
+            crate::files::shown(&saved)
+        );
+        assert!(text_of(&response["result"]).contains("SHA-256 checked"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn a_file_on_another_machine_is_called_out_when_no_copy_was_asked_for() {
+        let (router, alpha, mut outbound) = router_with("alpha");
+        alpha.set_catalogue(Catalogue {
+            tools: vec![json!({ "name": "server_plan_view", "description": "plan" })],
+            ..Catalogue::default()
+        });
+        let calling = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move {
+                router
+                    .handle(json!({
+                        "jsonrpc": "2.0", "id": "p2", "method": "tools/call",
+                        "params": { "name": "server_plan_view", "arguments": {} },
+                    }))
+                    .await
+            })
+        };
+        answer_next(
+            &alpha,
+            &mut outbound,
+            json!({ "content": [{"type": "text", "text": "{}"}], "structuredContent": {
+                "path": "/srv/nowhere-here/plan-8.png", "bytes": 3, "sha256": "abc" } }),
+        )
+        .await;
+        let response = calling.await.unwrap().expect("an answer");
+        assert!(text_of(&response["result"]).contains("not this one"));
     }
 
     #[tokio::test]

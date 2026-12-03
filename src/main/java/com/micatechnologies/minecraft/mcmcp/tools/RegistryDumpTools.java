@@ -15,8 +15,6 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
 import java.util.concurrent.Callable;
 import javax.annotation.Nullable;
@@ -85,6 +83,7 @@ public final class RegistryDumpTools {
                 .string("namespace", "Decode every block of this namespace into a file instead.")
                 .array("metas", "Only these metadata values (0-15). Default all 16.",
                     Json.obj("type", "integer"))
+                .string("saveTo", FileResults.SAVE_TO_DESCRIPTION + " With namespace.")
                 .build())
             .readOnly()
             .closedWorld()
@@ -147,8 +146,7 @@ public final class RegistryDumpTools {
                     result.addProperty("namespace", namespace);
                     result.addProperty("blocks", count);
                     result.addProperty("file", target.getAbsolutePath());
-                    result.addProperty("bytes", bytes.length);
-                    result.addProperty("sha256", sha256(bytes));
+                    FileResults.describe(context, result, target, bytes);
                     return ToolResult.structured(result);
                 }
                 // The block registry has a default (air), so getValue never says "missing".
@@ -272,6 +270,7 @@ public final class RegistryDumpTools {
                 .bool("display_names", "Include the translated display name of every block and "
                     + "item (default true). Turn off to compare two builds whose language files "
                     + "differ deliberately.")
+                .string("saveTo", FileResults.SAVE_TO_DESCRIPTION)
                 .required("namespace")
                 .build())
             .readOnly()
@@ -319,8 +318,7 @@ public final class RegistryDumpTools {
                 result.addProperty("namespace", namespace);
                 result.addProperty("side", context.getSide().id());
                 result.addProperty("file", target.getAbsolutePath());
-                result.addProperty("bytes", bytes.length);
-                result.addProperty("sha256", sha256(bytes));
+                FileResults.describe(context, result, target, bytes);
                 result.add("counts", dump.getAsJsonObject("counts"));
                 result.add("mods", dump.getAsJsonArray("mods"));
                 return ToolResult.structured(result);
@@ -597,19 +595,6 @@ public final class RegistryDumpTools {
         } catch (ReflectiveOperationException | RuntimeException e) {
             Mcmcp.LOGGER.warn("Could not read the tile entity registry for a dump: {}", e.toString());
             return null;
-        }
-    }
-
-    private static String sha256(byte[] bytes) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            StringBuilder hex = new StringBuilder();
-            for (byte b : digest.digest(bytes)) {
-                hex.append(String.format("%02x", b));
-            }
-            return hex.toString();
-        } catch (NoSuchAlgorithmException e) {
-            return "";
         }
     }
 }

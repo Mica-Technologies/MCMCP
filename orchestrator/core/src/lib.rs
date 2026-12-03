@@ -26,6 +26,7 @@ pub mod event_hub;
 pub mod event_relay;
 pub mod events;
 pub mod events_ws;
+pub mod files;
 pub mod flight;
 pub mod instance;
 pub mod jsonrpc;

@@ -1781,8 +1781,16 @@ impl Exec {
                     && let Some(copy) = copy
                 {
                     let target = resolve_path(ctx.cwd.as_deref(), &expand_text(&copy.directory)?);
-                    match images::copy_all(&images::files_in(&value), copy, &target) {
-                        Ok(written) => files = written,
+                    match self.bring_here(&value, images::files_in(&value)).await {
+                        Ok((here, scratch)) => {
+                            match images::copy_all(&here, copy, &target) {
+                                Ok(written) => files = written,
+                                Err(error) => failures.push(format!("copyTo: {error:#}")),
+                            }
+                            if let Some(scratch) = scratch {
+                                let _ = std::fs::remove_dir_all(scratch);
+                            }
+                        }
                         Err(error) => failures.push(format!("copyTo: {error:#}")),
                     }
                 }
@@ -1850,6 +1858,38 @@ impl Exec {
     // ------------------------------------------------------------------
     // Tool calls
     // ------------------------------------------------------------------
+
+    /// The files a step's result names, each as a path on this machine: a remote game's file (a
+    /// companion server's plan view) is fetched into a scratch folder first, by the hash its result
+    /// gave (#240). Returns the paths and the scratch folder to remove once they are copied.
+    async fn bring_here(&self, value: &Value, listed: Vec<String>) -> Result<(Vec<String>, Option<PathBuf>)> {
+        let described = crate::files::descriptors(value);
+        let instance = value.get("instance").and_then(Value::as_str);
+        let mut here = Vec::new();
+        let mut scratch: Option<PathBuf> = None;
+        for (index, file) in listed.into_iter().enumerate() {
+            let remote = !Path::new(&file).is_file();
+            let descriptor = described.iter().find(|descriptor| descriptor.path == file);
+            match (remote, descriptor, instance) {
+                (true, Some(descriptor), Some(instance)) => {
+                    let bytes = self.router.fetch_file_from(instance, descriptor).await?;
+                    let folder = scratch.get_or_insert_with(|| {
+                        std::env::temp_dir().join(format!(
+                            "mcmcp-pipeline-{}-{}",
+                            std::process::id(),
+                            self.pipelines.next_request.fetch_add(1, Ordering::Relaxed)
+                        ))
+                    });
+                    let path = folder.join(format!("{index}")).join(descriptor.file_name());
+                    crate::files::write_atomically(&path, &bytes)?;
+                    here.push(path.display().to_string());
+                }
+                // A local file, or one with no description to fetch it by: copy_all says which.
+                _ => here.push(file),
+            }
+        }
+        Ok((here, scratch))
+    }
 
     /// One tool call through the router, as this pipeline. Waits out a busy server and a game that
     /// is away; pauses the pipeline on an emergency stop.

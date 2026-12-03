@@ -64,8 +64,9 @@ pub fn copy_all(files: &[String], copy: &CopyTo, directory: &Path) -> Result<Vec
         let source = Path::new(file);
         if !source.is_file() {
             bail!(
-                "{file} is not a file on this machine. copyTo can only copy what a game on this machine \
-                 saved; a remote game's files stay on its own disk."
+                "{file} is not a file on this machine, and the result gave no size and hash to fetch it \
+                 by. A remote game's files are copied when its MCMCP describes them (bytes and sha256 \
+                 beside the path); screenshots of a remote client are not."
             );
         }
         let stem = source
