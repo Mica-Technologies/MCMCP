@@ -115,6 +115,9 @@ pub enum Kind {
         wait_minutes: u64,
         lease_seconds: u64,
         purpose: Option<String>,
+        /// A game client whose keyboard and mouse are locked while the block runs, and given back
+        /// however it ends: what a bringPlayer trip needs while the game window has focus.
+        input_lock: Option<String>,
         steps: Vec<Step>,
     },
     Sleep {
@@ -201,6 +204,7 @@ const PLAYER_FIELDS: &[&str] = &[
     "waitMinutes",
     "leaseSeconds",
     "purpose",
+    "inputLock",
 ];
 const FOREACH_FIELDS: &[&str] = &["items", "as", "with"];
 
@@ -523,6 +527,7 @@ fn step_of(value: &Value, index: usize, parent: &str, count: &mut usize) -> Resu
                     .unwrap_or(300)
                     .clamp(30, 3600),
                 purpose: string(player, "purpose").map_err(&named)?,
+                input_lock: string(player, "inputLock").map_err(&named)?,
                 steps,
             }
         }

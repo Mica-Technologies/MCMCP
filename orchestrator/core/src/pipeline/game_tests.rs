@@ -109,6 +109,7 @@ fn answer(game: &mut Game, name: &str, arguments: &Value) -> Value {
         }
         "server_job_resume" | "server_job_cancel" => ok(json!({"id": arguments["id"]})),
         "server_verify" => ok(json!({"differ": 0, "checked": 12})),
+        "client_input_lock" => ok(json!({"locked": arguments["locked"]})),
         _ => error("unknown tool", json!({})),
     }
 }
@@ -165,6 +166,7 @@ fn bench(name: &str, game: Game) -> Bench {
             tool("server_job_resume", &["id"], false),
             tool("server_job_cancel", &["id"], false),
             tool("server_verify", &["target", "leaseToken"], true),
+            tool("client_input_lock", &["op", "locked", "seconds", "reason"], false),
         ],
         ..Catalogue::default()
     });
@@ -345,6 +347,31 @@ async fn a_player_block_queues_for_the_lease_hands_on_its_token_and_releases_it(
     assert_eq!(leases.last().unwrap()["op"], "release");
     assert!(!bench.game.lock().unwrap().lease_held);
     assert_eq!(run.items[0].step("as.check").unwrap().status, Status::Ok);
+}
+
+#[tokio::test]
+async fn a_player_block_gives_the_input_lock_back_even_when_a_step_fails() {
+    let bench = bench("inputlock", Game::default());
+    let run = bench
+        .run(json!({"instance": "srv", "steps": [
+            {"id": "as", "player": {"name": "Builder", "inputLock": "srv"}, "steps": [
+                {"id": "check", "tool": "server_verify", "args": {"target": "wing"}, "expect": {"differ": 1}},
+            ]},
+        ]}))
+        .await;
+    assert_eq!(run.state, State::Failed, "{}", run.summary(now_millis()));
+    // The unlock is sent without waiting on it, so give it a moment to arrive.
+    for _ in 0..50 {
+        if bench.called("client_input_lock").len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let locks = bench.called("client_input_lock");
+    assert_eq!(locks.len(), 2, "{locks:?}");
+    assert_eq!(locks[0]["locked"], true);
+    assert_eq!(locks[1]["locked"], false);
+    assert!(!bench.game.lock().unwrap().lease_held);
 }
 
 #[tokio::test]

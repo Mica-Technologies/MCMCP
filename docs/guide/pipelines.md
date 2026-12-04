@@ -103,7 +103,7 @@ Each step does exactly one of these things:
 
 `player`
 :   A block of steps that runs while the pipeline holds a player's lease:
-    `{player: {name, slots?, waitMinutes? (30), leaseSeconds? (300), instance?, purpose?}, steps: [...]}`.
+    `{player: {name, slots?, waitMinutes? (30), leaseSeconds? (300), instance?, purpose?, inputLock?}, steps: [...]}`.
     See [Players](#players).
 
 `sleep`, `note`
@@ -161,6 +161,9 @@ player's [lease](../reference/tools.md#server_player_lease) and queues for it, k
 - If the lease is lost, the pipeline stops before the next step that needs it.
 - A step that moves a player (`server_teleport_player`, or `bringPlayer`) is refused at submit unless
   it is inside a player block.
+- `inputLock: "<client instance>"` locks that game client's keyboard and mouse for the block and gives
+  them back however it ends, even on a failure or a cancel. `bringPlayer` needs it while the game
+  window has focus, because a person may be playing.
 - A `client_screenshot` from a far camera does not need `bringPlayer` on a server whose MCMCP has
   [`server_camera_chunks`](../reference/tools.md#server_camera_chunks): it is a remote camera, which
   streams that place's chunks for the shot and leaves the player where they are, so it needs no player

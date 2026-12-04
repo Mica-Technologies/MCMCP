@@ -1046,6 +1046,8 @@ impl Pipelines {
         if let Some(run) = self.get(id) {
             self.announce(&run, true);
         }
+        // Made at once, so the folder the summary names exists even before a step writes a log.
+        let _ = std::fs::create_dir_all(self.run_directory(id).join("logs"));
         let exec = Exec {
             pipelines: Arc::clone(self),
             router,
@@ -2541,6 +2543,7 @@ impl Exec {
             wait_minutes,
             lease_seconds,
             purpose,
+            input_lock,
             steps,
         } = &step.kind
         else {
@@ -2717,7 +2720,49 @@ impl Exec {
             })
         };
         let outer = ctx.lease.replace(lease);
-        let outcome = self.run_steps(steps, ctx, false).await;
+        // The client's input lock, when asked for: taken with the lease, given back with it.
+        let locked = match input_lock {
+            Some(client) => {
+                let client = template::expand_text(client, &ctx.scope).unwrap_or_else(|_| client.clone());
+                let mut lock = Map::new();
+                lock.insert("op".into(), json!("set"));
+                lock.insert("locked".into(), json!(true));
+                lock.insert("seconds".into(), json!(lease_seconds));
+                lock.insert("reason".into(), json!(purpose));
+                match self
+                    .call(step, "client_input_lock", lock, Some(&client), true)
+                    .await
+                {
+                    Ok(called) if !called.is_error => Ok(Some(client)),
+                    Ok(called) => Err(Halt::Failed {
+                        step: step.id.clone(),
+                        kind: "gate",
+                        message: format!(
+                            "could not lock {client}'s input: {}",
+                            called.text.chars().take(300).collect::<String>()
+                        ),
+                    }),
+                    Err(halt) => Err(halt),
+                }
+            }
+            None => Ok(None),
+        };
+        let outcome = match &locked {
+            Ok(_) => self.run_steps(steps, ctx, false).await,
+            Err(_) => Ok(()),
+        };
+        let outcome = match locked {
+            Ok(Some(client)) => {
+                let mut unlock = Map::new();
+                unlock.insert("op".into(), json!("set"));
+                unlock.insert("locked".into(), json!(false));
+                // Spawned, so a cancelled pipeline still gives the person their keyboard back.
+                self.fire("client_input_lock", unlock, Some(&client));
+                outcome
+            }
+            Ok(None) => outcome,
+            Err(halt) => Err(halt),
+        };
         ctx.lease = outer;
         keepalive.abort();
         // Released however the block ended, so nothing holds the player after the pipeline stops.
@@ -3507,6 +3552,8 @@ And exactly one of:
      holds server_player_lease while its steps run; tool steps get leaseToken, run steps get
      MCMCP_LEASE_TOKEN / MCMCP_LEASE_PLAYER; not granted in time -> the pipeline pauses.
      A step that moves a player (server_teleport_player, bringPlayer) must be inside one.
+     inputLock: "<client instance>" locks that client's keyboard and mouse for the block (bringPlayer
+     needs it while the game window has focus) and always gives them back.
   {sleep: seconds}   {note: "text"}
 
 expect: {"path.in.result": value | {eq, ne, min, max, lt, gt, in, contains, matches, exists, len, minLen, maxLen}}
