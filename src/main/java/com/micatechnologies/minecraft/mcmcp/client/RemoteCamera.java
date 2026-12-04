@@ -61,16 +61,27 @@ public final class RemoteCamera {
         final Set<Long> attempted = new LinkedHashSet<>();
         /** Every chunk a view of this scope asked for, still held: a later view needing only these reuses them. */
         final Set<Long> covered = new LinkedHashSet<>();
+        /** Chunks a stream of this scope asked for and did not get: what a later view's error names. */
+        final Set<Long> unsent = new LinkedHashSet<>();
+        /** Counts that add up: see {@link CameraChunks.Tally}. */
+        final CameraChunks.Tally tally = new CameraChunks.Tally();
         int dimension = Integer.MIN_VALUE;
         int viewDistance = -1;
-        int streamed;
+        /** Whether the server would not load chunks for this player, so sent only those it had loaded. */
+        boolean loadRefused;
         int views;
         long millis;
-        int dropped;
-        int keptWatched;
-        int droppedHere;
-        int leftHeld;
         boolean drewRemotely;
+    }
+
+    /**
+     * Whether a view of the screenshot call running now drew remotely, so the renderer's grid went to a
+     * far camera and back and the sections near the player may be left unbuilt (#244): a later view
+     * near home has to have them queued before its frame is read.
+     */
+    public static boolean gridMayHaveMoved() {
+        Scope scope = open;
+        return scope != null && scope.drewRemotely;
     }
 
     /**
@@ -94,9 +105,23 @@ public final class RemoteCamera {
         @Nullable
         public final JsonObject report;
 
+        /**
+         * When the server was asked for the camera's own chunk and it did not arrive: what a view refused
+         * for standing outside the client's chunks says instead of blaming the render distance. Null
+         * otherwise.
+         */
+        @Nullable
+        private String cameraNotSent;
+
         Prepared(CameraChunks.Decision decision, @Nullable JsonObject report) {
             this.decision = decision;
             this.report = report;
+        }
+
+        /** Why the camera's chunk is not here, when a stream asked for it; null when none did. */
+        @Nullable
+        public String cameraNotSent() {
+            return cameraNotSent;
         }
 
         /** Whether the view's chunks are fresh from the server, so the usual refresh is not needed. */
@@ -144,11 +169,21 @@ public final class RemoteCamera {
             return new Prepared(decision, null);
         }
         JsonObject report = new JsonObject();
+        final int cameraX = MathHelper.floor(from[0]);
+        final int cameraY = MathHelper.floor(from[1]);
+        final int cameraZ = MathHelper.floor(from[2]);
+        final long cameraKey = ChunkKeys.of(cameraX >> 4, cameraZ >> 4);
         if (decision == CameraChunks.Decision.REUSE) {
             report.addProperty("reused", planKeys.size());
             scope.views++;
             scope.drewRemotely = true;
-            return new Prepared(decision, report);
+            Prepared prepared = new Prepared(decision, report);
+            if (scope.unsent.contains(cameraKey)) {
+                report.addProperty("cameraChunkNotSent", true);
+                prepared.cameraNotSent = CameraChunks.notSentMessage(cameraX, cameraY, cameraZ, cameraX >> 4,
+                    cameraZ >> 4, 0, 0, 0, 0, -1, scope.loadRefused, true);
+            }
+            return prepared;
         }
         if (decision == CameraChunks.Decision.UNAVAILABLE) {
             report.addProperty("unavailable", unavailable);
@@ -160,8 +195,13 @@ public final class RemoteCamera {
         }
         if (scope.dimension != Integer.MIN_VALUE && scope.dimension != state[2]) {
             // The player changed dimension between views: what the scope added went with the old world.
+            // 'attempted' too: its keys name chunks of the old world, and closing would drop the new
+            // world's chunks of the same coordinates.
+            scope.tally.recordGone(scope.pending);
             scope.pending.clear();
             scope.covered.clear();
+            scope.attempted.clear();
+            scope.unsent.clear();
         }
         scope.dimension = state[2];
         long started = System.currentTimeMillis();
@@ -183,6 +223,7 @@ public final class RemoteCamera {
         List<Long> sent = new ArrayList<>();
         int live = 0;
         int notLoaded = 0;
+        int ungenerated = 0;
         String failure = null;
         for (int i = 0; i < plan.size(); i++) {
             context.reportProgress(i, plan.size(), "streaming the camera's chunks from the server");
@@ -204,22 +245,40 @@ public final class RemoteCamera {
             sent.addAll(keysOf(Json.getArray(answer, "sentChunks")));
             live += Json.getInt(answer, "live", 0);
             notLoaded += Json.getInt(answer, "notLoaded", 0);
+            JsonObject loading = Json.getObject(answer, "load");
+            if (loading != null) {
+                ungenerated += Json.getInt(loading, "ungenerated", 0);
+            }
+            if (Json.getBoolean(answer, "loadRefused", false)) {
+                scope.loadRefused = true;
+            }
             int distance = Json.getInt(answer, "viewDistance", -1);
             if (distance > 0) {
                 scope.viewDistance = distance;
             }
         }
-        Set<Long> added = CameraChunks.added(sent, heldBefore);
+        // Distinct: a view's two boxes overlap, and the list repeats what lies in both.
+        Set<Long> distinct = new LinkedHashSet<>(sent);
+        Set<Long> added = scope.tally.recordSent(distinct, heldBefore);
         scope.pending.addAll(added);
+        Set<Long> missingNow = new LinkedHashSet<>(planKeys);
+        missingNow.removeAll(distinct);
+        missingNow.removeAll(heldBefore);
+        scope.unsent.removeAll(distinct);
         if (failure == null) {
+            // Asked for in full and not sent: a later view reusing these says why its camera has none.
+            scope.unsent.addAll(missingNow);
             scope.covered.addAll(planKeys);
         }
         int arrived = awaitArrival(context, added);
         long millis = System.currentTimeMillis() - started;
-        scope.streamed += sent.size();
         scope.millis += millis;
         scope.views++;
-        report.addProperty("chunksStreamed", sent.size());
+        report.addProperty("chunksStreamed", distinct.size());
+        int alreadyHeld = distinct.size() - added.size();
+        if (alreadyHeld > 0) {
+            report.addProperty("alreadyHeld", alreadyHeld);
+        }
         report.addProperty("ms", millis);
         if (live > 0) {
             report.addProperty("live", live);
@@ -227,8 +286,20 @@ public final class RemoteCamera {
         if (notLoaded > 0) {
             report.addProperty("notSent", notLoaded);
         }
+        if (ungenerated > 0) {
+            report.addProperty("ungenerated", ungenerated);
+        }
+        if (scope.loadRefused) {
+            report.addProperty("loadRefused", true);
+        }
         if (arrived < added.size()) {
             report.addProperty("notArrived", added.size() - arrived);
+        }
+        // The camera's own chunk asked for and not sent: the view will be refused, and must say why.
+        // Only for a stream that ran to the end: one that failed part way may never have reached it.
+        boolean cameraNotSent = failure == null && !heldBefore.contains(cameraKey) && !distinct.contains(cameraKey);
+        if (cameraNotSent) {
+            report.addProperty("cameraChunkNotSent", true);
         }
         if (failure != null) {
             report.addProperty(sent.isEmpty() ? "unavailable" : "incomplete", failure);
@@ -237,7 +308,12 @@ public final class RemoteCamera {
             }
         }
         scope.drewRemotely = true;
-        return new Prepared(CameraChunks.Decision.STREAM, report);
+        Prepared prepared = new Prepared(CameraChunks.Decision.STREAM, report);
+        if (cameraNotSent) {
+            prepared.cameraNotSent = CameraChunks.notSentMessage(cameraX, cameraY, cameraZ, cameraX >> 4, cameraZ >> 4,
+                planKeys.size(), distinct.size(), live, notLoaded, ungenerated, scope.loadRefused, false);
+        }
+        return prepared;
     }
 
     /**
@@ -256,25 +332,23 @@ public final class RemoteCamera {
             Set<Long> held = scope.attempted.isEmpty() ? new LinkedHashSet<>()
                 : context.onGameThreadFollowUp(() -> heldOf(scope.attempted));
             Set<Long> toDrop = CameraChunks.toDrop(scope.pending, scope.attempted, held);
+            int unlisted = 0;
+            for (long key : toDrop) {
+                if (!scope.pending.contains(key)) {
+                    unlisted++;
+                }
+            }
+            scope.tally.recordUnlisted(unlisted);
+            boolean attemptedAny = !scope.attempted.isEmpty();
             if (!toDrop.isEmpty()) {
                 drop(context, scope, toDrop);
             }
-            if (!scope.drewRemotely && scope.attempted.isEmpty()) {
+            if (!scope.drewRemotely && !attemptedAny) {
                 return null;
             }
             // The grid went to the camera and back, or may have: the player's own sections are queued.
             long ticket = ChunkRenderHealth.requestRemeshAtHome();
-            JsonObject summary = new JsonObject();
-            summary.addProperty("views", scope.views);
-            summary.addProperty("chunksStreamed", scope.streamed);
-            summary.addProperty("ms", scope.millis);
-            summary.addProperty("dropped", scope.dropped + scope.droppedHere);
-            if (scope.keptWatched > 0) {
-                summary.addProperty("keptWatched", scope.keptWatched);
-            }
-            if (scope.leftHeld > 0) {
-                summary.addProperty("leftHeld", scope.leftHeld);
-            }
+            JsonObject summary = summaryOf(scope);
             try {
                 int remeshed = ChunkRenderHealth.awaitRemeshAtHome(ticket, 3000L);
                 if (remeshed >= 0) {
@@ -298,6 +372,40 @@ public final class RemoteCamera {
                 open = null;
             }
         }
+    }
+
+    /**
+     * A scope's counts for the result. They add up:
+     * {@code chunksStreamed + unlisted == dropped + keptWatched + leftHeld + alreadyHeld + goneWithWorld},
+     * each of the last five named only when it is not 0.
+     */
+    private static JsonObject summaryOf(Scope scope) {
+        CameraChunks.Tally tally = scope.tally;
+        JsonObject summary = new JsonObject();
+        summary.addProperty("views", scope.views);
+        summary.addProperty("chunksStreamed", tally.streamed);
+        summary.addProperty("ms", scope.millis);
+        summary.addProperty("dropped", tally.dropped);
+        if (tally.keptWatched > 0) {
+            summary.addProperty("keptWatched", tally.keptWatched);
+        }
+        if (tally.leftHeld > 0) {
+            summary.addProperty("leftHeld", tally.leftHeld);
+        }
+        if (tally.alreadyHeld > 0) {
+            summary.addProperty("alreadyHeld", tally.alreadyHeld);
+        }
+        if (tally.unlisted > 0) {
+            summary.addProperty("unlisted", tally.unlisted);
+        }
+        if (tally.goneWithWorld > 0) {
+            summary.addProperty("goneWithWorld", tally.goneWithWorld);
+        }
+        if (!tally.balanced()) {
+            // Never expected; said rather than hidden, so a wrong count is reported, not trusted.
+            summary.addProperty("countsUnbalanced", true);
+        }
+        return summary;
     }
 
     /** Drops {@code keys} from this client: through the server where it can, here where it cannot. */
@@ -324,8 +432,8 @@ public final class RemoteCamera {
                     undone.addAll(piece);
                     continue;
                 }
-                scope.dropped += Json.getInt(structured, "dropped", 0);
-                scope.keptWatched += Json.getInt(structured, "keptWatched", 0);
+                scope.tally.recordServerDrop(piece, Json.getInt(structured, "dropped", 0),
+                    Json.getInt(structured, "keptWatched", 0));
             }
             catch (RuntimeException e) {
                 undone.addAll(piece);
@@ -350,6 +458,8 @@ public final class RemoteCamera {
         context.onGameThreadFollowUp(() -> {
             Minecraft mc = Minecraft.getMinecraft();
             if (mc.world == null || mc.player == null || mc.player.dimension != scope.dimension) {
+                // The client let go of that world, and these chunks with it.
+                scope.tally.recordGone(keys);
                 return null;
             }
             int distance = scope.viewDistance > 0 ? scope.viewDistance
@@ -361,8 +471,7 @@ public final class RemoteCamera {
                 // Vanilla's own unload: the chunk's tile entities and entities leave the world with it.
                 mc.world.doPreChunk(ChunkKeys.x(key), ChunkKeys.z(key), false);
             }
-            scope.droppedHere += safe.size();
-            scope.leftHeld += keys.size() - safe.size();
+            scope.tally.recordLocalDrop(keys, safe.size());
             return null;
         });
     }
@@ -399,6 +508,7 @@ public final class RemoteCamera {
         args.addProperty("toZ", box[3]);
         args.addProperty("load", true);
         JsonObject result;
+        boolean loadRefused = false;
         try {
             result = call(context, args, 90_000L);
         }
@@ -418,6 +528,7 @@ public final class RemoteCamera {
             if (why.contains("load: true needs")) {
                 // No 'load' access: the chunks the server has loaded can still be sent.
                 args.remove("load");
+                loadRefused = true;
                 result = call(context, args, 60_000L);
                 if (Json.getBoolean(result, "isError", false)) {
                     throw new IllegalStateException(ClientCompanion.textOf(result));
@@ -430,6 +541,10 @@ public final class RemoteCamera {
         JsonObject structured = Json.getObject(result, "structuredContent");
         if (structured == null || !structured.has("sentChunks")) {
             throw new IllegalStateException("The server's answer had no sentChunks.");
+        }
+        if (loadRefused) {
+            // Ours, not the server's: what the error for a camera chunk that never came says.
+            structured.addProperty("loadRefused", true);
         }
         return structured;
     }

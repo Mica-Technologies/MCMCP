@@ -3535,6 +3535,14 @@ camera's and its build queue has stayed empty across frames after they arrived; 
 is not enough, since chunks still on their way from the server are not queued yet. When some never
 arrived, `view.chunksMissingAtCamera` says how many.
 
+An empty queue is not enough for another reason too: when the renderer's grid follows the camera, every
+section it moves is left with no mesh and nothing queued to build it. So every view, once the grid
+stands at its camera, queues the sections the move left unbuilt (`view.remeshedSections`), again if
+the grid moves after, and counts as settled only after that. This is what draws a view near the
+player correctly after a far view of the same call: a contact sheet's frame at home after a remote
+frame was a strip of terrain in a void. A sheet's view without `from`, after a remote view, waits for
+the same round the player.
+
 `hideHud: true` does the same for an ordinary shot from the player's eyes, as F1 does. Setting
 `hideGUI` alone is not enough: vanilla still draws the whole in-game overlay, chat included, whenever
 a screen is open. So for the capture the overlay and the open screen's drawing are cancelled outright,
@@ -3570,9 +3578,26 @@ sections, left unbuilt by the renderer's grid going to the camera and back, are 
 (`sectionsRemeshedAtHome`), so the player's view is not left void.
 
 `view.remoteCamera` reports `chunksStreamed`, `ms`, `dropped`, `entitiesShown: false`, and any `notSent` (chunks the server
-has not generated or could not load), `notArrived`, `keptWatched` and `leftHeld`. A contact sheet or a
+has not generated or could not load; `ungenerated` of them never generated, and `loadRefused` when the
+player has no `load` access, so only chunks the server had loaded could be sent), `notArrived`,
+`keptWatched` and `leftHeld`. A contact sheet or a
 burst streams once per place and drops once, at the end, and its result carries one `remoteCamera`
 for the whole call; a view whose chunks an earlier view of the same call streamed says `reused`.
+
+The counts add up: `chunksStreamed + unlisted = dropped + keptWatched + leftHeld + alreadyHeld +
+goneWithWorld`. `chunksStreamed` counts distinct chunks put on the client, once each, where two views
+or a view's two boxes overlap; a chunk dropped part way through a sheet and streamed again counts
+again. The rest are named only when not 0: `alreadyHeld`, sent fresh but held by the client before
+and so kept; `keptWatched`, kept by the server because the player is being sent them; `leftHeld`, too
+near the player to drop without the server; `unlisted`, sent by a stream that failed part way
+without listing them, and dropped; `goneWithWorld`, let go with the world when the player left or
+changed dimension. `countsUnbalanced: true` would mean a bug in this counting.
+
+When the server has nothing to send for the camera's own chunk (never generated, or not loaded and
+loading not allowed), the view is refused saying so, with the counts and what to do: give the player
+`load` access, pass `bringPlayer: true`, or pregenerate with
+[`server_pregen_chunks`](#server_pregen_chunks). `view.remoteCamera.cameraChunkNotSent` is `true`. In
+a contact sheet that view's entry in `failed` carries the same message and its `remoteCamera`.
 Entities are not streamed (the server sends them by distance from the player), so item frames,
 paintings, armour stands and mobs are missing from a remote frame. The chunks are a snapshot: blocks
 that change during the call are not sent. In singleplayer the integrated server streams in the same
@@ -3585,7 +3610,9 @@ turns it off.
 the chunks there load, waits for them, captures, and puts the player back where they were, facing the
 same way and flying or not as before. Where they started is taken once, before the first move, and
 the trip always goes back there (#235): the result says `startedAt`, `hops` (moves made, the first
-included), `returnedHome` and, when they are home, `playerReturnedTo`. A move out that the server
+included), `returnedHome` and, when they are home, `playerReturnedTo`. These are at the top level of
+the structured result, for one shot and a contact sheet alike, and also when the shot itself was
+refused after the trip; a single shot keeps a copy under `view`, where it had them first. A move out that the server
 started and had not finished when it answered, or never answered, may still be made later, so the
 player is sent home behind it before the call reports its failure. Back home, the render sections the
 move left with no mesh are queued for building (`sectionsRemeshedAtHome`), so the world is drawn
@@ -4491,9 +4518,9 @@ The client also runs this check by itself 6 and 16 seconds after any jump of 64 
 whether MCMCP's teleport or anyone else's, and queues the stranded sections 1.5 seconds after it. It
 logs what it found, and heals it while [`display.healChunksAfterTeleport`](configuration.md) is on
 (the default). A `client_screenshot` with `bringPlayer` queues them as soon as the player is home
-(`sectionsRemeshedAtHome`). A `client_screenshot` whose meshes have not settled halfway through its
-wait queues them round the camera (`remeshedSections`), or else rebuilds every mesh once, and says
-`rebuiltMeshes: true`.
+(`sectionsRemeshedAtHome`). Every `client_screenshot` with `from` queues them round the camera as
+soon as the grid stands there (`remeshedSections`); one whose meshes have still not settled halfway
+through its wait tries that again, or else rebuilds every mesh once, and says `rebuiltMeshes: true`.
 
 !!! warning "Loading returns before the world is ready"
 

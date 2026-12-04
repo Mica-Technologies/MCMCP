@@ -240,6 +240,155 @@ public final class CameraChunks {
         return out;
     }
 
+    /**
+     * What one remote-camera scope did with chunks, counted so the numbers add up:
+     * {@code chunksStreamed + unlisted == dropped + keptWatched + leftHeld + alreadyHeld + goneWithWorld}.
+     *
+     * <p>A stream's list repeats a chunk where a view's two boxes overlap, and a later view of a sheet is
+     * sent again chunks an earlier view put on the client; summing list lengths counted those twice, and
+     * {@code chunksStreamed} came out above {@code dropped} with nothing to say why. Here a chunk counts
+     * once for each time it is put on the client: again only after it has been dropped.
+     */
+    public static final class Tally {
+        /** Chunks counted as streamed and not dropped since, the added and the already held. */
+        private final Set<Long> counted = new java.util.HashSet<>();
+        /** Distinct chunks the scope's streams sent, a chunk counted again only after it was dropped. */
+        public int streamed;
+        /** Of {@link #streamed}, those this client held before it was sent them: refreshed, and kept. */
+        public int alreadyHeld;
+        /** Dropped through the server, or here. */
+        public int dropped;
+        /** Asked to be dropped, and kept by the server because the player is being sent them. */
+        public int keptWatched;
+        /** Could not be dropped here: too near the player to be sure the server is not sending them. */
+        public int leftHeld;
+        /**
+         * Chunks a stream that failed part way may have sent without listing them, found on the client
+         * at the end and dropped with the rest.
+         */
+        public int unlisted;
+        /** Let go with the world: the player left, or changed dimension, before they were dropped. */
+        public int goneWithWorld;
+
+        /**
+         * Counts one stream's answer.
+         *
+         * @param sent       the chunks it listed, repeats and all
+         * @param heldBefore which of them this client held before the stream
+         * @return the chunks it added to this client: what closing the scope drops
+         */
+        public Set<Long> recordSent(Collection<Long> sent, Set<Long> heldBefore) {
+            Set<Long> added = new LinkedHashSet<>();
+            for (long key : sent) {
+                if (heldBefore.contains(key)) {
+                    if (counted.add(key)) {
+                        streamed++;
+                        alreadyHeld++;
+                    }
+                    continue;
+                }
+                if (counted.add(key)) {
+                    streamed++;
+                }
+                added.add(key);
+            }
+            return added;
+        }
+
+        /** Chunks found on the client at the end that no stream listed, about to be dropped. */
+        public void recordUnlisted(int count) {
+            unlisted += count;
+        }
+
+        /**
+         * One drop call through the server: {@code asked} chunks named, of which it unloaded
+         * {@code dropped} and kept {@code keptWatched}. Any it did neither for went with the world (the
+         * player is gone, or in another dimension).
+         */
+        public void recordServerDrop(Collection<Long> asked, int dropped, int keptWatched) {
+            int unloaded = Math.min(asked.size(), Math.max(0, dropped));
+            int kept = Math.min(asked.size() - unloaded, Math.max(0, keptWatched));
+            this.dropped += unloaded;
+            this.keptWatched += kept;
+            goneWithWorld += asked.size() - unloaded - kept;
+            counted.removeAll(asked);
+        }
+
+        /** A drop done here: {@code dropped} of {@code asked} unloaded, the rest left held. */
+        public void recordLocalDrop(Collection<Long> asked, int dropped) {
+            int here = Math.min(asked.size(), Math.max(0, dropped));
+            this.dropped += here;
+            leftHeld += asked.size() - here;
+            counted.removeAll(asked);
+        }
+
+        /** Chunks the client let go of with its world before they could be dropped. */
+        public void recordGone(Collection<Long> keys) {
+            goneWithWorld += keys.size();
+            counted.removeAll(keys);
+        }
+
+        /** Whether every chunk counted in is counted out, the identity in the class comment. */
+        public boolean balanced() {
+            return streamed + unlisted == dropped + keptWatched + leftHeld + alreadyHeld + goneWithWorld;
+        }
+    }
+
+    /**
+     * Why a remote camera could not stand where it was put: the server was asked for the camera's chunk
+     * and had nothing to send. The old text said the camera was beyond what the client holds, which is
+     * what a remote camera exists to get round, and sent people looking for a render-distance problem.
+     *
+     * @param chunkX       the camera's chunk
+     * @param asked        chunks this view's streams asked for (0 when it reused an earlier view's)
+     * @param sent         of those, sent
+     * @param live         of those, already being sent to the player
+     * @param notSent      of those, not sent: not loaded on the server, or never generated
+     * @param ungenerated  of {@code notSent}, never generated, as the server counted them; -1 when unknown
+     * @param loadRefused  whether the server would not load chunks for this player, so only those it had
+     *                     loaded already could be sent
+     * @param reused       whether an earlier view of this call asked for this chunk, and this one did not
+     *                     ask again
+     */
+    public static String notSentMessage(int blockX, int blockY, int blockZ, int chunkX, int chunkZ, int asked,
+                                        int sent, int live, int notSent, int ungenerated, boolean loadRefused,
+                                        boolean reused) {
+        StringBuilder text = new StringBuilder();
+        text.append("The camera position ").append(blockX).append(", ").append(blockY).append(", ").append(blockZ)
+            .append(" is in chunk ").append(chunkX).append(", ").append(chunkZ).append(", which the server had "
+            + "nothing to send for. ");
+        if (reused) {
+            text.append("An earlier view of this call asked the server to stream it, as a remote camera, and it did "
+                + "not come. ");
+        }
+        else {
+            text.append("The remote camera asked the server to stream this view's ").append(asked)
+                .append(" chunks: ").append(sent).append(" sent, ").append(notSent).append(" not sent");
+            if (ungenerated > 0) {
+                text.append(" (").append(ungenerated).append(" never generated)");
+            }
+            if (live > 0) {
+                text.append(", ").append(live).append(" already being sent to the player");
+            }
+            text.append(". ");
+        }
+        if (loadRefused) {
+            text.append("This player has no 'load' access on the server, so only chunks it had loaded already could "
+                + "be sent, and this one was not loaded. ");
+        }
+        else {
+            text.append("The chunk was never generated (or never populated), or the server could not load it. ");
+        }
+        text.append("To draw it: ");
+        if (loadRefused) {
+            text.append("have this player given 'load' companion access, so the server loads the chunks for the "
+                + "camera; ");
+        }
+        text.append("pass bringPlayer: true, so the player's own visit generates and loads them; or pregenerate "
+            + "the area (server_pregen_chunks).");
+        return text.toString();
+    }
+
     /** Chunk keys as {@code [x0, z0, x1, z1, ...]}, the wire shape of a list of chunks. */
     public static int[] flatten(Collection<Long> keys) {
         int[] flat = new int[keys.size() * 2];

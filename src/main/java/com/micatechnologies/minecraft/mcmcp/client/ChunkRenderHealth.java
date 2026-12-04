@@ -270,6 +270,37 @@ public final class ChunkRenderHealth {
         return queued;
     }
 
+    /** What {@link #gridOrigin} returns when the renderer's grid cannot be read. */
+    public static final long GRID_UNREADABLE = Long.MIN_VALUE;
+
+    /**
+     * Where the renderer's grid stands: the lowest section origin on X and Z, packed as
+     * {@code x * 2^32 + z} in blocks. It changes whenever the grid moves, so a caller can tell whether
+     * it has queued a grid's stranded sections at this place already. Client thread.
+     *
+     * @return the origin, or {@link #GRID_UNREADABLE}
+     */
+    public static long gridOrigin(Minecraft mc) {
+        ViewFrustum frustum = frustum(mc.renderGlobal);
+        if (frustum == null || frustum.renderChunks == null || frustum.renderChunks.length == 0) {
+            return GRID_UNREADABLE;
+        }
+        int minX = Integer.MAX_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        for (RenderChunk renderChunk : frustum.renderChunks) {
+            if (renderChunk == null) {
+                continue;
+            }
+            BlockPos at = renderChunk.getPosition();
+            minX = Math.min(minX, at.getX());
+            minZ = Math.min(minZ, at.getZ());
+        }
+        if (minX == Integer.MAX_VALUE) {
+            return GRID_UNREADABLE;
+        }
+        return ((long) minX << 32) | (minZ & 0xFFFFFFFFL);
+    }
+
     /**
      * Asks the server, through the companion, to send this player the chunks within {@code radius}
      * again. Blocks: never call it on the client thread.

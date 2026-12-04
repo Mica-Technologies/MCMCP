@@ -143,9 +143,9 @@ public final class ClientDebugTools {
                 + "more frames than fit on one (sheets lists each with its frames). One call where several would "
                 + "each cost a turn and a full-size image. With bringPlayer, the player is moved on to each view "
                 + "whose chunks this client lacks, and home once at the end.\n\n"
-                + "With bringPlayer the result says where the player started (startedAt), how many moves the trip "
-                + "made (hops, the one to the first camera included), and whether they are back there "
-                + "(returnedHome).")
+                + "With bringPlayer the result says, at its top level, where the player started (startedAt), how "
+                + "many moves the trip made (hops, the one to the first camera included), and whether they are "
+                + "back there (returnedHome).")
             .schema(JsonSchema.object()
                 .string("name", "File name for the screenshot, without a path. '.png' is appended if "
                     + "missing. Defaults to a timestamped name.")
@@ -256,6 +256,9 @@ public final class ClientDebugTools {
                 // out of the framebuffer, which needs the GL context that only that thread holds.
                 final JsonObject view;
                 final JsonObject capture;
+                // With bringPlayer: startedAt, hops, returnedHome ... at the top of the result, where a
+                // contact sheet has them, as well as under 'view', where a single shot always had them.
+                final JsonObject tripFields = new JsonObject();
                 // The activity line is for the person at the screen. Kept out of the frame, and when
                 // it was on screen, one frame is let through first so the one read has not got it in.
                 try {
@@ -264,6 +267,9 @@ public final class ClientDebugTools {
                     }
                     if (!overriding) {
                         view = null;
+                        // A view of a contact sheet drawn from the player after a remote view: the grid
+                        // came home with nothing built (#244).
+                        settleAtPlayerIfGridMoved(context, new JsonObject());
                         capture = context.onGameThread(new Callable<JsonObject>() {
                             @Override
                             public JsonObject call() {
@@ -277,6 +283,8 @@ public final class ClientDebugTools {
                         final RemoteCamera.Scope ownScope = from != null ? RemoteCamera.enter() : null;
                         JsonObject closedScope = null;
                         JsonObject shot = null;
+                        // A refused view's structured result, which the trip's fields are added to.
+                        JsonObject refused = null;
                         try {
                         final double yawArgument = context.getDouble("yaw", Double.NaN);
                         final double pitchArgument = context.getDouble("pitch", Double.NaN);
@@ -321,11 +329,20 @@ public final class ClientDebugTools {
                         });
                         shot = view;
                         if (view.has("error")) {
+                            // Filled in with the trip's fields when the player is back, below.
+                            refused = failedShot(view, tripFields);
+                            if (remote != null && remote.cameraNotSent() != null) {
+                                // The server was asked for this chunk and had none to send: not a render
+                                // distance problem, which is what the plain refusal would say.
+                                view.addProperty("error", remote.cameraNotSent());
+                                return ToolResult.error(remote.cameraNotSent() + " Nothing was captured.")
+                                    .withStructured(refused);
+                            }
                             String unstreamed = remote != null && remote.report != null && remote.report.has("unavailable")
                                 ? " A remote camera was not possible: " + remote.report.get("unavailable").getAsString()
                                 + "." : "";
                             return ToolResult.error(view.get("error").getAsString() + unstreamed + " Nothing was "
-                                + "captured.");
+                                + "captured.").withStructured(refused);
                         }
                         try {
                             // A tick for the lightmap to pick up the new gamma, frames for the camera.
@@ -334,6 +351,9 @@ public final class ClientDebugTools {
                                 int settleMillis = context.getBoundedInt("settle_ms", 5000, 0, MAX_SETTLE_MILLIS);
                                 settleChunkMeshes(context, settleMillis, view, from, streamed);
                                 settleTileEntities(context, settleMillis, view, from);
+                            }
+                            else {
+                                settleAtPlayerIfGridMoved(context, view);
                             }
                             capture = context.onGameThread(new Callable<JsonObject>() {
                                 @Override
@@ -377,17 +397,29 @@ public final class ClientDebugTools {
                         }
                         finally {
                             if (broughtFrom != null) {
-                                // Back where they were even if the capture failed. Retried, and a
-                                // failure says so loudly: it leaves the player at the camera (#129).
-                                com.micatechnologies.minecraft.mcmcp.client.PlayerShuttle.back(context, broughtFrom,
-                                    from);
-                            }
-                        }
-                        if (broughtFrom != null) {
-                            broughtFrom.report(view);
-                            if (broughtFrom.turn.waitedFor != null) {
-                                view.addProperty("waitedForPlayerMs", broughtFrom.turn.waitedMillis);
-                                view.addProperty("waitedFor", broughtFrom.turn.waitedFor);
+                                try {
+                                    // Back where they were even if the capture failed. Retried, and a
+                                    // failure says so loudly: it leaves the player at the camera (#129).
+                                    com.micatechnologies.minecraft.mcmcp.client.PlayerShuttle.back(context,
+                                        broughtFrom, from);
+                                }
+                                finally {
+                                    // Here, so a shot refused after the trip says where the player is too:
+                                    // a pipeline gating on returnedHome needs it most then.
+                                    broughtFrom.report(tripFields);
+                                    if (broughtFrom.turn.waitedFor != null) {
+                                        tripFields.addProperty("waitedForPlayerMs", broughtFrom.turn.waitedMillis);
+                                        tripFields.addProperty("waitedFor", broughtFrom.turn.waitedFor);
+                                    }
+                                    for (java.util.Map.Entry<String, JsonElement> entry : tripFields.entrySet()) {
+                                        if (shot != null) {
+                                            shot.add(entry.getKey(), entry.getValue());
+                                        }
+                                        if (refused != null) {
+                                            refused.add(entry.getKey(), entry.getValue());
+                                        }
+                                    }
+                                }
                             }
                         }
                         }
@@ -414,7 +446,8 @@ public final class ClientDebugTools {
                 if (capture.has("cameraMoved")) {
                     return ToolResult.error("The view this call set up was replaced before its frame was "
                         + "read (something else moved the camera, or it stood past its 60 s limit), so "
-                        + "nothing was captured rather than another view's frame. Try again.");
+                        + "nothing was captured rather than another view's frame. Try again.")
+                        .withStructured(failedShot(view, tripFields));
                 }
                 final String savedPath = capture.get("path").getAsString();
                 File file = new File(savedPath);
@@ -423,7 +456,7 @@ public final class ClientDebugTools {
                     // and only exists=false in the structured half disagreed — a model reading the
                     // text believed it had a frame (#29).
                     return ToolResult.error("No screenshot was written to " + savedPath + ". "
-                        + capture.get("reason").getAsString());
+                        + capture.get("reason").getAsString()).withStructured(failedShot(view, tripFields));
                 }
 
                 // A crop is written beside the full frame and becomes the path returned: an image is
@@ -494,6 +527,9 @@ public final class ClientDebugTools {
                 if (view != null) {
                     structured.add("view", view);
                 }
+                for (java.util.Map.Entry<String, JsonElement> entry : tripFields.entrySet()) {
+                    structured.add(entry.getKey(), entry.getValue());
+                }
                 if (linkable) {
                     structured.addProperty("resourceUri",
                         McmcpConstants.RESOURCE_SCHEME + "://client/screenshot/" + fileName);
@@ -550,6 +586,18 @@ public final class ClientDebugTools {
                 return result;
             }))
             .build());
+    }
+
+    /** A refused shot's structured half: its view, and a trip's fields at the top, as a taken one has them. */
+    private static JsonObject failedShot(@Nullable JsonObject view, JsonObject tripFields) {
+        JsonObject json = new JsonObject();
+        if (view != null) {
+            json.add("view", view);
+        }
+        for (java.util.Map.Entry<String, JsonElement> entry : tripFields.entrySet()) {
+            json.add(entry.getKey(), entry.getValue());
+        }
+        return json;
     }
 
     /** A screenshot call's work, run while it holds the client's capture lock. */
@@ -861,6 +909,13 @@ public final class ClientDebugTools {
                     miss.addProperty("view", i + 1);
                     miss.addProperty("error", path == null ? String.valueOf(shot.getText())
                         : "the frame at " + path + " could not be read back");
+                    // A remote camera's counts for the lost view: a camera chunk the server had nothing to
+                    // send for (cameraChunkNotSent) is said here, by the view it cost.
+                    JsonObject lostView = structured == null ? null : Json.getObject(structured, "view");
+                    JsonObject lostRemote = lostView == null ? null : Json.getObject(lostView, "remoteCamera");
+                    if (lostRemote != null) {
+                        miss.add("remoteCamera", lostRemote);
+                    }
                     failed.add(miss);
                     continue;
                 }
@@ -1259,27 +1314,30 @@ public final class ClientDebugTools {
     }
 
     /**
-     * @param remote whether the view's chunks were streamed for a remote camera (#244): they arrived while
-     *               the grid stood at home, so every section at the camera is left unbuilt by the grid's
-     *               move, and they are queued as soon as the grid stands there rather than at half time
+     * @param remote whether the view's chunks were streamed for a remote camera (#244): the F3+A fallback
+     *               judges round the player, who is far from such a camera, so it is not used for one
      */
     private static void settleChunkMeshes(ToolContext context, int settleMillis, JsonObject view,
                                           final double[] camera, boolean remote) throws Exception {
         long deadline = System.currentTimeMillis() + settleMillis;
         boolean settled = false;
         boolean rebuilt = false;
-        boolean remeshedEarly = !remote;
         int missing = 0;
-        int quietPolls = 0;
+        // Every view, not only a remote one: the grid's move to this camera, or back from an earlier
+        // view's far one, leaves sections with no mesh and nothing queued, and an empty queue over them
+        // read as settled. A contact sheet's view at home after a remote view drew a strip of terrain in
+        // a void that way. See MeshSettle.
+        final com.micatechnologies.minecraft.mcmcp.client.MeshSettle settle =
+            new com.micatechnologies.minecraft.mcmcp.client.MeshSettle(System.currentTimeMillis());
         while (true) {
             // An empty build queue is not a built view. Right after bringPlayer moves the player a
             // hundred blocks, the chunks round the camera have not arrived from the server, so nothing
             // is queued yet, and that read as settled over an empty world: an all-black frame reported
             // as meshesSettled (#115). The chunks must be here first, and the queue then empty on two
             // polls with frames between, since a chunk that has just arrived is queued on the next frame.
-            int[] state = context.onGameThread(new Callable<int[]>() {
+            long[] state = context.onGameThread(new Callable<long[]>() {
                 @Override
-                public int[] call() {
+                public long[] call() {
                     Minecraft mc = Minecraft.getMinecraft();
                     int absent = 0;
                     int centreX = MathHelper.floor(camera[0]) >> 4;
@@ -1293,26 +1351,27 @@ public final class ClientDebugTools {
                             }
                         }
                     }
-                    return new int[] {absent, mc.renderGlobal.hasNoChunkUpdates() ? 1 : 0};
+                    long grid = ChunkRenderHealth.gridOrigin(mc);
+                    // Not waiting for every chunk: one the server has never generated would hold it off
+                    // for good, and only sections whose chunk is here are queued anyway.
+                    int queued = Integer.MIN_VALUE;
+                    if (settle.remeshDue(grid)) {
+                        // -1: the grid has not followed the camera yet; asked again on the next poll.
+                        queued = ChunkRenderHealth.remeshStranded(mc, camera[0], camera[2]);
+                    }
+                    return new long[] {absent, mc.renderGlobal.hasNoChunkUpdates() ? 1 : 0, grid, queued};
                 }
             });
-            missing = state[0];
-            // Not waiting for every chunk: one the server has never generated would hold it off for good,
-            // and only sections whose chunk is here are queued anyway.
-            if (!remeshedEarly) {
-                int early = context.onGameThread(() ->
-                    ChunkRenderHealth.remeshStranded(Minecraft.getMinecraft(), camera[0], camera[2]));
-                // -1: the grid has not followed the camera yet; asked again on the next poll.
-                if (early >= 0) {
-                    remeshedEarly = true;
-                    if (early > 0) {
-                        view.addProperty("remeshedSections", early);
-                        state[1] = 0;
-                    }
-                }
+            missing = (int) state[0];
+            int queued = (int) state[3];
+            if (queued > 0) {
+                com.micatechnologies.minecraft.mcmcp.Mcmcp.LOGGER.info("MCMCP screenshot settle queued " + queued + " render sections the grid's move "
+                    + "left unbuilt, for a view from " + MathHelper.floor(camera[0]) + ", " + MathHelper.floor(camera[2]));
             }
-            quietPolls = missing == 0 && state[1] == 1 ? quietPolls + 1 : 0;
-            settled = quietPolls >= 2;
+            settled = settle.poll(state[2], queued, missing, state[1] == 1, System.currentTimeMillis());
+            if (settle.queuedInAll() > 0) {
+                view.addProperty("remeshedSections", settle.queuedInAll());
+            }
             if (!settled && missing == 0 && !rebuilt && System.currentTimeMillis() >= deadline - settleMillis / 2) {
                 // The chunks are here and half the wait has gone: if sections round the player were never
                 // built, the renderer will not build them on its own, and the frame would be void (#207).
@@ -1321,7 +1380,8 @@ public final class ClientDebugTools {
                     // The cheap cure first (#242): the sections the grid's move to the camera left unbuilt.
                     int remeshed = ChunkRenderHealth.remeshStranded(mc, camera[0], camera[2]);
                     if (remeshed > 0) {
-                        view.addProperty("remeshedSections", remeshed);
+                        settle.rebuilding(remeshed);
+                        view.addProperty("remeshedSections", settle.queuedInAll());
                         return true;
                     }
                     // The check looks round the player, which a remote camera is far from: an F3+A
@@ -1335,7 +1395,7 @@ public final class ClientDebugTools {
                 if (rebuilt) {
                     view.addProperty("rebuiltMeshes", true);
                     deadline = Math.max(deadline, System.currentTimeMillis() + Math.max(3000L, settleMillis / 2));
-                    quietPolls = 0;
+                    settle.rebuilding(0);
                 }
             }
             if (settled || System.currentTimeMillis() >= deadline) {
@@ -1351,6 +1411,28 @@ public final class ClientDebugTools {
             view.addProperty("chunksMissingAtCamera", missing + " of " + side * side);
         }
     }
+
+    /**
+     * For a view drawn from the player, with no 'from', in a screenshot call where an earlier view drew
+     * remotely: the grid went to that far camera and came home with every section here unbuilt, so the
+     * sections are queued and let build as a 'from' view's are (#244). Nothing otherwise.
+     */
+    private static void settleAtPlayerIfGridMoved(ToolContext context, JsonObject view) throws Exception {
+        if (!RemoteCamera.gridMayHaveMoved()) {
+            return;
+        }
+        double[] at = context.onGameThread(() -> {
+            Minecraft mc = Minecraft.getMinecraft();
+            return mc.player == null || mc.world == null ? null
+                : new double[] {mc.player.posX, mc.player.posY, mc.player.posZ};
+        });
+        if (at != null) {
+            settleChunkMeshes(context, DEFAULT_SETTLE_MILLIS, view, at, false);
+        }
+    }
+
+    /** How long a view waits for its meshes when the call does not say ('settle_ms'). */
+    private static final int DEFAULT_SETTLE_MILLIS = 5000;
 
     /** Chunks each side of the camera's that must be loaded before its view counts as built. */
     private static final int CAMERA_CHUNK_RADIUS = 2;
