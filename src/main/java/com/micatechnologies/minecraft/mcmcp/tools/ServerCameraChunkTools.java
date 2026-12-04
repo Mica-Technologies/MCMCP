@@ -34,7 +34,8 @@ import net.minecraft.world.chunk.Chunk;
  *
  * <h2>stream</h2>
  *
- * Each loaded chunk in the box that the server is not sending the player is sent whole, an unload first
+ * Each loaded chunk in the box whose terrain is populated and that the server is not sending the player
+ * is sent whole, ticked by the server yet or not (see {@link #send}), an unload first
  * (a client replaces a chunk it holds without unloading it, which leaves the old chunk's tile entities
  * in its lists). Chunks the player is being sent are current and left alone. With {@code load}, the box
  * is loaded through the governor in pieces ({@link ServerChunkTools#walk}), each held only while its
@@ -65,7 +66,9 @@ public final class ServerCameraChunkTools {
             .title("Stream chunks to a player's client for a camera")
             .description("For a camera that stands where the player is not: op 'stream' sends one player's "
                 + "client the chunks under a block box that the server is not sending it, as if a second viewer "
-                + "stood there, and lists them (sentChunks, as [x0, z0, x1, z1, ...] chunk coordinates). op 'drop' "
+                + "stood there, and lists them (sentChunks, as [x0, z0, x1, z1, ...] chunk coordinates). Chunks not "
+                + "sent are counted in notLoaded, of which ungenerated and unpopulated (terrain never populated) "
+                + "are also listed. op 'drop' "
                 + "takes back the chunks named in chunkList, except those the server has since started sending "
                 + "the player. client_screenshot does both itself for a 'from' view beyond what its client holds, "
                 + "so you rarely need this. Up to " + CameraChunks.MAX_CHUNKS + " chunks a stream; with load: true, "
@@ -121,8 +124,11 @@ public final class ServerCameraChunkTools {
         if (dimension == null) {
             return ToolResult.error("No player named '" + name + "' is connected.");
         }
-        final int[] counts = new int[3];
+        final int[] counts = new int[6];
         final List<Long> sent = new ArrayList<>();
+        final List<Long> live = new ArrayList<>();
+        final List<Long> unpopulated = new ArrayList<>();
+        final List<Long> ungenerated = new ArrayList<>();
         final String[] gone = new String[1];
         // Lingering: a contact sheet goes back to places it has drawn, and each return loading them again
         // ran the caller out of its per-minute load budget (ChunkLinger).
@@ -131,7 +137,8 @@ public final class ServerCameraChunkTools {
                 List<Long> keys = new ArrayList<>(tile.holdChunks());
                 for (int from = 0; from < keys.size(); from += SLICE_CHUNKS) {
                     final List<Long> slice = keys.subList(from, Math.min(keys.size(), from + SLICE_CHUNKS));
-                    String error = context.onGameThread(() -> send(name, dimension, slice, counts, sent));
+                    String error = context.onGameThread(() -> send(name, dimension, slice, counts, sent,
+                        live, unpopulated, ungenerated));
                     if (error != null) {
                         gone[0] = error;
                         return false;
@@ -148,26 +155,59 @@ public final class ServerCameraChunkTools {
                 json.addProperty("chunks", count);
                 json.addProperty("sent", counts[0]);
                 json.addProperty("live", counts[1]);
+                // Every chunk not sent, whatever the reason, as it always was; the reasons beside it.
                 json.addProperty("notLoaded", counts[2]);
-                JsonArray list = new JsonArray();
-                for (int value : CameraChunks.flatten(sent)) {
-                    list.add(value);
+                // Always present, 0 included: a client tells by it that this server says why.
+                json.addProperty("unpopulated", counts[3]);
+                json.addProperty("ungenerated", counts[4]);
+                if (counts[5] > 0) {
+                    json.addProperty("unlit", counts[5]);
                 }
-                json.add("sentChunks", list);
+                json.add("sentChunks", flat(sent));
+                // Bounded by the box's MAX_CHUNKS, and the client needs them to say why its camera's
+                // chunk did not come.
+                if (!unpopulated.isEmpty()) {
+                    json.add("unpopulatedChunks", flat(unpopulated));
+                }
+                if (!live.isEmpty()) {
+                    json.add("liveChunks", flat(live));
+                }
+                if (!ungenerated.isEmpty()) {
+                    json.add("ungeneratedChunks", flat(ungenerated));
+                }
                 MinecraftServer server = ServerThreadBridge.server();
                 if (server != null) {
                     json.addProperty("viewDistance", server.getPlayerList().getViewDistance());
                 }
                 json.add("load", chunks);
-                if (counts[2] > 0 && !context.getBoolean("load", false)) {
-                    json.addProperty("note", "Chunks that were not loaded were not sent. Pass load: true.");
+                int unloaded = counts[2] - counts[3] - counts[4];
+                if (unloaded > 0 && !context.getBoolean("load", false)) {
+                    json.addProperty("note", unloaded + " generated chunks that were not loaded were not sent. Pass "
+                        + "load: true.");
                 }
                 return ToolResult.structured(json);
             });
     }
 
-    /** Sends one slice of a stream. Server thread. @return why it stopped, or null */
-    private static String send(String name, int dimension, List<Long> slice, int[] counts, List<Long> sent) {
+    /**
+     * Sends one slice of a stream. Server thread.
+     *
+     * <p>Whether a chunk can be sent is judged by its terrain, not by {@code Chunk.isPopulated()} (#245).
+     * That is {@code ticked && isTerrainPopulated && isLightPopulated}, and {@code ticked} is set only by
+     * {@code Chunk.onTick}, which {@code WorldServer.updateBlocks} calls for chunks a player watches and
+     * chunks a Forge ticket forces, once a tick. A chunk the governor had just loaded or forced, or one
+     * left lingering after a hold, had not been through a tick yet, so a built and populated chunk was
+     * withheld and reported as never generated. Ticking it here would change the world (it runs light
+     * checks that reach into neighbouring chunks) from a read-only tool, so it is not done: an unticked
+     * chunk is sent as it is. One whose light was never computed is sent too, and counted in
+     * {@code unlit}, since its blocks are right and only its shading may be off. Only a chunk whose
+     * terrain was never populated is held back, as the server holds it back from every player.
+     *
+     * @param counts sent, live, notLoaded (every chunk not sent), unpopulated, ungenerated, unlit
+     * @return why it stopped, or null
+     */
+    private static String send(String name, int dimension, List<Long> slice, int[] counts, List<Long> sent,
+                               List<Long> live, List<Long> unpopulated, List<Long> ungenerated) {
         EntityPlayerMP player = playerNamed(name);
         if (player == null || player.connection == null || player.dimension != dimension) {
             return "'" + name + "' left the server or changed dimension.";
@@ -178,18 +218,33 @@ public final class ServerCameraChunkTools {
             int cx = ChunkKeys.x(key);
             int cz = ChunkKeys.z(key);
             Chunk chunk = world.getChunkProvider().getLoadedChunk(cx, cz);
-            // An unpopulated chunk is bare terrain the server itself would not send yet.
-            if (chunk == null || !chunk.isPopulated()) {
+            if (chunk == null) {
                 counts[2]++;
+                // The region file's table, never the chunk: it reads nothing in and generates nothing.
+                if (!world.getChunkProvider().isChunkGeneratedAt(cx, cz)) {
+                    counts[4]++;
+                    ungenerated.add(key);
+                }
+            }
+            else if (!chunk.isTerrainPopulated()) {
+                // Bare terrain the server sends nobody until the chunks round it are generated: the
+                // player's own view included, so this is said before 'live'.
+                counts[2]++;
+                counts[3]++;
+                unpopulated.add(key);
             }
             else if (watching.isPlayerWatchingChunk(player, cx, cz)) {
                 counts[1]++;
+                live.add(key);
             }
             else {
                 player.connection.sendPacket(new SPacketUnloadChunk(cx, cz));
                 player.connection.sendPacket(new SPacketChunkData(chunk, 65535));
                 sent.add(key);
                 counts[0]++;
+                if (!chunk.isLightPopulated()) {
+                    counts[5]++;
+                }
             }
         }
         return null;
@@ -254,6 +309,15 @@ public final class ServerCameraChunkTools {
             return result;
         });
         return ToolResult.structured(json);
+    }
+
+    /** Chunk keys as a flat {@code [x0, z0, x1, z1, ...]} array. */
+    private static JsonArray flat(List<Long> keys) {
+        JsonArray list = new JsonArray();
+        for (int value : CameraChunks.flatten(keys)) {
+            list.add(value);
+        }
+        return list;
     }
 
     private static EntityPlayerMP playerNamed(String name) {

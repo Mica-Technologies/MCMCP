@@ -63,6 +63,17 @@ public final class RemoteCamera {
         final Set<Long> covered = new LinkedHashSet<>();
         /** Chunks a stream of this scope asked for and did not get: what a later view's error names. */
         final Set<Long> unsent = new LinkedHashSet<>();
+        /** Of the chunks asked for, those the server listed as never generated (#245). */
+        final Set<Long> ungenerated = new LinkedHashSet<>();
+        /** Of the chunks asked for, those the server listed as loaded but never populated (#245). */
+        final Set<Long> unpopulated = new LinkedHashSet<>();
+        /** Of the chunks asked for, those the server left to its own view of the player (#245). */
+        final Set<Long> live = new LinkedHashSet<>();
+        /**
+         * Whether every stream answer came from a server that says why it did not send a chunk; an older
+         * one counts them all as notLoaded, and then no reason is claimed.
+         */
+        boolean serverSaysWhy = true;
         /** Counts that add up: see {@link CameraChunks.Tally}. */
         final CameraChunks.Tally tally = new CameraChunks.Tally();
         int dimension = Integer.MIN_VALUE;
@@ -191,9 +202,12 @@ public final class RemoteCamera {
             Prepared prepared = new Prepared(decision, report);
             prepared.notComing = new LinkedHashSet<>(scope.unsent);
             if (scope.unsent.contains(cameraKey)) {
+                CameraChunks.NotSent why = CameraChunks.whyNotSent(cameraKey, scope.ungenerated, scope.unpopulated, scope.live,
+                    scope.serverSaysWhy);
                 report.addProperty("cameraChunkNotSent", true);
+                report.addProperty("cameraChunkWhy", why.key);
                 prepared.cameraNotSent = CameraChunks.notSentMessage(cameraX, cameraY, cameraZ, cameraX >> 4,
-                    cameraZ >> 4, 0, 0, 0, 0, -1, scope.loadRefused, true);
+                    cameraZ >> 4, 0, 0, 0, 0, -1, -1, why, scope.loadRefused, true);
             }
             return prepared;
         }
@@ -214,6 +228,9 @@ public final class RemoteCamera {
             scope.covered.clear();
             scope.attempted.clear();
             scope.unsent.clear();
+            scope.ungenerated.clear();
+            scope.unpopulated.clear();
+            scope.live.clear();
         }
         scope.dimension = state[2];
         long started = System.currentTimeMillis();
@@ -236,6 +253,9 @@ public final class RemoteCamera {
         int live = 0;
         int notLoaded = 0;
         int ungenerated = 0;
+        int unpopulated = 0;
+        int unlit = 0;
+        boolean saysWhy = true;
         String failure = null;
         for (int i = 0; i < plan.size(); i++) {
             context.reportProgress(i, plan.size(), "streaming the camera's chunks from the server");
@@ -257,9 +277,22 @@ public final class RemoteCamera {
             sent.addAll(keysOf(Json.getArray(answer, "sentChunks")));
             live += Json.getInt(answer, "live", 0);
             notLoaded += Json.getInt(answer, "notLoaded", 0);
-            JsonObject loading = Json.getObject(answer, "load");
-            if (loading != null) {
-                ungenerated += Json.getInt(loading, "ungenerated", 0);
+            unlit += Json.getInt(answer, "unlit", 0);
+            if (answer.has("unpopulated")) {
+                // A server that says why each chunk was not sent (#245).
+                unpopulated += Json.getInt(answer, "unpopulated", 0);
+                ungenerated += Json.getInt(answer, "ungenerated", 0);
+                scope.unpopulated.addAll(keysOf(Json.getArray(answer, "unpopulatedChunks")));
+                scope.live.addAll(keysOf(Json.getArray(answer, "liveChunks")));
+                scope.ungenerated.addAll(keysOf(Json.getArray(answer, "ungeneratedChunks")));
+            }
+            else {
+                saysWhy = false;
+                scope.serverSaysWhy = false;
+                JsonObject loading = Json.getObject(answer, "load");
+                if (loading != null) {
+                    ungenerated += Json.getInt(loading, "ungenerated", 0);
+                }
             }
             if (Json.getBoolean(answer, "loadRefused", false)) {
                 scope.loadRefused = true;
@@ -277,6 +310,9 @@ public final class RemoteCamera {
         missingNow.removeAll(distinct);
         missingNow.removeAll(heldBefore);
         scope.unsent.removeAll(distinct);
+        scope.ungenerated.removeAll(distinct);
+        scope.unpopulated.removeAll(distinct);
+        scope.live.removeAll(distinct);
         if (failure == null) {
             // Asked for in full and not sent: a later view reusing these says why its camera has none.
             scope.unsent.addAll(missingNow);
@@ -301,6 +337,12 @@ public final class RemoteCamera {
         if (ungenerated > 0) {
             report.addProperty("ungenerated", ungenerated);
         }
+        if (unpopulated > 0) {
+            report.addProperty("unpopulated", unpopulated);
+        }
+        if (unlit > 0) {
+            report.addProperty("unlit", unlit);
+        }
         if (scope.loadRefused) {
             report.addProperty("loadRefused", true);
         }
@@ -310,8 +352,11 @@ public final class RemoteCamera {
         // The camera's own chunk asked for and not sent: the view will be refused, and must say why.
         // Only for a stream that ran to the end: one that failed part way may never have reached it.
         boolean cameraNotSent = failure == null && !heldBefore.contains(cameraKey) && !distinct.contains(cameraKey);
+        CameraChunks.NotSent why = CameraChunks.whyNotSent(cameraKey, scope.ungenerated, scope.unpopulated, scope.live,
+            saysWhy);
         if (cameraNotSent) {
             report.addProperty("cameraChunkNotSent", true);
+            report.addProperty("cameraChunkWhy", why.key);
         }
         if (failure != null) {
             report.addProperty(sent.isEmpty() ? "unavailable" : "incomplete", failure);
@@ -324,7 +369,8 @@ public final class RemoteCamera {
         prepared.notComing = new LinkedHashSet<>(scope.unsent);
         if (cameraNotSent) {
             prepared.cameraNotSent = CameraChunks.notSentMessage(cameraX, cameraY, cameraZ, cameraX >> 4, cameraZ >> 4,
-                planKeys.size(), distinct.size(), live, notLoaded, ungenerated, scope.loadRefused, false);
+                planKeys.size(), distinct.size(), live, notLoaded, ungenerated, saysWhy ? unpopulated : -1, why,
+                scope.loadRefused, false);
         }
         return prepared;
     }

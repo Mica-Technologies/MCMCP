@@ -329,6 +329,54 @@ public final class ChunkRenderHealth {
         }
     }
 
+    @Nullable
+    private static final java.lang.reflect.Method RENDERED_CHUNKS = renderedChunksMethod();
+
+    @Nullable
+    private static java.lang.reflect.Method renderedChunksMethod() {
+        // RenderGlobal.getRenderedChunks (protected), F3's "C:" count. Both names, as for any protected
+        // member: the SRG name in a released game, the MCP name in a dev client should the helper not
+        // map it there.
+        try {
+            return ObfuscationReflectionHelper.findMethod(RenderGlobal.class, "func_184382_g", int.class);
+        }
+        catch (RuntimeException | LinkageError e) {
+            // Tried by its MCP name below.
+        }
+        try {
+            java.lang.reflect.Method method = RenderGlobal.class.getDeclaredMethod("getRenderedChunks");
+            method.setAccessible(true);
+            return method;
+        }
+        catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            Mcmcp.LOGGER.warn("MCMCP: cannot read the renderer's drawn-section count; a screenshot that draws no "
+                + "terrain will not be flagged blank", e);
+            return null;
+        }
+    }
+
+    /**
+     * How many chunk sections the last frame drew terrain from: of the sections in view, those whose
+     * compiled mesh holds anything (F3's "C:" count, {@code RenderGlobal.getRenderedChunks}). 0 is a
+     * frame of sky and nothing else: no section in view had a mesh. Client thread; -1 when it cannot
+     * be read in this game.
+     *
+     * <p>Chosen over the picture itself because a sky is a gradient, not one colour, and fog and weather
+     * vary it; and over counting the chunks a view needed, because a section can be held and never
+     * built. This counts exactly what the renderer drew from, after the frame.
+     */
+    public static int sectionsDrawn(Minecraft mc) {
+        if (RENDERED_CHUNKS == null || mc.renderGlobal == null) {
+            return -1;
+        }
+        try {
+            return (Integer) RENDERED_CHUNKS.invoke(mc.renderGlobal);
+        }
+        catch (ReflectiveOperationException | RuntimeException e) {
+            return -1;
+        }
+    }
+
     private static volatile Field frustumField;
     private static volatile boolean frustumMissing;
 

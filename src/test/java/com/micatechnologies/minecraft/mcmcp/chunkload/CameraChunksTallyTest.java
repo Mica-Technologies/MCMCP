@@ -138,6 +138,73 @@ class CameraChunksTallyTest {
     }
 
     @Test
+    void aBuiltChunkTheServerHadLoadedIsNeverCalledUngenerated() {
+        // #245: a chunk inside a finished building was reported as "never generated (or never populated)".
+        String text = CameraChunks.notSentMessage(-1392, 175, 4266, -87, 266, 77, 73, 0, 4, 0, 0,
+            CameraChunks.NotSent.NOT_LOADED, false, false);
+        assertFalse(text.contains("never generated"), text);
+        assertFalse(text.contains("never populated"), text);
+        assertTrue(text.contains("77 chunks: 73 sent, 4 not sent (4 generated but not loaded)"), text);
+        assertTrue(text.contains("generated but was not loaded"), text);
+    }
+
+    @Test
+    void theNotSentCountsAreSplitByWhyWhenTheServerSays() {
+        String text = CameraChunks.notSentMessage(0, 64, 0, 0, 0, 100, 90, 1, 9, 2, 3,
+            CameraChunks.NotSent.UNPOPULATED, false, false);
+        assertTrue(text.contains("90 sent, 9 not sent (2 never generated, 3 generated but never populated, 4 generated "
+            + "but not loaded), 1 already being sent to the player"), text);
+        assertTrue(text.contains("terrain was never populated"), text);
+    }
+
+    @Test
+    void anUngeneratedCameraChunkIsSaidToBeUngenerated() {
+        String text = CameraChunks.notSentMessage(0, 64, 0, 0, 0, 49, 0, 0, 49, 49, 0,
+            CameraChunks.NotSent.NEVER_GENERATED, false, false);
+        assertTrue(text.contains("This chunk was never generated"), text);
+        assertTrue(text.contains("server_pregen_chunks"), text);
+    }
+
+    @Test
+    void anOlderServerThatDoesNotSayWhyIsNotClaimedToHaveSaid() {
+        String text = CameraChunks.notSentMessage(0, 64, 0, 0, 0, 49, 40, 0, 9, -1, -1,
+            CameraChunks.NotSent.UNKNOWN, false, false);
+        assertTrue(text.contains("does not say which"), text);
+        assertFalse(text.contains("This chunk was never generated"), text);
+    }
+
+    @Test
+    void whyAChunkWasNotSentComesFromTheServersListsAndIsUnknownWithoutThem() {
+        long chunk = ChunkKeys.of(-87, 266);
+        Set<Long> none = Collections.emptySet();
+        Set<Long> it = Collections.singleton(chunk);
+        assertEquals(CameraChunks.NotSent.NEVER_GENERATED, CameraChunks.whyNotSent(chunk, it, none, none, true));
+        assertEquals(CameraChunks.NotSent.UNPOPULATED, CameraChunks.whyNotSent(chunk, none, it, none, true));
+        assertEquals(CameraChunks.NotSent.BEING_SENT, CameraChunks.whyNotSent(chunk, none, none, it, true));
+        assertEquals(CameraChunks.NotSent.NOT_LOADED, CameraChunks.whyNotSent(chunk, none, none, none, true));
+        assertEquals(CameraChunks.NotSent.UNKNOWN, CameraChunks.whyNotSent(chunk, none, none, none, false),
+            "an older server lists nothing, so a chunk in no list may be any of them");
+        assertEquals(CameraChunks.NotSent.NEVER_GENERATED, CameraChunks.whyNotSent(chunk, it, none, none, false));
+    }
+
+    @Test
+    void aCameraChunkLeftToThePlayersOwnViewIsNotBlamedOnLoading() {
+        String text = CameraChunks.notSentMessage(0, 64, 0, 0, 0, 49, 40, 9, 0, 0, 0,
+            CameraChunks.NotSent.BEING_SENT, false, false);
+        assertTrue(text.contains("already sending the player"), text);
+        assertFalse(text.contains("not loaded"), text);
+        assertFalse(text.contains("never generated"), text);
+    }
+
+    @Test
+    void withoutLoadAccessAGeneratedChunkSaysHowToGetIt() {
+        String text = CameraChunks.notSentMessage(0, 64, 0, 0, 0, 49, 0, 0, 49, 0, 0,
+            CameraChunks.NotSent.NOT_LOADED, true, false);
+        assertTrue(text.contains("no 'load' access"), text);
+        assertTrue(text.contains("'load' companion access"), text);
+    }
+
+    @Test
     void aViewReusingAnEarlierViewsChunksSaysTheEarlierViewAsked() {
         String text = CameraChunks.notSentMessage(0, 64, 0, 0, 0, 0, 0, 0, 0, -1, false, true);
         assertTrue(text.contains("earlier view of this call"), text);

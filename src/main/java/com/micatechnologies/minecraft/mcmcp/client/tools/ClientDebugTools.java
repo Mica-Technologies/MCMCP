@@ -382,6 +382,15 @@ public final class ClientDebugTools {
                                             moved.addProperty("cameraMoved", true);
                                             return moved;
                                         }
+                                        // What the frame about to be read drew terrain from (#245): a
+                                        // view of sky only came back from a sheet with nothing said.
+                                        int drawn = ChunkRenderHealth.sectionsDrawn(Minecraft.getMinecraft());
+                                        if (drawn >= 0) {
+                                            view.addProperty("sectionsDrawn", drawn);
+                                        }
+                                        if (drawn == 0) {
+                                            view.addProperty("blank", true);
+                                        }
                                         return captureScreenshot(fileName);
                                     }
                                     finally {
@@ -476,6 +485,10 @@ public final class ClientDebugTools {
                         + (from != null ? " (chunks round the camera not built, or the camera is inside a "
                         + "solid block; try a longer settle_ms, or move 'from' into open air)" : "")
                         + ". Check it before trusting it.";
+                }
+                else if (view != null && Json.getBoolean(view, "blank", false)) {
+                    // Sky and nothing else: no chunk section in view had a mesh to draw (#245).
+                    blankWarning = blankViewWarning(view);
                 }
                 JsonObject cropped = null;
                 String shownPath = savedPath;
@@ -654,6 +667,35 @@ public final class ClientDebugTools {
      *         {@code redirected} (a handler aimed the save elsewhere) or {@code reason} (why there is
      *         no file at all)
      */
+    /**
+     * The warning for a frame that drew no terrain ({@code view.blank}): what the view's own counts say
+     * about why, so the reader does not have to look for it. Built from fields the view already has.
+     */
+    static String blankViewWarning(JsonObject view) {
+        StringBuilder text = new StringBuilder("The frame drew no terrain: no chunk section in view had anything "
+            + "to draw, so it is sky only");
+        List<String> why = new java.util.ArrayList<>();
+        JsonObject remote = Json.getObject(view, "remoteCamera");
+        if (remote != null && Json.getInt(remote, "notSent", 0) > 0) {
+            why.add(Json.getInt(remote, "notSent", 0) + " chunks the remote camera asked for were not sent");
+        }
+        if (view.has("chunksNotSentAtCamera")) {
+            why.add(Json.getInt(view, "chunksNotSentAtCamera", 0) + " chunks round the camera were never sent");
+        }
+        if (view.has("chunksMissingAtCamera")) {
+            why.add("chunks missing at the camera: " + Json.getString(view, "chunksMissingAtCamera", ""));
+        }
+        if (!Json.getBoolean(view, "meshesSettled", true)) {
+            why.add("the meshes had not settled");
+        }
+        if (!why.isEmpty()) {
+            text.append(" (").append(String.join("; ", why)).append(")");
+        }
+        text.append(". If the camera was not meant to look at open sky, check 'from' and 'look_at', or try a longer "
+            + "settle_ms.");
+        return text.toString();
+    }
+
     private static JsonObject captureScreenshot(String fileName) {
         Minecraft mc = Minecraft.getMinecraft();
         File gameDirectory = McmcpPaths.gameDirectory();
@@ -840,6 +882,8 @@ public final class ClientDebugTools {
 
         JsonArray paths = new JsonArray();
         JsonArray failed = new JsonArray();
+        // Views whose frame was taken and shows nothing: sky only, or one dark colour.
+        JsonArray blankViews = new JsonArray();
         JsonArray stoodAt = new JsonArray();
         List<BufferedImage> frames = new java.util.ArrayList<>();
         // The view each frame is of, from 1: its label on the sheet, since a failed view leaves a gap.
@@ -927,6 +971,17 @@ public final class ClientDebugTools {
                 paths.add(path);
                 frames.add(frame);
                 frameViews.add(String.valueOf(i + 1));
+                // A frame that is real but shows nothing: kept on the sheet, and named (#245). A view of
+                // sky only, and the one-dark-colour frame, used to go on the sheet with nothing said.
+                JsonObject shotView = Json.getObject(structured, "view");
+                String blank = Json.getBoolean(shotView, "blank", false) ? "no terrain drawn"
+                    : structured.has("warning") ? "one dark colour" : null;
+                if (blank != null) {
+                    JsonObject entry = new JsonObject();
+                    entry.addProperty("view", i + 1);
+                    entry.addProperty("why", blank);
+                    blankViews.add(entry);
+                }
             }
         }
         finally {
@@ -1010,9 +1065,17 @@ public final class ClientDebugTools {
         json.add("frames", paths);
         json.addProperty("layout", "each frame is labelled with its view's number, 1 being this call's own view; up to "
             + ContactSheets.PER_SHEET + " frames a sheet, in order");
+        List<String> warnings = new java.util.ArrayList<>();
         if (failed.size() > 0) {
-            json.addProperty("warning", failed.size() + " of " + shots.size() + " views failed and are not on the "
-                + "sheet; see failed.");
+            warnings.add(failed.size() + " of " + shots.size() + " views failed and are not on the sheet; see failed.");
+        }
+        if (blankViews.size() > 0) {
+            json.add("blankViews", blankViews);
+            warnings.add(blankViews.size() + " of " + shots.size() + " views are on the sheet but show nothing (sky "
+                + "only, or one dark colour); see blankViews.");
+        }
+        if (!warnings.isEmpty()) {
+            json.addProperty("warning", String.join(" ", warnings));
         }
         if (returnFailure != null) {
             // The frames are real, so they are listed; the player is not home, which is the news.

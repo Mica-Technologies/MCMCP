@@ -2,8 +2,15 @@ package com.micatechnologies.minecraft.mcmcp.tools;
 
 import com.google.gson.JsonElement;
 import com.micatechnologies.minecraft.mcmcp.json.Json;
+import com.micatechnologies.minecraft.mcmcp.regions.TargetNbt;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import javax.annotation.Nullable;
 import net.minecraft.block.state.IBlockState;
+import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.JsonToNBT;
 import net.minecraft.nbt.NBTException;
 import net.minecraft.nbt.NBTTagCompound;
@@ -84,6 +91,40 @@ public final class TileEntityNbt {
         current.setInteger("y", pos.getY());
         current.setInteger("z", pos.getZ());
         return !current.equals(before);
+    }
+
+    /**
+     * A tag as a build target keeps it (#238): binary NBT, with the root's position and id taken out
+     * ({@link TargetNbt#VOLATILE}), so the same data at two places is stored once and compares equal.
+     */
+    public static byte[] storedBytes(NBTTagCompound tag) {
+        NBTTagCompound copy = tag.copy();
+        for (String key : TargetNbt.VOLATILE) {
+            copy.removeTag(key);
+        }
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            CompressedStreamTools.write(copy, out);
+        }
+        catch (IOException e) {
+            throw new IllegalStateException("could not write tile-entity data", e);
+        }
+        return bytes.toByteArray();
+    }
+
+    /** A tag a build target keeps, back as NBT, for an op's {@code {nbt}}. */
+    public static NBTTagCompound fromStored(byte[] stored) throws IOException {
+        return CompressedStreamTools.read(new DataInputStream(new ByteArrayInputStream(stored)));
+    }
+
+    /**
+     * The tile entity's tag at {@code pos} as {@link #storedBytes} gives it, or null when there is none.
+     * Game thread; the caller has checked the chunk is loaded, since reading an unloaded one loads it.
+     */
+    @Nullable
+    public static byte[] liveBytes(World world, BlockPos pos) {
+        TileEntity tileEntity = world.getTileEntity(pos);
+        return tileEntity == null ? null : storedBytes(tileEntity.writeToNBT(new NBTTagCompound()));
     }
 
     /**

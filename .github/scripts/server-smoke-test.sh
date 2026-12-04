@@ -1288,6 +1288,50 @@ case "$LIST_BODY" in
   *) mcp_failure "delete by pattern did not remove both layers: ${LIST_BODY}" ;;
 esac
 
+echo "==> Build targets keep tile-entity data, and verify's compareNbt checks it (#238)"
+NX=$((VX + 8)); NY=$((VY + 1)); NZ=$((VZ + 2))
+mcp_call 2380 server_target '{"op":"delete","name":"smoke-nbt"}' > /dev/null
+NBT_BODY="$(mcp_call 2381 server_apply_ops "{\"ops\":[\"setblock ${NX} ${NY} ${NZ} minecraft:noteblock 0 replace {note:3b}\"],\"saveTarget\":\"smoke-nbt\"}")" \
+  || mcp_failure "apply_ops with {nbt} and saveTarget failed: ${NBT_BODY}"
+case "$NBT_BODY" in
+  *'"target":{"name":"smoke-nbt"'*'"nbtCells":1'*) echo "    a note block's {note:3b} kept in the target" ;;
+  *) mcp_failure "the op's tile-entity data was not kept in the target: ${NBT_BODY}" ;;
+esac
+VER_BODY="$(mcp_call 2382 server_verify '{"target":"smoke-nbt","compareNbt":["minecraft:noteblock"]}')" \
+  || mcp_failure "server_verify failed: ${VER_BODY}"
+case "$VER_BODY" in
+  *'"nbt":{"compared":1,"differ":0'*) ;;
+  *) mcp_failure "a fresh note block's data did not verify clean: ${VER_BODY}" ;;
+esac
+mcp_call 2383 server_apply_ops "{\"ops\":[\"blockdata ${NX} ${NY} ${NZ} {note:7b}\"]}" > /dev/null \
+  || mcp_failure "could not change the note block's data"
+VER_BODY="$(mcp_call 2384 server_verify '{"target":"smoke-nbt"}')" || mcp_failure "server_verify failed: ${VER_BODY}"
+case "$VER_BODY" in
+  *'"nbt":'*) mcp_failure "a verify without compareNbt read tile-entity data: ${VER_BODY}" ;;
+  *'"matching":1,"differ":0'*) echo "    without compareNbt, block states alone: still clean" ;;
+  *) mcp_failure "the block-state verify changed: ${VER_BODY}" ;;
+esac
+VER_BODY="$(mcp_call 2385 server_verify '{"target":"smoke-nbt","compareNbt":["minecraft:noteblock"]}')" \
+  || mcp_failure "server_verify failed: ${VER_BODY}"
+case "$VER_BODY" in
+  *'"matching":1,"differ":0'*'"nbt":{"compared":1,"differ":1,"samples":[{"at":['*'"keys":["note"]'*) \
+    echo "    with compareNbt, the changed note is found apart, by key" ;;
+  *) mcp_failure "compareNbt did not find the changed data: ${VER_BODY}" ;;
+esac
+REP_BODY="$(mcp_call 2386 server_repair '{"target":"smoke-nbt","compareNbt":["*"]}')" \
+  || mcp_failure "server_repair failed: ${REP_BODY}"
+case "$REP_BODY" in
+  *'"nbtApplied":1'*'"nbtOnly":1'*) ;;
+  *) mcp_failure "repair did not rewrite the data: ${REP_BODY}" ;;
+esac
+VER_BODY="$(mcp_call 2387 server_verify '{"target":"smoke-nbt","compareNbt":true}')" \
+  || mcp_failure "server_verify failed: ${VER_BODY}"
+case "$VER_BODY" in
+  *'"nbt":{"compared":1,"differ":0'*) echo "    repair put the data back from the target alone" ;;
+  *) mcp_failure "the data did not verify after repair: ${VER_BODY}" ;;
+esac
+mcp_call 2388 server_target '{"op":"delete","name":"smoke-nbt"}' > /dev/null
+
 echo "==> Space checks: a sealed room with a door, then a hole in its wall"
 EX=$((SPAWN_X + 90)); EY=$((UNDO_Y + 50)); EZ=$((SPAWN_Z + 90))
 ROOM_BODY="$(mcp_call 680 server_apply_ops "{\"ops\":[\"fill ${EX} ${EY} ${EZ} $((EX + 8)) $((EY + 6)) $((EZ + 8)) minecraft:air\",\"fill ${EX} ${EY} ${EZ} $((EX + 8)) ${EY} $((EZ + 8)) minecraft:stone\",\"fill $((EX + 2)) $((EY + 1)) $((EZ + 2)) $((EX + 6)) $((EY + 4)) $((EZ + 6)) minecraft:stonebrick 0 hollow\",\"setblock $((EX + 4)) $((EY + 2)) $((EZ + 2)) minecraft:wooden_door facing=south,half=lower\",\"setblock $((EX + 4)) $((EY + 3)) $((EZ + 2)) minecraft:wooden_door half=upper\"]}")" \

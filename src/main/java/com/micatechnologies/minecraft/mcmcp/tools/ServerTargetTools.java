@@ -15,6 +15,7 @@ import com.micatechnologies.minecraft.mcmcp.regions.BuildTarget;
 import com.micatechnologies.minecraft.mcmcp.regions.CellOverlay;
 import com.micatechnologies.minecraft.mcmcp.regions.StateFilter;
 import com.micatechnologies.minecraft.mcmcp.regions.TargetDiff;
+import com.micatechnologies.minecraft.mcmcp.regions.TargetNbt;
 import com.micatechnologies.minecraft.mcmcp.regions.TargetStore;
 import java.io.File;
 import java.io.IOException;
@@ -33,6 +34,7 @@ import javax.annotation.Nullable;
 import net.minecraft.block.Block;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.command.CommandBase;
+import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.WorldServer;
 import net.minecraftforge.common.DimensionManager;
@@ -87,7 +89,7 @@ public final class ServerTargetTools {
      */
     static JsonObject saveOverlay(String name, boolean replace, int dimension, CellOverlay overlay,
                                   IntFunction<String> stateOf) throws IOException {
-        return saveOverlay(name, replace, dimension, overlay, stateOf, null);
+        return saveOverlay(name, replace, dimension, overlay, stateOf, null, null);
     }
 
     /**
@@ -95,16 +97,29 @@ public final class ServerTargetTools {
      * other cell they leave out: the block makes that half itself, and a target without it reported
      * every one as extra (#150).
      *
+     * <p>A cell whose ops carried {@code {nbt}} keeps that data in the target (#238), so
+     * {@code server_verify compareNbt} can check it and {@code server_repair} write it back. Only what
+     * the ops gave is kept, never the whole tile entity: a target stays the size of what was asked for.
+     *
      * @param stateAt the ops' state per cell value, or null to add no halves
+     * @param tags    the tile-entity data the ops left per cell, by {@code BlockPos.toLong}, or null
      */
     static JsonObject saveOverlay(String name, boolean replace, int dimension, CellOverlay overlay,
-                                  IntFunction<String> stateOf, @Nullable IntFunction<IBlockState> stateAt)
+                                  IntFunction<String> stateOf, @Nullable IntFunction<IBlockState> stateAt,
+                                  @Nullable Map<Long, NBTTagCompound> tags)
         throws IOException {
         final BuildTarget target = new BuildTarget(dimension);
         final List<Object[]> firstHalves = new ArrayList<>();
+        final int[] tooLarge = {0};
         for (long key : overlay.sectionsBottomUp()) {
             overlay.visit(key, (x, y, z, value) -> {
-                target.put(x, y, z, stateOf.apply(value));
+                NBTTagCompound tag = tags == null || tags.isEmpty() ? null : tags.get(new BlockPos(x, y, z).toLong());
+                byte[] nbt = tag == null || tag.isEmpty() ? null : TileEntityNbt.storedBytes(tag);
+                if (nbt != null && nbt.length > TargetNbt.MAX_CELL_BYTES) {
+                    tooLarge[0]++;
+                    nbt = null;
+                }
+                target.put(x, y, z, stateOf.apply(value), false, nbt);
                 IBlockState state = stateAt == null ? null : stateAt.apply(value);
                 if (state != null && TwoPartBlocks.isTwoPart(state) && !TwoPartBlocks.isSecondHalf(state)) {
                     firstHalves.add(new Object[] {new BlockPos(x, y, z), state});
@@ -120,7 +135,14 @@ public final class ServerTargetTools {
                 target.put(other.getX(), other.getY(), other.getZ(), TwoPartBlocks.derivedSecondHalf(state).toString());
             }
         }
-        return store().save(name, target, replace, System.currentTimeMillis()).toJson();
+        JsonObject json = store().save(name, target, replace, System.currentTimeMillis()).toJson();
+        if (target.hasNbt()) {
+            json.addProperty("nbtCells", target.nbtCells());
+        }
+        if (tooLarge[0] > 0) {
+            json.addProperty("nbtTooLarge", tooLarge[0]);
+        }
+        return json;
     }
 
     public static void register() {
@@ -146,7 +168,9 @@ public final class ServerTargetTools {
                 + "many live cells into a layer in one call, from 'cells' ([[x,y,z],...]) and/or 'fromVerify' "
                 + "(the cells of 'source', default this name, that differ from the world, narrowed by "
                 + "'filter' {want, is} id patterns such as {want: 'csm:kiddesmoke*'}): \"these differences are "
-                + "right\". capture, protect and accept write no block, so a paused server still takes them "
+                + "right\". With nbt (id patterns), capture, protect and accept also keep matching cells' "
+                + "tile-entity data, for server_verify's compareNbt. capture, protect and accept write no block, so "
+                + "a paused server still takes them "
                 + "(unless load is set); 'delete' removes a name or pattern. 'defaults' shows this world's verify defaults, or with 'rules' "
                 + "({ignore, compare, sameAs, ignoreFor}) replaces them: a modpack's runtime state set once, "
                 + "e.g. {ignoreFor: {'csm:*': ['state']}}.")
@@ -172,6 +196,11 @@ public final class ServerTargetTools {
                 .integer("dimension", "Dimension id. Defaults to 0.")
                 .bool("skipAir", "capture/protect: leave air cells out (don't care) instead of wanting them clear.")
                 .bool("replace", "capture/protect: start the layer over instead of merging into it.")
+                .property("nbt", patternList("capture/protect/accept: also keep the tile-entity data of cells whose "
+                    + "block matches one of these id patterns ('*' any run), e.g. ['chiselsandbits:*'], for "
+                    + "server_verify's compareNbt. Up to " + TargetNbt.MAX_CELL_BYTES / 1024 + " KB a cell and "
+                    + TargetNbt.MAX_CAPTURE_BYTES / (1024 * 1024) + " MB a call; cells past that are kept "
+                    + "without it, and counted."))
                 .property("rules", Json.obj("type", "object")))
                 .build())
             .serverOnly()
@@ -210,6 +239,9 @@ public final class ServerTargetTools {
                 json.addProperty("dimension", union.dimension());
                 json.addProperty("cells", union.cells());
                 json.addProperty("states", union.palette().size());
+                if (union.hasNbt()) {
+                    json.addProperty("nbtCells", union.nbtCells());
+                }
                 int[] bounds = union.bounds();
                 if (bounds != null) {
                     JsonObject box = Json.obj("from", ints(bounds[0], bounds[1], bounds[2]));
@@ -268,6 +300,14 @@ public final class ServerTargetTools {
         final int dimension = context.getInt("dimension", 0);
         final boolean skipAir = context.getBoolean("skipAir", false);
         final boolean replace = context.getBoolean("replace", false);
+        final TargetNbt.Selector keepNbt;
+        try {
+            keepNbt = TargetNbt.parseSelector(context.getArguments().get("nbt"), "nbt", false);
+        }
+        catch (IllegalArgumentException e) {
+            return ToolResult.error(e.getMessage() + " Nothing was saved.");
+        }
+        final long[] nbtCounts = new long[3];
         final Set<Long> chunks = ChunkKeys.box(minX, minZ, maxX, maxZ);
         return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
             final BuildTarget target = new BuildTarget(dimension);
@@ -289,7 +329,8 @@ public final class ServerTargetTools {
                             if (skipAir && "minecraft:air".equals(state)) {
                                 continue;
                             }
-                            target.put(cursor[1], cursor[0], z, state, protect);
+                            target.put(cursor[1], cursor[0], z, state, protect,
+                                capturedNbt(world, pos, state, keepNbt, nbtCounts));
                         }
                         if (++cursor[1] > maxX) {
                             cursor[1] = minX;
@@ -310,6 +351,7 @@ public final class ServerTargetTools {
             json.addProperty("targetSaved", true);
             json.addProperty("captured", target.cells());
             json.addProperty("protected", protect);
+            reportCapturedNbt(json, keepNbt, nbtCounts);
             if (unloaded[0] > 0) {
                 json.addProperty("unloaded", unloaded[0]);
                 json.addProperty("note", unloaded[0] + " cells were in unloaded chunks and were left out. Pass "
@@ -367,6 +409,14 @@ public final class ServerTargetTools {
         if (cells.isEmpty() && !fromVerify) {
             return ToolResult.error("accept needs 'cells' ([[x,y,z],...]), 'fromVerify': true, or both.");
         }
+        final TargetNbt.Selector keepNbt;
+        try {
+            keepNbt = TargetNbt.parseSelector(context.getArguments().get("nbt"), "nbt", false);
+        }
+        catch (IllegalArgumentException e) {
+            return ToolResult.error(e.getMessage() + " Nothing was saved.");
+        }
+        final long[] nbtCounts = new long[3];
         JsonObject filterArgs = Json.getObject(context.getArguments(), "filter");
         final StateFilter filter = filterArgs == null ? new StateFilter(null, null)
             : new StateFilter(Json.getString(filterArgs, "want", null), Json.getString(filterArgs, "is", null));
@@ -412,7 +462,8 @@ public final class ServerTargetTools {
                             unloaded[0]++;
                             continue;
                         }
-                        accepted.put(c[0], c[1], c[2], canonical(world.getBlockState(pos)));
+                        String state = canonical(world.getBlockState(pos));
+                        accepted.put(c[0], c[1], c[2], state, false, capturedNbt(world, pos, state, keepNbt, nbtCounts));
                     }
                     return null;
                 });
@@ -438,7 +489,7 @@ public final class ServerTargetTools {
                                 overCap[0]++;
                                 return;
                             }
-                            accepted.put(x, y, z, live);
+                            accepted.put(x, y, z, live, false, capturedNbt(world, pos, live, keepNbt, nbtCounts));
                         });
                     }
                     return null;
@@ -467,6 +518,7 @@ public final class ServerTargetTools {
                 json.addProperty("targetSaved", true);
             }
             json.addProperty("accepted", accepted.cells());
+            reportCapturedNbt(json, keepNbt, nbtCounts);
             if (unloaded[0] > 0) {
                 json.addProperty("unloaded", unloaded[0]);
                 json.addProperty("note", unloaded[0] + " cells were in unloaded chunks and were left out. Pass "
@@ -504,7 +556,12 @@ public final class ServerTargetTools {
             .property("sameAs", described("object", "More block ids to treat as equal, "
                 + "{id: id}. Defaults already equate csm:lightupair and snow_layer with air, and lit/powered block "
                 + "swaps (lit_redstone_lamp...) with their unlit forms; grass counts as dirt under a block that "
-                + "stops light.")));
+                + "stops light."))
+            .property("compareNbt", patternList("Also compare tile-entity data, for cells whose wanted block matches "
+                + "one of these id patterns (['*'] for all) and that the target keeps data for: what ops with "
+                + "{nbt} saved, or a capture with 'nbt'. Each key kept must hold the same value in the tile entity "
+                + "(x, y, z and id are never compared; keys the target does not keep are not either). Reported "
+                + "apart in 'nbt', not in differ; repair rewrites such cells' data too.")));
     }
 
     private static void registerVerify() {
@@ -516,7 +573,8 @@ public final class ServerTargetTools {
                 + "changes are not differences: doors opened, lamps lit, fences joined, leaves decaying (see "
                 + "'ignore'). The upper half of a two-part block whose lower half the target wants is not "
                 + "extra. detail: 'inline' lists every difference (paged), 'file' writes them to a file on the "
-                + "server. Fix what differs with server_repair, without re-sending ops.")
+                + "server. compareNbt also checks tile-entity data the target keeps (Chisels & Bits voxels, sign "
+                + "text), reported apart in 'nbt'. Fix what differs with server_repair, without re-sending ops.")
             .schema(checkArguments(JsonSchema.object())
                 .integer("samples", "Samples per kind. Default 5.", 0, 2000)
                 .enumeration("detail", "'file' writes every difference to a file on the server; 'inline' "
@@ -540,7 +598,9 @@ public final class ServerTargetTools {
             .description("Rewrite the cells that differ from a build target (see server_target) to what the "
                 + "target wants, through server_apply_ops: undo points, the write budget and two-part pairing as "
                 + "for any write. Protected cells are never written; neither are cells matching after the "
-                + "ignore rules (an open door stays open). dryRun counts what it would write. At most "
+                + "ignore rules (an open door stays open). A cell the target keeps tile-entity data for is written "
+                + "with it; with compareNbt, a cell whose block is right and whose data is not is rewritten too. "
+                + "dryRun counts what it would write. At most "
                 + MAX_REPAIR_FIXES + " cells a call: when repair.truncated is set, call again. Needs "
                 + "permissions.allowWorldEdits.")
             .schema(checkArguments(JsonSchema.object())
@@ -746,11 +806,23 @@ public final class ServerTargetTools {
         if (!repair && "ids".equals(context.getString("groupBy", null))) {
             diff.groupingByIds();
         }
+        final TargetNbt.Selector compareNbt;
+        try {
+            compareNbt = TargetNbt.parseSelector(context.getArguments().get("compareNbt"), "compareNbt", true);
+        }
+        catch (IllegalArgumentException e) {
+            return ToolResult.error(e.getMessage());
+        }
+        final NbtCheck nbtCheck = new NbtCheck(samples);
         final Map<String, String> wanted = new HashMap<>();
         final int dimension = target.dimension();
         final List<String> fixes = new ArrayList<>();
         // Every cell a repair would write, of which 'fixes' keeps the first MAX_REPAIR_FIXES.
         final long[] fixable = {0L};
+        // Characters of tile-entity data the fixes carry: they are held as text until written.
+        final long[] fixChars = {0L};
+        // Of the fixes, those that rewrite only a cell's tile-entity data (blockdata).
+        final long[] dataFixes = {0L};
         final List<String> detail = new ArrayList<>();
 
         Set<Long> chunks = new LinkedHashSet<>();
@@ -772,14 +844,26 @@ public final class ServerTargetTools {
                             String want = canonical(rawWant, wanted);
                             String live = liveText(world, pos, want, target);
                             TargetDiff.Kind kind = diff.add(x, y, z, want, protect, live);
-                            if (kind == null || kind == TargetDiff.Kind.MATCH || kind == TargetDiff.Kind.UNLOADED) {
+                            if (kind == null || kind == TargetDiff.Kind.UNLOADED) {
+                                return;
+                            }
+                            byte[] keptNbt = target.hasNbt() ? target.nbt(x, y, z) : null;
+                            if (kind == TargetDiff.Kind.MATCH) {
+                                // The block is right; with compareNbt, so must its data be (#238).
+                                if (compareNbt != null && keptNbt != null && !protect && compareNbt.accepts(want)
+                                    && nbtCheck.differs(world, pos, want, keptNbt) && repair) {
+                                    fixable[0]++;
+                                    if (addDataFix(fixes, fixChars, x, y, z, keptNbt)) {
+                                        dataFixes[0]++;
+                                    }
+                                }
                                 return;
                             }
                             if (repair && kind != TargetDiff.Kind.PROTECTED_CHANGED) {
                                 fixable[0]++;
-                                if (fixes.size() < MAX_REPAIR_FIXES) {
-                                    fixes.add(setblock(x, y, z, rawWant));
-                                }
+                                // A block rewritten without the data the target keeps for it would be a
+                                // blank one: a Chisels & Bits block with no voxels.
+                                addFix(fixes, fixChars, x, y, z, rawWant, keptNbt);
                             }
                             long index = differing[0]++;
                             if (toFile && detail.size() < MAX_DETAIL_LINES) {
@@ -814,11 +898,140 @@ public final class ServerTargetTools {
                     json.addProperty("nextDetailOffset", next);
                 }
             }
+            if (compareNbt != null) {
+                json.add("nbt", nbtCheck.toJson(target));
+            }
             if (repair) {
-                json.add("repair", repairCells(context, dimension, fixes, fixable[0]));
+                JsonObject repaired = repairCells(context, dimension, fixes, fixable[0]);
+                if (dataFixes[0] > 0) {
+                    // Cells whose block was right and whose data only is rewritten, by blockdata: not in
+                    // written, which counts blocks; in nbtApplied once merged.
+                    repaired.addProperty("nbtOnly", dataFixes[0]);
+                }
+                json.add("repair", repaired);
             }
             return ToolResult.structured(json);
         });
+    }
+
+    /** Most characters of tile-entity data one repair's fixes carry, held as text until written. */
+    static final long MAX_REPAIR_NBT_CHARS = 16L * 1024 * 1024;
+
+    /**
+     * Adds a repair's fix for one cell, with the tile-entity data the target keeps for it, while the
+     * call's share of fixes and of their data lasts. A cell left out is still counted in {@code fixable},
+     * so the reply says to call again.
+     */
+    private static void addFix(List<String> fixes, long[] fixChars, int x, int y, int z, String rawWant,
+                               @Nullable byte[] keptNbt) {
+        if (fixes.size() >= MAX_REPAIR_FIXES || fixChars[0] > MAX_REPAIR_NBT_CHARS) {
+            return;
+        }
+        String line = setblock(x, y, z, rawWant);
+        String snbt = snbtOf(keptNbt);
+        if (snbt != null) {
+            fixChars[0] += snbt.length();
+            line = line + " " + snbt;
+        }
+        fixes.add(line);
+    }
+
+    /**
+     * Adds a repair's fix for a cell whose block is right and whose tile-entity data is not: a
+     * {@code blockdata}, which merges the data and leaves the block alone. A {@code setblock} would put
+     * back the target's exact state too, undoing what the ignore rules let stand (a lit furnace).
+     *
+     * @return whether it was added
+     */
+    private static boolean addDataFix(List<String> fixes, long[] fixChars, int x, int y, int z, byte[] keptNbt) {
+        if (fixes.size() >= MAX_REPAIR_FIXES || fixChars[0] > MAX_REPAIR_NBT_CHARS) {
+            return false;
+        }
+        String snbt = snbtOf(keptNbt);
+        if (snbt == null) {
+            return false;
+        }
+        fixChars[0] += snbt.length();
+        fixes.add("blockdata " + x + " " + y + " " + z + " " + snbt);
+        return true;
+    }
+
+    /** Kept tile-entity data as an op's SNBT, or null when there is none or it cannot be read. */
+    @Nullable
+    private static String snbtOf(@Nullable byte[] keptNbt) {
+        if (keptNbt == null) {
+            return null;
+        }
+        try {
+            return TileEntityNbt.fromStored(keptNbt).toString();
+        }
+        catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * {@code compareNbt}'s side of a check: the tile-entity data a target keeps, against the tile entity
+     * in the world. Counts and a few samples, positions and key names only, never values: a Chisels &amp;
+     * Bits tag is kilobytes. Game thread.
+     */
+    private static final class NbtCheck {
+        private final int samplesWanted;
+        private long compared;
+        private long differing;
+        private final JsonArray samples = new JsonArray();
+        /** Stored data parsed once: the target shares one array between cells with the same data. */
+        private final Map<byte[], Map<String, Object>> parsed = new java.util.IdentityHashMap<>();
+
+        NbtCheck(int samplesWanted) {
+            this.samplesWanted = samplesWanted;
+        }
+
+        /** Whether the cell's tile entity lacks what the target keeps for it. The chunk is loaded. */
+        boolean differs(WorldServer world, BlockPos pos, String want, byte[] kept) {
+            compared++;
+            List<String> keys;
+            try {
+                Map<String, Object> stored = parsed.get(kept);
+                if (stored == null) {
+                    stored = TargetNbt.read(kept);
+                    parsed.put(kept, stored);
+                }
+                byte[] live = TileEntityNbt.liveBytes(world, pos.toImmutable());
+                keys = TargetNbt.differences(stored, live == null ? null : TargetNbt.read(live),
+                    TargetNbt.MAX_KEYS_LISTED);
+            }
+            catch (IOException | RuntimeException e) {
+                keys = Collections.singletonList("~unreadable");
+            }
+            if (keys.isEmpty()) {
+                return false;
+            }
+            differing++;
+            if (samples.size() < samplesWanted) {
+                JsonObject sample = new JsonObject();
+                sample.add("at", ints(pos.getX(), pos.getY(), pos.getZ()));
+                int open = want.indexOf('[');
+                sample.addProperty("block", open < 0 ? want : want.substring(0, open));
+                sample.add("keys", Json.arrayOfStrings(keys));
+                samples.add(sample);
+            }
+            return true;
+        }
+
+        JsonObject toJson(BuildTarget target) {
+            JsonObject json = new JsonObject();
+            json.addProperty("compared", compared);
+            json.addProperty("differ", differing);
+            if (samples.size() > 0) {
+                json.add("samples", samples);
+            }
+            if (!target.hasNbt()) {
+                json.addProperty("note", "This target keeps no tile-entity data, so none was compared. Save it with "
+                    + "server_apply_ops saveTarget from ops carrying {nbt}, or capture it with server_target's 'nbt'.");
+            }
+            return json;
+        }
     }
 
     /** {@code setblock x y z id [state]}: the exact state the target wants. */
@@ -845,9 +1058,10 @@ public final class ServerTargetTools {
         if (fixable > fixes.size()) {
             totals.addProperty("truncated", true);
             totals.addProperty("notAttempted", fixable - fixes.size());
-            totals.addProperty("note", "One call repairs at most " + MAX_REPAIR_FIXES + " cells: this one took the "
-                + "first " + fixes.size() + " of " + fixable + ". Call again for the rest; cells already right "
-                + "are not written twice.");
+            totals.addProperty("note", "One call repairs at most " + MAX_REPAIR_FIXES + " cells, carrying at most "
+                + MAX_REPAIR_NBT_CHARS / (1024 * 1024) + "M characters of tile-entity data: this one took "
+                + fixes.size() + " of " + fixable + ". Call again for the rest; cells already right are not "
+                + "written twice.");
         }
         if (fixes.isEmpty()) {
             return totals;
@@ -861,6 +1075,8 @@ public final class ServerTargetTools {
         long written = 0L;
         long unchanged = 0L;
         long refused = 0L;
+        long nbtDiffered = 0L;
+        long nbtApplied = 0L;
         List<String> errors = new ArrayList<>();
         JsonArray undoPoints = new JsonArray();
         for (int from = 0; from < fixes.size(); from += batch) {
@@ -879,12 +1095,21 @@ public final class ServerTargetTools {
             written += Json.getLong(part, dryRun ? "wouldWrite" : "written", 0L);
             unchanged += Json.getLong(part, "unchanged", 0L);
             refused += Json.getLong(part, "refused", 0L);
+            nbtDiffered += Json.getLong(part, "nbtDiffered", 0L);
+            nbtApplied += Json.getLong(Json.getObject(part, "nbt"), "applied", 0L);
             if (part != null && part.has("undoPoint")) {
                 undoPoints.add(part.get("undoPoint"));
             }
         }
         totals.addProperty(dryRun ? "wouldWrite" : "written", written);
         totals.addProperty("unchanged", unchanged);
+        if (nbtDiffered > 0) {
+            // Inside written: the block was right, its tile-entity data was not.
+            totals.addProperty("nbtDiffered", nbtDiffered);
+        }
+        if (nbtApplied > 0) {
+            totals.addProperty("nbtApplied", nbtApplied);
+        }
         if (refused > 0) {
             totals.addProperty("refused", refused);
         }
@@ -921,6 +1146,54 @@ public final class ServerTargetTools {
         return "No target '" + name + "' in this world." + (names.isEmpty()
             ? " None has been saved yet: pass saveTarget to server_apply_ops, or capture one with server_target."
             : " Saved: " + String.join(", ", names.size() > 30 ? names.subList(0, 30) : names) + ".");
+    }
+
+    /** An array of block-id patterns, its bound published. */
+    private static JsonObject patternList(String description) {
+        JsonObject property = described("array", description);
+        property.add("items", Json.obj("type", "string"));
+        property.addProperty("maxItems", TargetNbt.MAX_PATTERNS);
+        return property;
+    }
+
+    /**
+     * The tile-entity data to keep for a captured cell, or null. Game thread; the caller has checked
+     * the cell's chunk is loaded.
+     *
+     * @param counts cells kept with data, cells whose data was too large or over the call's budget, and
+     *               bytes kept so far
+     */
+    @Nullable
+    private static byte[] capturedNbt(WorldServer world, BlockPos pos, String state,
+                                      @Nullable TargetNbt.Selector selector, long[] counts) {
+        if (selector == null || !selector.accepts(state)) {
+            return null;
+        }
+        byte[] bytes = TileEntityNbt.liveBytes(world, pos.toImmutable());
+        if (bytes == null) {
+            return null;
+        }
+        if (bytes.length > TargetNbt.MAX_CELL_BYTES || counts[2] + bytes.length > TargetNbt.MAX_CAPTURE_BYTES) {
+            counts[1]++;
+            return null;
+        }
+        counts[0]++;
+        counts[2] += bytes.length;
+        return bytes;
+    }
+
+    /** What a capture says about the tile-entity data it kept. */
+    private static void reportCapturedNbt(JsonObject json, @Nullable TargetNbt.Selector selector, long[] counts) {
+        if (selector == null) {
+            return;
+        }
+        json.addProperty("nbtCells", counts[0]);
+        if (counts[1] > 0) {
+            json.addProperty("nbtNotKept", counts[1]);
+            json.addProperty("nbtNote", counts[1] + " matching cells were kept without their tile-entity data: over "
+                + TargetNbt.MAX_CELL_BYTES / 1024 + " KB a cell, or " + TargetNbt.MAX_CAPTURE_BYTES / (1024 * 1024)
+                + " MB a call. Capture a smaller box.");
+        }
     }
 
     private static JsonObject described(String type, String description) {

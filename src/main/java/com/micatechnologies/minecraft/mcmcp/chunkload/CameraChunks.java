@@ -358,24 +358,92 @@ public final class CameraChunks {
     }
 
     /**
+     * Why the server did not send one chunk a remote camera asked for (#245). A chunk inside a building
+     * finished minutes earlier was reported as "never generated (or never populated)", which is what the
+     * one message said for every chunk not sent, whatever the reason.
+     */
+    public enum NotSent {
+        /** No chunk on the server's disk: nothing here generates one for a camera. */
+        NEVER_GENERATED("neverGenerated"),
+        /**
+         * Generated, and loaded, but its terrain was never populated (trees, ores and structures are added
+         * once the chunks beside it are generated): the server sends no such chunk, to anyone.
+         */
+        UNPOPULATED("unpopulated"),
+        /**
+         * Left to the server's own view of the player, which was sending it already, and it had not
+         * arrived when the stream was done.
+         */
+        BEING_SENT("beingSent"),
+        /** Generated, and not loaded on the server, which did not or could not load it for the camera. */
+        NOT_LOADED("notLoaded"),
+        /** The server did not say: an older MCMCP that counted every chunk not sent together. */
+        UNKNOWN("unknown");
+
+        /** The value in a result's {@code cameraChunkWhy}. */
+        public final String key;
+
+        NotSent(String key) {
+            this.key = key;
+        }
+    }
+
+    /**
+     * Why the server did not send {@code chunk}, from what its stream answers listed.
+     *
+     * @param ungenerated   chunks the server listed as never generated
+     * @param unpopulated   chunks the server listed as loaded but never populated
+     * @param live          chunks the server listed as already being sent to the player by its own view
+     * @param serverSaysWhy whether every answer came from a server that lists its reasons; when not, a
+     *                      chunk in no list may be any of them, and nothing is claimed
+     */
+    public static NotSent whyNotSent(long chunk, Set<Long> ungenerated, Set<Long> unpopulated, Set<Long> live,
+                                     boolean serverSaysWhy) {
+        if (ungenerated.contains(chunk)) {
+            return NotSent.NEVER_GENERATED;
+        }
+        if (unpopulated.contains(chunk)) {
+            return NotSent.UNPOPULATED;
+        }
+        if (live.contains(chunk)) {
+            return NotSent.BEING_SENT;
+        }
+        return serverSaysWhy ? NotSent.NOT_LOADED : NotSent.UNKNOWN;
+    }
+
+    /**
      * Why a remote camera could not stand where it was put: the server was asked for the camera's chunk
      * and had nothing to send. The old text said the camera was beyond what the client holds, which is
      * what a remote camera exists to get round, and sent people looking for a render-distance problem.
      *
+     * <p>As {@link #notSentMessage(int, int, int, int, int, int, int, int, int, int, int, NotSent, boolean,
+     * boolean)} for a server that did not say why each chunk was not sent.
+     */
+    public static String notSentMessage(int blockX, int blockY, int blockZ, int chunkX, int chunkZ, int asked,
+                                        int sent, int live, int notSent, int ungenerated, boolean loadRefused,
+                                        boolean reused) {
+        return notSentMessage(blockX, blockY, blockZ, chunkX, chunkZ, asked, sent, live, notSent, ungenerated, -1,
+            NotSent.UNKNOWN, loadRefused, reused);
+    }
+
+    /**
      * @param chunkX       the camera's chunk
      * @param asked        chunks this view's streams asked for (0 when it reused an earlier view's)
      * @param sent         of those, sent
      * @param live         of those, already being sent to the player
-     * @param notSent      of those, not sent: not loaded on the server, or never generated
+     * @param notSent      of those, not sent, for any reason
      * @param ungenerated  of {@code notSent}, never generated, as the server counted them; -1 when unknown
+     * @param unpopulated  of {@code notSent}, generated and loaded but never populated; -1 when the server
+     *                     did not say (an older MCMCP)
+     * @param why          why the camera's own chunk was not sent
      * @param loadRefused  whether the server would not load chunks for this player, so only those it had
      *                     loaded already could be sent
      * @param reused       whether an earlier view of this call asked for this chunk, and this one did not
      *                     ask again
      */
     public static String notSentMessage(int blockX, int blockY, int blockZ, int chunkX, int chunkZ, int asked,
-                                        int sent, int live, int notSent, int ungenerated, boolean loadRefused,
-                                        boolean reused) {
+                                        int sent, int live, int notSent, int ungenerated, int unpopulated,
+                                        NotSent why, boolean loadRefused, boolean reused) {
         StringBuilder text = new StringBuilder();
         text.append("The camera position ").append(blockX).append(", ").append(blockY).append(", ").append(blockZ)
             .append(" is in chunk ").append(chunkX).append(", ").append(chunkZ).append(", which the server had "
@@ -387,7 +455,24 @@ public final class CameraChunks {
         else {
             text.append("The remote camera asked the server to stream this view's ").append(asked)
                 .append(" chunks: ").append(sent).append(" sent, ").append(notSent).append(" not sent");
-            if (ungenerated > 0) {
+            if (unpopulated >= 0) {
+                // A server that says why: every chunk not sent is one of three.
+                int notLoaded = Math.max(0, notSent - Math.max(0, ungenerated) - unpopulated);
+                List<String> parts = new ArrayList<>(3);
+                if (ungenerated > 0) {
+                    parts.add(ungenerated + " never generated");
+                }
+                if (unpopulated > 0) {
+                    parts.add(unpopulated + " generated but never populated");
+                }
+                if (notLoaded > 0) {
+                    parts.add(notLoaded + " generated but not loaded");
+                }
+                if (!parts.isEmpty()) {
+                    text.append(" (").append(String.join(", ", parts)).append(")");
+                }
+            }
+            else if (ungenerated > 0) {
                 text.append(" (").append(ungenerated).append(" never generated)");
             }
             if (live > 0) {
@@ -395,17 +480,49 @@ public final class CameraChunks {
             }
             text.append(". ");
         }
-        if (loadRefused) {
-            text.append("This player has no 'load' access on the server, so only chunks it had loaded already could "
-                + "be sent, and this one was not loaded. ");
-        }
-        else {
-            text.append("The chunk was never generated (or never populated), or the server could not load it. ");
+        boolean loadWouldHelp = false;
+        switch (why) {
+            case NEVER_GENERATED:
+                text.append("This chunk was never generated, and nothing here generates one for a camera. ");
+                break;
+            case UNPOPULATED:
+                text.append("This chunk is generated but its terrain was never populated (trees, ores and structures "
+                    + "are added once the chunks round it are generated), and the server sends no such chunk. ");
+                break;
+            case BEING_SENT:
+                text.append("This chunk is one the server was already sending the player through its own view, "
+                    + "so the camera left it to that, and it had not arrived when the stream was done. ");
+                break;
+            case NOT_LOADED:
+                if (loadRefused) {
+                    text.append("This chunk is generated but was not loaded, and this player has no 'load' access on "
+                        + "the server, so only chunks it had loaded already could be sent. ");
+                    loadWouldHelp = true;
+                }
+                else {
+                    text.append("This chunk is generated but was not loaded, and the server did not load it for the "
+                        + "camera (its load budget, or its health; server_camera_chunks' 'load' says). ");
+                }
+                break;
+            default:
+                if (loadRefused) {
+                    text.append("This player has no 'load' access on the server, so only chunks it had loaded "
+                        + "already could be sent, and this one was not loaded. ");
+                    loadWouldHelp = true;
+                }
+                else {
+                    text.append("The chunk was never generated or never populated, or the server could not load it "
+                        + "(this server's MCMCP does not say which). ");
+                }
+                break;
         }
         text.append("To draw it: ");
-        if (loadRefused) {
+        if (loadWouldHelp) {
             text.append("have this player given 'load' companion access, so the server loads the chunks for the "
                 + "camera; ");
+        }
+        if (why == NotSent.NOT_LOADED && !loadRefused || why == NotSent.BEING_SENT) {
+            text.append("try again in a moment; ");
         }
         text.append("pass bringPlayer: true, so the player's own visit generates and loads them; or pregenerate "
             + "the area (server_pregen_chunks).");

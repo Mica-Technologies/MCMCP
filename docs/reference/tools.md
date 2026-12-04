@@ -1040,6 +1040,17 @@ chunks a call. With `load: true` the box is loaded through the governor in piece
 `chunks.readTileChunks`, each given back as soon as its packets are made: the client keeps its copy
 either way. Packets are made 32 chunks to a server-thread task.
 
+`notLoaded` counts every chunk not sent. Of those, `ungenerated` were never generated and
+`unpopulated` are loaded but their terrain was never populated (the server sends such a chunk to
+nobody); both are always present and, when not 0, listed in `ungeneratedChunks` and
+`unpopulatedChunks` in the same flat form, as `live` chunks are in `liveChunks`. The rest are
+generated but not loaded. A loaded chunk
+whose terrain is populated is sent whether or not the server has ticked it yet (#245): vanilla's
+`Chunk.isPopulated()` also needs a tick, which a chunk loaded or forced moments before, or one left
+lingering after a hold, has not had, so built chunks were withheld. Ticking it here would change the
+world from a read-only tool, so it is not done. A chunk sent whose light the server has not computed
+yet is counted in `unlit`.
+
 `op: "drop"` sends an unload for each chunk in `chunkList` (up to 2,048) that the server is not
 sending the player at that moment, decided on the server thread, so a chunk the player has walked
 within view of since is kept (`keptWatched`). With `dimension`, nothing is dropped once the player has
@@ -1194,7 +1205,9 @@ and its cause; repeat the call to save the target (cells already right are not w
 A cell whose block is already as wanted is `unchanged` only if the tile-entity data of the op's
 trailing `{nbt}` matches the tile entity too. Where it differs (re-lettering a Chisels & Bits band,
 new sign text), the cell counts as `written` (or `wouldWrite`) and in `nbtDiffered`, and the data is
-merged after the blocks. `server_verify` compares block states only, not tile-entity data.
+merged after the blocks. With `saveTarget`, a cell whose op carries `{nbt}` keeps that data in the
+target (only what the op gave, never the whole tile entity), and the reply's `target.nbtCells` counts
+them; [`server_verify`](#server_verify)'s `compareNbt` then checks it.
 
 #### Build targets
 
@@ -1209,7 +1222,7 @@ cover the fit-out.
 
 ##### `server_target`
 
-:material-cog: Idempotent · optional `op`, `name`, box, `dimension`, `skipAir`, `replace`, `load`, `cells`, `fromVerify`, `source`, `filter`
+:material-cog: Idempotent · optional `op`, `name`, box, `dimension`, `skipAir`, `replace`, `load`, `cells`, `fromVerify`, `source`, `filter`, `nbt`
 
 `op: list` (default) lists the layers with their cells and sizes. `info` describes a name or pattern:
 its layers, cells, states and bounds. `capture` saves a box's live blocks as a layer ("this is
@@ -1224,6 +1237,18 @@ would report as differing, except protected ones, optionally narrowed by `filter
 block-id patterns with `*` for any run, for what the target wanted and what the world holds, e.g.
 `{want: "csm:kiddesmoke*", is: "csm:kiddesmoke*"}`. The reply has `accepted` and `targetSaved`.
 
+**Tile-entity data.** A target keeps block states, and for chosen cells the tile-entity data they
+should have (#238): the data an op's `{nbt}` gave (always, see
+[`server_apply_ops`](#server_apply_ops)), and with `nbt: ["chiselsandbits:*", ...]` (up to 32 id
+patterns, `*` any run) the whole tile-entity tag of each cell `capture`, `protect` or `accept` takes
+whose block matches. The tag is kept without its position and id, and stored once however many cells
+share it. Data is kept by pattern only, so a target stays the size of its block states unless asked:
+a captured box of chests and furnaces would otherwise carry every inventory. Up to 256 KB a cell and
+64 MB a call; past that a cell is kept without its data and counted in `nbtNotKept`. The reply says
+`nbtCells`, as `info` does. A cell saved again without data, by a later save or layer, loses the data
+it had. Targets saved before this, or without data, are stored exactly as before and read by older
+MCMCP builds.
+
 `capture`, `protect` and `accept` write a target file and never a block, so they are not refused
 while the server is paused for load (the way a world write is), unless `load` is set. `list` and
 `info` likewise. They are still refused during an emergency stop.
@@ -1236,7 +1261,7 @@ was deleted. A failed save answers with the exception class and cause, and `targ
 
 ##### `server_verify`
 
-:material-eye: Read-only · `target` required · optional `skipBoxes`, `ignore`, `compare`, `sameAs`, `samples`, `detail`, `detailOffset`, `groupBy`, `load`
+:material-eye: Read-only · `target` required · optional `skipBoxes`, `ignore`, `compare`, `sameAs`, `samples`, `detail`, `detailOffset`, `groupBy`, `compareNbt`, `load`
 
 Compares the world with a target or pattern and returns `matching`, `differ`, and per kind of
 difference a count and a few samples (`{at, want, is}`):
@@ -1279,6 +1304,15 @@ block that stops light, where vanilla turns it, so a design's missing sod is sti
   call. When there are more, call again with `detailOffset` set to the reply's `nextDetailOffset`.
 - `detail: "file"` writes every difference to a file and returns its path. The file is on the
   server, so a client reaching it through the companion cannot open it; use `inline` there.
+- `compareNbt: ["chiselsandbits:*"]` (up to 32 id patterns; `["*"]` or `true` for every cell) also
+  compares tile-entity data, for cells whose block matches, is right, and that the target keeps data
+  for (see [tile-entity data](#server_target)). Every key the target keeps must hold the same type and
+  value in the tile entity: a compound key by key, anything else whole. Keys the target does not keep
+  are not compared, nor the root's `x`, `y`, `z` and `id`. The answer is apart from the block-state
+  counts, which do not change: `nbt: {compared, differ, samples}`, each sample `{at, block, keys}`
+  naming up to four differing keys (`["X"]` for re-lettered Chisels & Bits voxels), never their
+  values; `~noTileEntity` when the block has none. Without the option nothing about tile entities is
+  read. A target that keeps no data says so in `nbt.note`.
 
 ##### `server_repair`
 
@@ -1290,6 +1324,13 @@ Rewrites the cells that differ from the target through `server_apply_ops`, with 
 write budget and two-part pairing as for any write. Protected cells are never written, and neither
 are cells that match after the ignore rules (an open door stays open). The reply's `repair` has the
 cells it found, `written` and the undo points.
+
+A cell the target keeps tile-entity data for is rewritten with it, so a Chisels & Bits block is not
+put back blank. With `compareNbt`, a cell whose block is right and whose data is not is repaired too,
+by a `blockdata` that merges the kept data and leaves the block as it is: `repair.nbtOnly` counts
+those, `repair.nbtApplied` the merges that changed a tile entity, and `repair.nbtDiffered` the
+rewritten blocks whose data differed as well. The fixes' data is held as text until written, at most
+16M characters a call; past it `repair.truncated` says to call again.
 
 #### Space checks
 
@@ -3512,6 +3553,9 @@ than a turn and a full-size image each. Returns `sheets` (each sheet's `path`, `
 size), `sheet` and its size for the first, `frames` (paths) and `approximateTokens` for them all;
 `inline: true` includes every sheet. More than 31 views is refused before the player is moved. Not
 with `burst`. When no view was captured the call is an error, never a reply without a sheet.
+A view that was captured but shows nothing stays on the sheet and is named in `blankViews`
+(`[{view, why}]`, `why` being `"no terrain drawn"` or `"one dark colour"`), with a `warning` saying
+how many; before #245 a frame of sky only went on the sheet with nothing said.
 With `bringPlayer`, the player is taken to the call's own camera once and held there until every
 view has rendered, then brought back once. Before each extra view, the player is moved on to that
 view's camera, under the same trip and lease, when this client does not yet hold the chunk under the
@@ -3545,7 +3589,7 @@ the result says whether they were. Settled means the client holds the chunks wit
 camera's and its build queue has stayed empty across frames after they arrived; an empty queue alone
 is not enough, since chunks still on their way from the server are not queued yet. When some never
 arrived, `view.chunksMissingAtCamera` says how many. Chunks a remote camera asked the server for and
-was not sent (never generated, or not yet populated) are not waited for, since they will not come:
+was not sent (never generated, terrain never populated, or not loaded) are not waited for, since they will not come:
 `view.chunksNotSentAtCamera` says how many of the camera's were left out that way, and the frame shows
 a gap there.
 
@@ -3564,6 +3608,14 @@ and put back with everything else before the call returns.
 
 A frame that comes out one dark colour carries a `warning`, in its text and structured result: it is
 almost never the scene. The file is kept; check it before trusting it.
+
+A view that drew no terrain is said so too (#245). `view.sectionsDrawn` is how many chunk sections the
+frame drew terrain from (F3's "C:" count: sections in view whose mesh holds anything). At 0 the frame
+is sky and nothing else: `view.blank` is `true`, and the `warning` says so, with what the view's own
+counts suggest (chunks the remote camera was not sent, chunks missing at the camera, meshes not
+settled). The file is kept; a camera aimed at open sky on purpose gets the same warning. This is read
+from the renderer after the frame, rather than guessed from the picture: a sky is a gradient, not one
+colour.
 
 A settled mesh can still lack the blocks a tile entity renderer draws (signal heads, chests, signs):
 a chunk the client was just sent can compile before its tile entities exist, and then draws without
@@ -3592,9 +3644,11 @@ sections, left unbuilt by the renderer's grid going to the camera and back, are 
 (`sectionsRemeshedAtHome`), so the player's view is not left void.
 
 `view.remoteCamera` reports `chunksStreamed`, `ms`, `dropped`, `entitiesShown: false`, and any `notSent` (chunks the server
-has not generated or could not load; `ungenerated` of them never generated, and `loadRefused` when the
-player has no `load` access, so only chunks the server had loaded could be sent), `notArrived`,
-`keptWatched` and `leftHeld`. A contact sheet or a
+did not send; `ungenerated` of them never generated, `unpopulated` of them generated but with terrain
+never populated, which the server sends nobody, the rest generated but not loaded, and `loadRefused`
+when the player has no `load` access, so only chunks the server had loaded could be sent), `unlit`
+(chunks sent whose light the server had not computed yet: their blocks are right, their shading may
+not be), `notArrived`, `keptWatched` and `leftHeld`. A contact sheet or a
 burst streams once per place and drops once, at the end, and its result carries one `remoteCamera`
 for the whole call; a view whose chunks an earlier view of the same call streamed says `reused`.
 
@@ -3607,10 +3661,14 @@ near the player to drop without the server; `unlisted`, sent by a stream that fa
 without listing them, and dropped; `goneWithWorld`, let go with the world when the player left or
 changed dimension. `countsUnbalanced: true` would mean a bug in this counting.
 
-When the server has nothing to send for the camera's own chunk (never generated, or not loaded and
-loading not allowed), the view is refused saying so, with the counts and what to do: give the player
-`load` access, pass `bringPlayer: true`, or pregenerate with
-[`server_pregen_chunks`](#server_pregen_chunks). `view.remoteCamera.cameraChunkNotSent` is `true`. In
+When the server has nothing to send for the camera's own chunk, the view is refused saying why, with
+the counts and what to do: give the player `load` access, pass `bringPlayer: true`, or pregenerate
+with [`server_pregen_chunks`](#server_pregen_chunks). `view.remoteCamera.cameraChunkNotSent` is
+`true`, and `cameraChunkWhy` is `neverGenerated`, `unpopulated`, `beingSent` (left to the server's
+own view of the player, and not arrived yet), `notLoaded`, or `unknown` when the
+server's MCMCP is older and does not say. A chunk the server holds with its terrain populated is sent
+whether or not the server has ticked it yet (#245): a built chunk the camera's own stream had just
+loaded used to be withheld and reported as never generated. In
 a contact sheet that view's entry in `failed` carries the same message and its `remoteCamera`.
 Entities are not streamed (the server sends them by distance from the player), so item frames,
 paintings, armour stands and mobs are missing from a remote frame. The chunks are a snapshot: blocks

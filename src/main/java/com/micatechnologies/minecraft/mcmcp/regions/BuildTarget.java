@@ -7,6 +7,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -35,13 +36,26 @@ import javax.annotation.Nullable;
 public final class BuildTarget {
 
     private static final int MAGIC = 0x4D435447;  // "MCTG"
+    /** A target with no tile-entity data: what every MCMCP before #238 reads, so it is still written. */
     private static final int VERSION = 1;
+    /** {@link #VERSION}, then the tile-entity data: written only when a cell has some. */
+    private static final int VERSION_NBT = 2;
 
     private final int dimension;
     private final List<String> palette = new ArrayList<>();
     private final Map<String, Integer> paletteIndex = new HashMap<>();
     /** Palette index + 1 per cell, with {@link #PROTECTED} set on a cell that must stay as it is; 0 is untouched. */
     private final CellOverlay cells = new CellOverlay();
+
+    /**
+     * Tile-entity data the cells should have (#238), as binary NBT with the position and id taken out
+     * ({@link TargetNbt}), shared between cells with the same data. Most targets have none; a cell has
+     * some when the ops that saved it carried {@code {nbt}}, or a capture was asked to keep it.
+     */
+    private final List<byte[]> nbtPalette = new ArrayList<>();
+    private final Map<String, Integer> nbtIndex = new HashMap<>();
+    /** {@link #nbtPalette} index per cell, by {@link #pack}. */
+    private final Map<Long, Integer> nbtAt = new HashMap<>();
 
     /**
      * Marks a cell that must stay as it is, a person's hand edit most often: a check reports it apart and a
@@ -63,8 +77,19 @@ public final class BuildTarget {
         put(x, y, z, state, false);
     }
 
-    /** Sets a cell's wanted state, and whether it must stay as it is. */
+    /**
+     * Sets a cell's wanted state, and whether it must stay as it is. Any tile-entity data the cell was
+     * to have goes: what is wanted there now is this state, as given.
+     */
     public void put(int x, int y, int z, String state, boolean protect) {
+        put(x, y, z, state, protect, null);
+    }
+
+    /**
+     * As {@link #put(int, int, int, String, boolean)}, with the tile-entity data the cell should have
+     * (binary NBT as {@link TargetNbt#read} reads it), or null for none.
+     */
+    public void put(int x, int y, int z, String state, boolean protect, @Nullable byte[] nbt) {
         Integer index = paletteIndex.get(state);
         if (index == null) {
             index = palette.size();
@@ -72,6 +97,58 @@ public final class BuildTarget {
             paletteIndex.put(state, index);
         }
         cells.set(x, y, z, (index + 1) | (protect ? PROTECTED : 0));
+        long at = pack(x, y, z);
+        if (nbt == null) {
+            if (!nbtAt.isEmpty()) {
+                nbtAt.remove(at);
+            }
+            return;
+        }
+        String key = new String(nbt, StandardCharsets.ISO_8859_1);
+        Integer nbtIndexOf = nbtIndex.get(key);
+        if (nbtIndexOf == null) {
+            nbtIndexOf = nbtPalette.size();
+            nbtPalette.add(nbt.clone());
+            nbtIndex.put(key, nbtIndexOf);
+        }
+        nbtAt.put(at, nbtIndexOf);
+    }
+
+    /** The tile-entity data a cell should have, or null when the target keeps none for it. Do not change it. */
+    @Nullable
+    public byte[] nbt(int x, int y, int z) {
+        if (nbtAt.isEmpty()) {
+            return null;
+        }
+        Integer index = nbtAt.get(pack(x, y, z));
+        return index == null ? null : nbtPalette.get(index);
+    }
+
+    /** Whether any cell keeps tile-entity data. */
+    public boolean hasNbt() {
+        return !nbtAt.isEmpty();
+    }
+
+    /** Cells that keep tile-entity data. */
+    public int nbtCells() {
+        return nbtAt.size();
+    }
+
+    /** A cell as one long: x and z 26 bits each, y 12, as {@code BlockPos.toLong} packs them. */
+    static long pack(int x, int y, int z) {
+        return ((long) x & 0x3FFFFFFL) << 38 | ((long) y & 0xFFFL) << 26 | ((long) z & 0x3FFFFFFL);
+    }
+
+    static int unpackX(long packed) {
+        return (int) (packed >> 38);
+    }
+
+    static int unpackY(long packed) {
+        return (int) (packed << 26 >> 52);
+    }
+
+    static int unpackZ(long packed) {
+        return (int) (packed << 38 >> 38);
     }
 
     /** Whether the cell must stay as it is. */
@@ -102,11 +179,12 @@ public final class BuildTarget {
      * protected here, since a later layer does not get to overwrite a hand edit.
      */
     public void merge(BuildTarget other) {
+        // A cell's tile-entity data goes with it: the later layer's, or none if it keeps none there.
         other.forEachCell((x, y, z, state, protect) -> {
             if (isProtected(x, y, z)) {
                 return;
             }
-            put(x, y, z, state, protect);
+            put(x, y, z, state, protect, other.nbt(x, y, z));
         });
     }
 
@@ -173,7 +251,7 @@ public final class BuildTarget {
         GZIPOutputStream gzip = new GZIPOutputStream(out);
         DataOutputStream data = new DataOutputStream(gzip);
         data.writeInt(MAGIC);
-        data.writeInt(VERSION);
+        data.writeInt(nbtAt.isEmpty() ? VERSION : VERSION_NBT);
         data.writeInt(dimension);
         data.writeInt(palette.size());
         for (String state : palette) {
@@ -196,8 +274,76 @@ public final class BuildTarget {
                 i += run;
             }
         }
+        if (!nbtAt.isEmpty()) {
+            writeNbt(data);
+        }
         data.flush();
         gzip.finish();
+    }
+
+    /**
+     * The tile-entity data, after the sections: the data in use, each once (a length and the bytes),
+     * then each cell's position and index into it. Data no cell uses any more is left out.
+     */
+    private void writeNbt(DataOutputStream data) throws IOException {
+        Map<Integer, Integer> renumbered = new HashMap<>();
+        List<byte[]> used = new ArrayList<>();
+        List<Long> positions = new ArrayList<>(nbtAt.keySet());
+        Collections.sort(positions);
+        for (long at : positions) {
+            int index = nbtAt.get(at);
+            if (!renumbered.containsKey(index)) {
+                renumbered.put(index, used.size());
+                used.add(nbtPalette.get(index));
+            }
+        }
+        data.writeInt(used.size());
+        for (byte[] bytes : used) {
+            data.writeInt(bytes.length);
+            data.write(bytes);
+        }
+        data.writeInt(positions.size());
+        for (long at : positions) {
+            data.writeLong(at);
+            writeVarInt(data, renumbered.get(nbtAt.get(at)));
+        }
+    }
+
+    private static void readNbt(DataInputStream data, BuildTarget target) throws IOException {
+        int distinct = data.readInt();
+        if (distinct < 0) {
+            throw new IOException("corrupt build target tile-entity data");
+        }
+        List<byte[]> palette = new ArrayList<>();
+        for (int i = 0; i < distinct; i++) {
+            int length = data.readInt();
+            if (length < 0 || length > TargetNbt.MAX_CELL_BYTES) {
+                throw new IOException("corrupt build target tile-entity data");
+            }
+            byte[] bytes = new byte[length];
+            data.readFully(bytes);
+            palette.add(bytes);
+        }
+        int cellsWithNbt = data.readInt();
+        if (cellsWithNbt < 0) {
+            throw new IOException("corrupt build target tile-entity data");
+        }
+        for (int i = 0; i < cellsWithNbt; i++) {
+            long at = data.readLong();
+            int index = readVarInt(data);
+            if (index < 0 || index >= palette.size()) {
+                throw new IOException("corrupt build target tile-entity data");
+            }
+            int x = unpackX(at);
+            int y = unpackY(at);
+            int z = unpackZ(at);
+            String state = target.get(x, y, z);
+            if (state == null) {
+                // Data for a cell the target does not want anything at: nothing to check it against.
+                continue;
+            }
+            target.put(x, y, z, state, target.isProtected(x, y, z), palette.get(index));
+        }
     }
 
     public static BuildTarget read(InputStream in) throws IOException {
@@ -206,8 +352,9 @@ public final class BuildTarget {
             throw new IOException("not a build target");
         }
         int version = data.readInt();
-        if (version != VERSION) {
-            throw new IOException("build target version " + version + "; this MCMCP reads " + VERSION);
+        if (version != VERSION && version != VERSION_NBT) {
+            throw new IOException("build target version " + version + "; this MCMCP reads " + VERSION + " and "
+                + VERSION_NBT);
         }
         BuildTarget target = new BuildTarget(data.readInt());
         int paletteSize = data.readInt();
@@ -233,6 +380,9 @@ public final class BuildTarget {
                 }
             }
             target.cells.putSection(key, values);
+        }
+        if (version == VERSION_NBT) {
+            readNbt(data, target);
         }
         return target;
     }

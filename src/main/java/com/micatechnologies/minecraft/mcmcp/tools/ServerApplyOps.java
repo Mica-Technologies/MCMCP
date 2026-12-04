@@ -88,7 +88,8 @@ public final class ServerApplyOps {
                     + "ends, then report what would still move (physics) and let it. Default false.")
                 .string("saveTarget", "Save what these ops make as a build target under this name (building/phase, "
                     + "e.g. 'tower/structure'), for server_verify and server_repair. Merges into the layer if it "
-                    + "exists. Works with dryRun too: save a design without writing it.")
+                    + "exists. Works with dryRun too: save a design without writing it. A cell whose op carries {nbt} "
+                + "keeps that data in the target, for server_verify's compareNbt.")
                 .bool("replaceTarget", "With saveTarget: start the layer over instead of merging into it.")
                 .required("ops")
                 .build())
@@ -293,7 +294,7 @@ public final class ServerApplyOps {
             if (saveTarget != null) {
                 try {
                     saved = ServerTargetTools.saveOverlay(saveTarget, context.getBoolean("replaceTarget", false),
-                        dimension, overlay, value -> palette.state(value).toString(), palette::state);
+                        dimension, overlay, value -> palette.state(value).toString(), palette::state, tags);
                 }
                 catch (java.io.IOException | RuntimeException e) {
                     saveError = com.micatechnologies.minecraft.mcmcp.regions.TargetStore.describeFailure(e);
