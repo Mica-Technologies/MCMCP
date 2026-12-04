@@ -3536,7 +3536,10 @@ draw chunks it holds; a camera beyond them is a remote camera (below). The tool 
 the result says whether they were. Settled means the client holds the chunks within two of the
 camera's and its build queue has stayed empty across frames after they arrived; an empty queue alone
 is not enough, since chunks still on their way from the server are not queued yet. When some never
-arrived, `view.chunksMissingAtCamera` says how many.
+arrived, `view.chunksMissingAtCamera` says how many. Chunks a remote camera asked the server for and
+was not sent (never generated, or not yet populated) are not waited for, since they will not come:
+`view.chunksNotSentAtCamera` says how many of the camera's were left out that way, and the frame shows
+a gap there.
 
 An empty queue is not enough for another reason too: when the renderer's grid follows the camera, every
 section it moves is left with no mesh and nothing queued to build it. So every view, once the grid

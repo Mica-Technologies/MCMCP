@@ -999,8 +999,10 @@ public final class ChunkLoadGovernor {
         }
         TICKETS.clear();
         FORCED.clear();
-        // The worlds save and unload with the server.
-        LINGER.drain();
+        // Given back too: this is also an operator's /mcmcp chunks release all, not only a stop.
+        for (HoldLedger.Place place : LINGER.drain()) {
+            unloadIfUnused(place);
+        }
         QUEUE.clear();
     }
 
