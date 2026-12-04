@@ -225,8 +225,14 @@ public final class ServerUndoTools {
                         continue;
                     }
                     NBTTagCompound tileEntity = tileEntities.get(i);
-                    if (tileEntity != null
-                        && TileEntityNbt.merge(world, pos, tileEntity) == TileEntityNbt.Outcome.APPLIED) {
+                    // A cell the write left the block of and changed only the data of (an {nbt} or
+                    // blockdata merge, a repair's data-only fix): its old tag is set back whole, so a
+                    // field the write added is gone again. Elsewhere the old block is new again, and
+                    // the merge fills its fresh tile entity as before.
+                    TileEntityNbt.Outcome put = tileEntity == null ? TileEntityNbt.Outcome.UNCHANGED
+                        : before[i] == after[i] ? TileEntityNbt.replace(world, pos, tileEntity)
+                        : TileEntityNbt.merge(world, pos, tileEntity);
+                    if (put == TileEntityNbt.Outcome.APPLIED) {
                         wrote = true;
                     }
                     if (recorder != null && wrote) {

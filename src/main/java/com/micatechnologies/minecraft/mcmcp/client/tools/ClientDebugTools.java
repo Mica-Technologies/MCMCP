@@ -884,6 +884,8 @@ public final class ClientDebugTools {
         JsonArray failed = new JsonArray();
         // Views whose frame was taken and shows nothing: sky only, or one dark colour.
         JsonArray blankViews = new JsonArray();
+        // Each view's drawn-section count, by view number: null for a failed view or one that cannot say.
+        Integer[] drawnByView = new Integer[shots.size()];
         JsonArray stoodAt = new JsonArray();
         List<BufferedImage> frames = new java.util.ArrayList<>();
         // The view each frame is of, from 1: its label on the sheet, since a failed view leaves a gap.
@@ -974,6 +976,9 @@ public final class ClientDebugTools {
                 // A frame that is real but shows nothing: kept on the sheet, and named (#245). A view of
                 // sky only, and the one-dark-colour frame, used to go on the sheet with nothing said.
                 JsonObject shotView = Json.getObject(structured, "view");
+                if (shotView != null && shotView.has("sectionsDrawn")) {
+                    drawnByView[i] = Json.getInt(shotView, "sectionsDrawn", 0);
+                }
                 String blank = Json.getBoolean(shotView, "blank", false) ? "no terrain drawn"
                     : structured.has("warning") ? "one dark colour" : null;
                 if (blank != null) {
@@ -1068,6 +1073,19 @@ public final class ClientDebugTools {
         List<String> warnings = new java.util.ArrayList<>();
         if (failed.size() > 0) {
             warnings.add(failed.size() + " of " + shots.size() + " views failed and are not on the sheet; see failed.");
+        }
+        // Only when some view could say: a game where the count cannot be read gets no list of nulls.
+        if (Arrays.stream(drawnByView).anyMatch(java.util.Objects::nonNull)) {
+            JsonArray drawn = new JsonArray();
+            for (Integer count : drawnByView) {
+                if (count == null) {
+                    drawn.add(com.google.gson.JsonNull.INSTANCE);
+                }
+                else {
+                    drawn.add(count);
+                }
+            }
+            json.add("sectionsDrawn", drawn);
         }
         if (blankViews.size() > 0) {
             json.add("blankViews", blankViews);

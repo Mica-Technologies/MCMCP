@@ -1,10 +1,13 @@
 package com.micatechnologies.minecraft.mcmcp.regions;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.micatechnologies.minecraft.mcmcp.json.Json;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -30,6 +33,28 @@ class TargetStoreTest {
         BuildTarget target = new BuildTarget(0);
         target.put(x, 64, 0, state);
         return target;
+    }
+
+    @Test
+    void theListingSaysHowManyCellsALayerKeepsTileEntityDataForAndKeepsSayingItAfterARestart()
+        throws IOException {
+        File folder = Files.createTempDirectory("mcmcp-targets").toFile();
+        folder.deleteOnExit();
+        BuildTarget lettered = new BuildTarget(0);
+        lettered.put(0, 64, 0, "chiselsandbits:chiseled_stone", false, new byte[] {10, 0, 0, 0});
+        lettered.put(1, 64, 0, "csm:brick");
+        TargetStore store = new TargetStore(folder);
+        store.save("band/letters", lettered, false, 1L);
+        store.save("band/wall", one(5, "csm:brick"), false, 2L);
+
+        assertEquals(1L, Json.getLong(store.resolve("band/letters").get(0).toJson(), "nbtCells", -1L));
+        assertFalse(store.resolve("band/wall").get(0).toJson().has("nbtCells"), "a plain layer says nothing");
+        // From the index as written, by a store that did not save it.
+        assertEquals(1L, new TargetStore(folder).resolve("band/letters").get(0).nbtCells);
+        // And from the layer's own file, when the index is lost.
+        assertTrue(new File(folder, "index.json").delete());
+        new File(folder, "index.json.bak").delete();
+        assertEquals(1L, new TargetStore(folder).resolve("band/letters").get(0).nbtCells);
     }
 
     @Test

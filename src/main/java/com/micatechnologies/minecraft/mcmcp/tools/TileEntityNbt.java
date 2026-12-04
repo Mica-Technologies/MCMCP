@@ -17,6 +17,7 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
+import net.minecraft.world.chunk.Chunk;
 
 /**
  * Writing tile-entity data as part of a block placement, the way {@code /blockdata} does.
@@ -80,7 +81,16 @@ public final class TileEntityNbt {
      * here as differing is one the merge then applies (#238).
      */
     public static boolean differs(World world, BlockPos pos, @Nullable NBTTagCompound patch) {
-        TileEntity tileEntity = world.getTileEntity(pos);
+        return differs(world, pos, patch, true);
+    }
+
+    /**
+     * As {@link #differs(World, BlockPos, NBTTagCompound)}; with {@code create} false it only looks, for a
+     * dry run (a repair's preview among them): {@code World.getTileEntity} makes a missing tile entity,
+     * which is a write. A block with none is then not counted as differing.
+     */
+    public static boolean differs(World world, BlockPos pos, @Nullable NBTTagCompound patch, boolean create) {
+        TileEntity tileEntity = create ? world.getTileEntity(pos) : existing(world, pos);
         if (tileEntity == null || patch == null || patch.isEmpty()) {
             return false;
         }
@@ -119,12 +129,47 @@ public final class TileEntityNbt {
 
     /**
      * The tile entity's tag at {@code pos} as {@link #storedBytes} gives it, or null when there is none.
-     * Game thread; the caller has checked the chunk is loaded, since reading an unloaded one loads it.
+     * Game thread. A read, for {@code server_verify}, a repair's comparison and a target's capture: it
+     * never loads a chunk (#219) and never creates a tile entity. {@code World.getTileEntity} makes one
+     * for a block that should have one and has none, which is a write in a read-only tool and would hide
+     * the very cell a verify should report as missing its data.
      */
     @Nullable
     public static byte[] liveBytes(World world, BlockPos pos) {
-        TileEntity tileEntity = world.getTileEntity(pos);
+        TileEntity tileEntity = existing(world, pos);
         return tileEntity == null ? null : storedBytes(tileEntity.writeToNBT(new NBTTagCompound()));
+    }
+
+    /** The tile entity at {@code pos} if there is one, never made and never loading a chunk. */
+    @Nullable
+    private static TileEntity existing(World world, BlockPos pos) {
+        return world.isBlockLoaded(pos) ? world.getChunk(pos).getTileEntity(pos, Chunk.EnumCreateEntityType.CHECK)
+            : null;
+    }
+
+    /**
+     * Sets the tile entity at {@code pos} to hold {@code tag}, as an undo puts back data it took before a
+     * data-only write: set, not merged, so a field the write added that the old data lacked is gone again.
+     * Game thread only.
+     */
+    public static Outcome replace(World world, BlockPos pos, NBTTagCompound tag) {
+        TileEntity tileEntity = world.getTileEntity(pos);
+        if (tileEntity == null) {
+            return Outcome.NO_TILE_ENTITY;
+        }
+        NBTTagCompound before = tileEntity.writeToNBT(new NBTTagCompound());
+        NBTTagCompound next = tag.copy();
+        next.setInteger("x", pos.getX());
+        next.setInteger("y", pos.getY());
+        next.setInteger("z", pos.getZ());
+        if (next.equals(before)) {
+            return Outcome.UNCHANGED;
+        }
+        tileEntity.readFromNBT(next);
+        tileEntity.markDirty();
+        IBlockState state = world.getBlockState(pos);
+        world.notifyBlockUpdate(pos, state, state, 3);
+        return Outcome.APPLIED;
     }
 
     /**

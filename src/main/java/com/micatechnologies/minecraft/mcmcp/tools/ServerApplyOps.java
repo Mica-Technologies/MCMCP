@@ -133,6 +133,12 @@ public final class ServerApplyOps {
         int nbtNoTileEntity;
         /** Cells whose block matched but whose tile-entity data did not: written, not unchanged (#238). */
         long nbtDiffered;
+        /**
+         * Cells with {nbt} whose block this call wrote, so the undo point already holds them with the
+         * data they had before. The merge after the blocks records only the other cells: a second
+         * entry for one cell would restore the old block and then put the new one back over it.
+         */
+        final Set<Long> blockWrittenWithTag = new HashSet<>();
         final JsonArray refusedAt = new JsonArray();
         final JsonArray conflictAt = new JsonArray();
         final JsonArray sample = new JsonArray();
@@ -337,7 +343,7 @@ public final class ServerApplyOps {
                 pairs = write(context, dimension, overlay, palette, protectedCells, flags, dryRun, tally, recorder,
                     hold, tags);
                 if (!dryRun) {
-                    mergeTags(context, dimension, tags, protectedCells, tally);
+                    mergeTags(context, dimension, tags, protectedCells, tally, recorder);
                 }
             }
             finally {
@@ -669,6 +675,9 @@ public final class ServerApplyOps {
             switch (pairs.write(world, pos, target, null, undo)) {
                 case WRITTEN:
                     tally.written++;
+                    if (tag != null) {
+                        tally.blockWrittenWithTag.add(pos.toLong());
+                    }
                     if (hold != null) {
                         hold.changed(world, pos);
                     }
@@ -678,6 +687,9 @@ public final class ServerApplyOps {
                     return;
                 case DONE_BY_PARTNER:
                     tally.byPartner++;
+                    if (tag != null) {
+                        tally.blockWrittenWithTag.add(pos.toLong());
+                    }
                     return;
                 case FAILED:
                     tally.refuse(pos, "the pair could not be placed: its other cell is unloaded or outside the world");
@@ -707,6 +719,9 @@ public final class ServerApplyOps {
         UndoPoints.Before was = recorder == null ? null : recorder.capture(world, pos);
         if (BlockWriteFaults.set(world, pos, target, flags, recorder, was)) {
             tally.written++;
+            if (tag != null) {
+                tally.blockWrittenWithTag.add(pos.toLong());
+            }
             if (hold != null) {
                 hold.changed(world, pos);
             }
@@ -727,7 +742,7 @@ public final class ServerApplyOps {
      */
     private static void unchangedOrNbtDiffers(WorldServer world, BlockPos pos, @Nullable NBTTagCompound tag,
                                               boolean dryRun, Tally tally) {
-        if (tag == null || !TileEntityNbt.differs(world, pos, tag)) {
+        if (tag == null || !TileEntityNbt.differs(world, pos, tag, !dryRun)) {
             tally.unchanged++;
             return;
         }
@@ -745,9 +760,17 @@ public final class ServerApplyOps {
         }
     }
 
-    /** Merges the tags the ops left, in op order, after every block is in place. */
+    /**
+     * Merges the tags the ops left, in op order, after every block is in place.
+     *
+     * <p>A merge into a block this call did not write is a write of its own, and goes into the undo
+     * point like a block (with the tile entity's whole tag from before), so {@code server_undo} puts the
+     * old data back. A block-matched cell re-lettered with new data (#238), or a repair's {@code nbtOnly}
+     * fix, used to leave no point at all. The capture is taken in the same task as the merge, so the two
+     * cannot be separated by a dropped task; saving the point is {@code finish}'s follow-up.
+     */
     private static void mergeTags(ToolContext context, int dimension, Map<Long, NBTTagCompound> tags,
-                                  Set<Long> protectedCells, Tally tally) {
+                                  Set<Long> protectedCells, Tally tally, @Nullable UndoPoints.Recorder recorder) {
         if (tags.isEmpty()) {
             return;
         }
@@ -766,9 +789,14 @@ public final class ServerApplyOps {
                     if (!world.isBlockLoaded(pos)) {
                         continue;
                     }
+                    UndoPoints.Before was = recorder == null
+                        || tally.blockWrittenWithTag.contains(entry.getKey()) ? null : recorder.capture(world, pos);
                     switch (TileEntityNbt.merge(world, pos, entry.getValue())) {
                         case APPLIED:
                             tally.nbtApplied++;
+                            if (was != null) {
+                                recorder.record(pos, was, world.getBlockState(pos));
+                            }
                             break;
                         case UNCHANGED:
                             tally.nbtUnchanged++;

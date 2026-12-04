@@ -149,7 +149,9 @@ structured result there as compact JSON, with a `<tool>-<time>.json` name when `
 In place of the data, the reply keeps the result's counts and flags, and gives `savedTo` (path, bytes,
 SHA-256) and `sizes` (how many entries each list held). A full before-dump stays on disk and out of
 your context. The same replacement rules apply: an existing file is replaced only if it is JSON. A
-tool that declares an output schema keeps its whole result, since the schema promises it.
+tool that declares an output schema keeps its whole result, since the schema promises it. A result
+that carries a picture, or names a file without its `bytes` and `sha256` (`client_screenshot`), is
+left as it is, and the reply says nothing was saved.
 
 A game reached without the orchestrator reports `saveTo` as not done.
 
@@ -1205,7 +1207,9 @@ and its cause; repeat the call to save the target (cells already right are not w
 A cell whose block is already as wanted is `unchanged` only if the tile-entity data of the op's
 trailing `{nbt}` matches the tile entity too. Where it differs (re-lettering a Chisels & Bits band,
 new sign text), the cell counts as `written` (or `wouldWrite`) and in `nbtDiffered`, and the data is
-merged after the blocks. With `saveTarget`, a cell whose op carries `{nbt}` keeps that data in the
+merged after the blocks. A merge that changes the data of a block the call did not write (that cell, or
+a plain `blockdata` line) goes into the undo point with the tile entity's whole tag from before, so
+[`server_undo`](#server_undo) puts the old data back. With `saveTarget`, a cell whose op carries `{nbt}` keeps that data in the
 target (only what the op gave, never the whole tile entity), and the reply's `target.nbtCells` counts
 them; [`server_verify`](#server_verify)'s `compareNbt` then checks it.
 
@@ -1245,7 +1249,7 @@ whose block matches. The tag is kept without its position and id, and stored onc
 share it. Data is kept by pattern only, so a target stays the size of its block states unless asked:
 a captured box of chests and furnaces would otherwise carry every inventory. Up to 256 KB a cell and
 64 MB a call; past that a cell is kept without its data and counted in `nbtNotKept`. The reply says
-`nbtCells`, as `info` does. A cell saved again without data, by a later save or layer, loses the data
+`nbtCells`, as `info` does, and so does each layer in `list` once it has been saved by this build. A cell saved again without data, by a later save or layer, loses the data
 it had. Targets saved before this, or without data, are stored exactly as before and read by older
 MCMCP builds.
 
@@ -1329,7 +1333,10 @@ A cell the target keeps tile-entity data for is rewritten with it, so a Chisels 
 put back blank. With `compareNbt`, a cell whose block is right and whose data is not is repaired too,
 by a `blockdata` that merges the kept data and leaves the block as it is: `repair.nbtOnly` counts
 those, `repair.nbtApplied` the merges that changed a tile entity, and `repair.nbtDiffered` the
-rewritten blocks whose data differed as well. The fixes' data is held as text until written, at most
+rewritten blocks whose data differed as well. A data-only fix is a write like the others: its old
+data is in the undo point `repair.undoPoints` names, and [`server_undo`](#server_undo) puts it back.
+`server_verify` and the repair's own comparison only read: a block that should have a tile entity
+and has none is compared as having no data, and none is created. The fixes' data is held as text until written, at most
 16M characters a call; past it `repair.truncated` says to call again.
 
 #### Space checks
@@ -2366,7 +2373,8 @@ sentinel such as `[0, -500, 0]`): it is neither moved nor counted.
   not a block.
 
 Undo restores the destination's blocks and their data as they were. A cell whose block was already
-right and only took new tile-entity data is not in the undo point, as with `server_apply_ops`.
+right and only took new tile-entity data is not in the undo point (unlike `server_apply_ops`, where it
+is).
 
 ```json
 {"name": "server_copy_structure", "arguments": {
@@ -2411,6 +2419,12 @@ A restore first checks that every block it would put back is still what the writ
 changed since, it refuses, names where, and changes nothing: restoring over later work is a
 second mistake, not a fix. `force: true` restores anyway. A restore leaves an undo point of its own,
 so it can be undone too.
+
+A point can hold a cell whose block was left as it was and only its tile-entity data was changed (a
+`server_apply_ops` `{nbt}` or `blockdata` merge, or a `server_repair` data-only fix). Restoring it sets
+the tile entity's whole tag from before back, so a field the write added is gone again. The
+changed-since check looks at the block only, so data changed again after the write is overwritten
+without a refusal.
 
 The orchestrator app shows a server's undo points in its detail view, with the before and after
 maps and a Restore button.
@@ -3555,7 +3569,10 @@ size), `sheet` and its size for the first, `frames` (paths) and `approximateToke
 with `burst`. When no view was captured the call is an error, never a reply without a sheet.
 A view that was captured but shows nothing stays on the sheet and is named in `blankViews`
 (`[{view, why}]`, `why` being `"no terrain drawn"` or `"one dark colour"`), with a `warning` saying
-how many; before #245 a frame of sky only went on the sheet with nothing said.
+how many; before #245 a frame of sky only went on the sheet with nothing said. `sectionsDrawn` lists
+each view's drawn-section count by view number (`[152, 0]`; `null` for a view that failed or gave
+no count, as a view from where the player stands does), and is left out in a game where the count
+cannot be read.
 With `bringPlayer`, the player is taken to the call's own camera once and held there until every
 view has rendered, then brought back once. Before each extra view, the player is moved on to that
 view's camera, under the same trip and lease, when this client does not yet hold the chunk under the
@@ -3613,7 +3630,8 @@ A view that drew no terrain is said so too (#245). `view.sectionsDrawn` is how m
 frame drew terrain from (F3's "C:" count: sections in view whose mesh holds anything). At 0 the frame
 is sky and nothing else: `view.blank` is `true`, and the `warning` says so, with what the view's own
 counts suggest (chunks the remote camera was not sent, chunks missing at the camera, meshes not
-settled). The file is kept; a camera aimed at open sky on purpose gets the same warning. This is read
+settled). The file is kept; a camera aimed at open sky on purpose gets the same warning. In a game
+where the renderer's count cannot be read, `sectionsDrawn` is left out and no frame is called blank. This is read
 from the renderer after the frame, rather than guessed from the picture: a sky is a gradient, not one
 colour.
 

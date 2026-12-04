@@ -1303,8 +1303,12 @@ case "$VER_BODY" in
   *'"nbt":{"compared":1,"differ":0'*) ;;
   *) mcp_failure "a fresh note block's data did not verify clean: ${VER_BODY}" ;;
 esac
-mcp_call 2383 server_apply_ops "{\"ops\":[\"blockdata ${NX} ${NY} ${NZ} {note:7b}\"]}" > /dev/null \
-  || mcp_failure "could not change the note block's data"
+DATA_BODY="$(mcp_call 2383 server_apply_ops "{\"ops\":[\"blockdata ${NX} ${NY} ${NZ} {note:7b}\"]}")" \
+  || mcp_failure "could not change the note block's data: ${DATA_BODY}"
+case "$DATA_BODY" in
+  *'"undoPoint":"u'*) echo "    a plain blockdata line leaves an undo point" ;;
+  *) mcp_failure "a blockdata line that changed the data left no undo point: ${DATA_BODY}" ;;
+esac
 VER_BODY="$(mcp_call 2384 server_verify '{"target":"smoke-nbt"}')" || mcp_failure "server_verify failed: ${VER_BODY}"
 case "$VER_BODY" in
   *'"nbt":'*) mcp_failure "a verify without compareNbt read tile-entity data: ${VER_BODY}" ;;
@@ -1329,6 +1333,28 @@ VER_BODY="$(mcp_call 2387 server_verify '{"target":"smoke-nbt","compareNbt":true
 case "$VER_BODY" in
   *'"nbt":{"compared":1,"differ":0'*) echo "    repair put the data back from the target alone" ;;
   *) mcp_failure "the data did not verify after repair: ${VER_BODY}" ;;
+esac
+# A data-only fix is a write like any other: it leaves an undo point, and undoing it puts note 7 back.
+NBT_UNDO="$(printf '%s' "$REP_BODY" | grep -o '"undoPoints":\["u[0-9]*"' | head -1 | sed 's/.*"\(u[0-9]*\)"/\1/')"
+[ -n "$NBT_UNDO" ] || mcp_failure "repair's data-only fix left no undo point: ${REP_BODY}"
+RESTORE_BODY="$(mcp_call 2389 server_undo "{\"op\":\"restore\",\"id\":\"${NBT_UNDO}\"}")" \
+  || mcp_failure "server_undo of the data-only fix failed: ${RESTORE_BODY}"
+case "$RESTORE_BODY" in
+  *'"isError":true'*) mcp_failure "server_undo of the data-only fix was refused: ${RESTORE_BODY}" ;;
+  *'"restored"'*) ;;
+  *) mcp_failure "server_undo of the data-only fix did not restore: ${RESTORE_BODY}" ;;
+esac
+NOTE_BODY="$(mcp_call 2390 server_get_block "{\"x\":${NX},\"y\":${NY},\"z\":${NZ},\"nbt\":true}")" \
+  || mcp_failure "server_get_block after the data undo failed: ${NOTE_BODY}"
+VER_BODY="$(mcp_call 2391 server_verify '{"target":"smoke-nbt","compareNbt":true}')" \
+  || mcp_failure "server_verify failed: ${VER_BODY}"
+case "$VER_BODY" in
+  *'"nbt":{"compared":1,"differ":1'*'"keys":["note"]'*) ;;
+  *) mcp_failure "undoing the data-only fix did not put the old data back: ${VER_BODY}" ;;
+esac
+case "$NOTE_BODY" in
+  *'"note":7'[,}]*|*'note\":7'[,}]*) echo "    the data-only fix left undo point ${NBT_UNDO}, and undoing it put note 7 back" ;;
+  *) mcp_failure "the note block does not hold note 7 after the undo: ${NOTE_BODY}" ;;
 esac
 mcp_call 2388 server_target '{"op":"delete","name":"smoke-nbt"}' > /dev/null
 

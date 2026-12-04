@@ -84,14 +84,21 @@ public final class TargetStore {
         public final long updated;
         public final long cells;
         public final long bytes;
+        /** Cells the layer keeps tile-entity data for (#238); 0 for an entry written before it was counted. */
+        public final long nbtCells;
 
         Entry(String name, int dimension, long created, long updated, long cells, long bytes) {
+            this(name, dimension, created, updated, cells, bytes, 0L);
+        }
+
+        Entry(String name, int dimension, long created, long updated, long cells, long bytes, long nbtCells) {
             this.name = name;
             this.dimension = dimension;
             this.created = created;
             this.updated = updated;
             this.cells = cells;
             this.bytes = bytes;
+            this.nbtCells = nbtCells;
         }
 
         public JsonObject toJson() {
@@ -102,6 +109,9 @@ public final class TargetStore {
             json.addProperty("kb", Math.max(1L, bytes / 1024L));
             json.addProperty("created", created);
             json.addProperty("updated", updated);
+            if (nbtCells > 0) {
+                json.addProperty("nbtCells", nbtCells);
+            }
             return json;
         }
     }
@@ -262,7 +272,7 @@ public final class TargetStore {
                 Files.deleteIfExists(temporary.toPath());
             }
             Entry entry = new Entry(name, saved.dimension(), previous == null ? now : previous.created, now,
-                saved.cells(), file.length());
+                saved.cells(), file.length(), saved.nbtCells());
             index.put(name, entry);
             writeIndex(index, false);
             return entry;
@@ -384,7 +394,7 @@ public final class TargetStore {
                 JsonObject e = item.getValue().getAsJsonObject();
                 index.put(item.getKey(), new Entry(item.getKey(), Json.getInt(e, "dimension", 0),
                     Json.getLong(e, "created", 0L), Json.getLong(e, "updated", 0L), Json.getLong(e, "cells", 0L),
-                    Json.getLong(e, "bytes", 0L)));
+                    Json.getLong(e, "bytes", 0L), Json.getLong(e, "nbtCells", 0L)));
             }
             return index;
         }
@@ -435,7 +445,7 @@ public final class TargetStore {
                     BuildTarget layer = BuildTarget.read(in);
                     long modified = child.lastModified();
                     index.put(name, new Entry(name, layer.dimension(), modified, modified, layer.cells(),
-                        child.length()));
+                        child.length(), layer.nbtCells()));
                 }
                 catch (IOException | RuntimeException e) {
                     // A file that is not a readable layer is not listed; it is left where it is.
@@ -468,6 +478,9 @@ public final class TargetStore {
             e.addProperty("updated", entry.updated);
             e.addProperty("cells", entry.cells);
             e.addProperty("bytes", entry.bytes);
+            if (entry.nbtCells > 0) {
+                e.addProperty("nbtCells", entry.nbtCells);
+            }
             json.add(entry.name, e);
         }
         if (onDisk != null && !onDisk.isEmpty()) {
