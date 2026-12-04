@@ -201,11 +201,43 @@ impl Pipelines {
             let run = inner.runs.get_mut(id)?;
             change(run);
             run.version += 1;
+            run.updated_ms = now_millis();
             run.clone()
         };
         self.save(&run);
         self.changed.send_modify(|generation| *generation += 1);
         Some(run)
+    }
+
+    /// Archives a run, or brings one back. One still queued or running is refused: archiving it would
+    /// hide work that is happening.
+    pub fn set_archived(&self, id: &str, archived: bool) -> Result<Run, String> {
+        let run = self.known(id)?;
+        if archived && !run.state.is_stopped() {
+            return Err(format!(
+                "Pipeline {id} is {}; only one that has stopped can be archived. Cancel it first, or wait.",
+                run.state.name()
+            ));
+        }
+        if run.archived == archived {
+            return Ok(run);
+        }
+        self.update(id, |run| run.archived = archived)
+            .ok_or_else(|| format!("There is no pipeline '{id}'."))
+    }
+
+    /// Archives every done or cancelled run that is not archived yet. How many it archived.
+    pub fn archive_finished(&self) -> usize {
+        let finished: Vec<String> = self
+            .all()
+            .into_iter()
+            .filter(|run| !run.archived && run.state.is_final())
+            .map(|run| run.id)
+            .collect();
+        finished
+            .iter()
+            .filter(|id| self.set_archived(id, true).is_ok())
+            .count()
     }
 
     fn save(&self, run: &Run) {
@@ -247,10 +279,11 @@ impl Pipelines {
             "list" => Ok(self.list(arguments)),
             "cancel" => self.cancel(id),
             "pause" => self.pause(id),
-            "resume" => self.resume(id, arguments),
+            "resume" => self.resume(id, arguments).await,
+            "archive" | "unarchive" => self.archive_op(id, arguments, op == "archive"),
             "help" => Ok(json!({"help": HELP})),
             other => Err(format!(
-                "'op' is submit, status, list, cancel, pause, resume or help, not '{other}'."
+                "'op' is submit, status, list, cancel, pause, resume, archive, unarchive or help, not '{other}'."
             )),
         };
         match result {
@@ -294,12 +327,32 @@ impl Pipelines {
                 .map_err(|error| format!("'spec' is text that is not JSON: {error}"))?,
             other => other.clone(),
         };
-        let spec = spec::parse(&raw)?;
+        let dry = arguments.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+        let spec = match spec::parse_all(&raw) {
+            Ok(spec) => spec,
+            // Every problem the spec has, in one answer: a dry run that named one at a time cost a
+            // submit per mistake (#245).
+            Err(problems) if dry => {
+                return Ok(json!({
+                    "dryRun": true,
+                    "ok": false,
+                    "problems": problems,
+                    "note": "Nothing ran. The spec did not parse; fix these and dry-run again (the checks \
+                             against the games run once it parses).",
+                }));
+            }
+            Err(problems) => {
+                return Err(format!(
+                    "Not submitted; nothing ran. {} problem(s): {}",
+                    problems.len(),
+                    problems.join(" | ")
+                ));
+            }
+        };
         let router = self
             .router()
             .ok_or("The orchestrator is not ready to run pipelines yet.")?;
         let check = self.check(&spec, &router).await;
-        let dry = arguments.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
         if dry {
             return Ok(json!({
                 "dryRun": true,
@@ -364,6 +417,8 @@ impl Pipelines {
             task_list: None,
             directory: directory.display().to_string().replace('\\', "/"),
             version: 0,
+            updated_ms: 0,
+            archived: false,
         };
         self.inner
             .lock()
@@ -437,16 +492,60 @@ impl Pipelines {
         }
     }
 
+    /// `archive` / `unarchive`: one run by `id`, or several by `ids`.
+    fn archive_op(&self, id: &str, arguments: &Map<String, Value>, archived: bool) -> Result<Value, String> {
+        let mut ids: Vec<String> = arguments
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(|id| id.trim().to_string())
+                    .filter(|id| !id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !id.is_empty() {
+            ids.push(id.to_string());
+        }
+        if ids.is_empty() {
+            return Err("Give 'id' (or 'ids'): the pipeline(s) to archive. op 'list' lists them.".into());
+        }
+        let mut done = Vec::new();
+        let mut refused = Vec::new();
+        for id in ids.iter().take(200) {
+            match self.set_archived(id, archived) {
+                Ok(run) => done.push(run.id),
+                Err(problem) => refused.push(problem),
+            }
+        }
+        if done.is_empty() {
+            return Err(refused.join(" "));
+        }
+        let mut answer = json!({});
+        answer[if archived { "archived" } else { "unarchived" }] = json!(done);
+        if !refused.is_empty() {
+            answer["refused"] = json!(refused);
+        }
+        Ok(answer)
+    }
+
     fn list(&self, arguments: &Map<String, Value>) -> Value {
         let limit = arguments
             .get("limit")
             .and_then(Value::as_u64)
             .unwrap_or(20)
             .clamp(1, 200) as usize;
+        let include_archived = arguments
+            .get("includeArchived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let now = now_millis();
-        let runs: Vec<Value> = self
-            .all()
+        let all = self.all();
+        let archived = all.iter().filter(|run| run.archived).count();
+        let runs: Vec<Value> = all
             .into_iter()
+            .filter(|run| include_archived || !run.archived)
             .take(limit)
             .map(|run| {
                 let mut line = json!({
@@ -458,10 +557,17 @@ impl Pipelines {
                 if let Some(label) = &run.label {
                     line["label"] = json!(label);
                 }
+                if run.archived {
+                    line["archived"] = json!(true);
+                }
                 line
             })
             .collect();
-        json!({ "pipelines": runs })
+        let mut answer = json!({ "pipelines": runs });
+        if archived > 0 && !include_archived {
+            answer["archivedHidden"] = json!(archived);
+        }
+        answer
     }
 
     fn cancel(&self, id: &str) -> Result<Value, String> {
@@ -521,7 +627,9 @@ impl Pipelines {
         Ok(answer)
     }
 
-    fn resume(self: &Arc<Self>, id: &str, arguments: &Map<String, Value>) -> Result<Value, String> {
+    /// `resume`. What each option does to a step that failed, as against one that was in flight when
+    /// the orchestrator stopped (interrupted), is the table in [`HELP`]; keep the two in step.
+    async fn resume(self: &Arc<Self>, id: &str, arguments: &Map<String, Value>) -> Result<Value, String> {
         let run = self.known(id)?;
         if !matches!(run.state, State::Paused | State::Failed | State::Interrupted) {
             return Err(format!(
@@ -529,7 +637,53 @@ impl Pipelines {
                 run.state.name()
             ));
         }
-        let spec = spec::parse(&run.spec)?;
+        // A corrected spec replaces the stored one from here on: what a gate written wrong needs, since
+        // resuming the old spec would fail the same way. Records are kept by step id.
+        let replacement = match arguments.get("spec") {
+            None | Some(Value::Null) => None,
+            Some(raw) => {
+                let raw = match raw {
+                    Value::String(text) => serde_json::from_str::<Value>(text)
+                        .map_err(|error| format!("'spec' is text that is not JSON: {error}"))?,
+                    other => other.clone(),
+                };
+                let spec = spec::parse(&raw)?;
+                let keys: Vec<String> = match &spec.foreach {
+                    Some(foreach) => foreach.items.iter().map(item_key).collect(),
+                    None => vec![String::new()],
+                };
+                let old: Vec<&str> = run.items.iter().map(|item| item.key.as_str()).collect();
+                if keys.iter().map(String::as_str).ne(old.iter().copied()) {
+                    return Err(
+                        "'spec': a resumed pipeline keeps its items, and this spec's foreach names different \
+                         ones. Give the same items in the same order, or submit it as a new pipeline."
+                            .into(),
+                    );
+                }
+                let router = self
+                    .router()
+                    .ok_or("The orchestrator is not ready to run pipelines yet.")?;
+                let check = self.check(&spec, &router).await;
+                if !check.problems.is_empty() {
+                    return Err(format!(
+                        "Not resumed; the new spec has {} problem(s): {}",
+                        check.problems.len(),
+                        check
+                            .problems
+                            .iter()
+                            .take(8)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    ));
+                }
+                Some((raw, spec))
+            }
+        };
+        let spec = match &replacement {
+            Some((_, spec)) => spec.clone(),
+            None => spec::parse(&run.spec)?,
+        };
         let rerun = arguments.get("rerun").and_then(Value::as_bool).unwrap_or(false);
         let skip = arguments.get("skip").and_then(Value::as_bool).unwrap_or(false);
         if rerun && skip {
@@ -541,6 +695,29 @@ impl Pipelines {
             .map(str::trim)
             .filter(|from| !from.is_empty());
         let all_steps = spec::walk(&spec.steps);
+        let order: Vec<String> = all_steps.iter().map(|step| step.id.clone()).collect();
+        // 'from' is checked before anything changes, so a mistyped one changes nothing.
+        let from = match from {
+            None => None,
+            Some(from) => {
+                let (item_key, step_id) = match from.split_once('/') {
+                    Some((item, step)) => (Some(item.trim().to_string()), step.trim().to_string()),
+                    None => (None, from.to_string()),
+                };
+                if let Some(key) = &item_key
+                    && !run.items.iter().any(|item| &item.key == key)
+                {
+                    return Err(format!("'from': there is no item '{key}'."));
+                }
+                let Some(position) = order.iter().position(|id| *id == step_id) else {
+                    return Err(format!(
+                        "'from': there is no step '{step_id}'. Steps: {}.",
+                        order.join(", ")
+                    ));
+                };
+                Some((item_key, position))
+            }
+        };
         // What was in flight when it stopped and needs a decision.
         let mut undecided = Vec::new();
         for item in &run.items {
@@ -564,62 +741,102 @@ impl Pipelines {
                 undecided.join(", ")
             ));
         }
-        let order: Vec<String> = all_steps.iter().map(|step| step.id.clone()).collect();
-        let mut problem = None;
+        let from_label = arguments
+            .get("from")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let mut passed_over = 0usize;
         self.update(id, |run| {
-            if let Some(from) = from {
-                let (item_key, step_id) = match from.split_once('/') {
-                    Some((item, step)) => (Some(item.trim().to_string()), step.trim().to_string()),
-                    None => (None, from.to_string()),
-                };
-                let item_index = match &item_key {
-                    Some(key) => run.items.iter().position(|item| &item.key == key),
-                    None => run
-                        .stop
-                        .as_ref()
-                        .and_then(|stop| run.items.iter().position(|item| item.key == stop.item))
-                        .or_else(|| run.items.iter().position(|item| item.status != Status::Ok)),
-                };
-                let Some(item_index) = item_index else {
-                    problem = Some(format!(
-                        "'from': there is no item '{}'.",
-                        item_key.unwrap_or_default()
-                    ));
-                    return;
-                };
-                let Some(position) = order.iter().position(|id| *id == step_id) else {
-                    problem = Some(format!(
-                        "'from': there is no step '{step_id}'. Steps: {}.",
-                        order.join(", ")
-                    ));
-                    return;
-                };
-                let item = &mut run.items[item_index];
-                for later in &order[position..] {
-                    if let Some(record) = item.steps.iter_mut().find(|record| &record.id == later) {
-                        record.status = Status::Pending;
+            if let Some((raw, spec)) = &replacement {
+                run.spec = raw.clone();
+                run.label = spec.label.clone();
+            }
+            if let Some((item_key, position)) = &from {
+                // An item named applies to that item; none, to every item that did not finish: the one
+                // it stopped at, and with onItemFail next every one that failed.
+                let targets: Vec<usize> = match item_key {
+                    Some(key) => run
+                        .items
+                        .iter()
+                        .position(|item| &item.key == key)
+                        .into_iter()
+                        .collect(),
+                    None => {
+                        let mut targets: Vec<usize> =
+                            run.items
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, item)| {
+                                    matches!(
+                                        item.status,
+                                        Status::Failed | Status::Interrupted | Status::Running
+                                    ) || item.steps.iter().any(|step| {
+                                        matches!(step.status, Status::Failed | Status::Interrupted)
+                                    })
+                                })
+                                .map(|(index, _)| index)
+                                .collect();
+                        if let Some(stop) = &run.stop
+                            && let Some(index) = run.items.iter().position(|item| item.key == stop.item)
+                            && !targets.contains(&index)
+                        {
+                            targets.push(index);
+                        }
+                        targets
                     }
-                }
-                // A player block around a reset step runs again too, to take the lease.
-                for step in &all_steps {
-                    if let Kind::Player { steps, .. } = &step.kind
-                        && spec::walk(steps)
-                            .iter()
-                            .any(|inner| order[position..].contains(&inner.id))
-                        && let Some(record) = item.steps.iter_mut().find(|record| record.id == step.id)
-                    {
-                        record.status = Status::Pending;
+                };
+                for index in targets {
+                    let item = &mut run.items[index];
+                    // Before 'from': a step that failed or was cut off is passed over, not run again.
+                    // That is what starting from a later step means.
+                    for earlier in &order[..*position] {
+                        if let Some(record) = item.steps.iter_mut().find(|record| &record.id == earlier)
+                            && matches!(record.status, Status::Failed | Status::Interrupted)
+                        {
+                            record.status = Status::Skipped;
+                            record.line = format!("passed over: resumed from '{from_label}'");
+                            passed_over += 1;
+                        }
                     }
+                    for later in &order[*position..] {
+                        if let Some(record) = item.steps.iter_mut().find(|record| &record.id == later) {
+                            record.status = Status::Pending;
+                        }
+                    }
+                    // A player block around a step that runs again runs again too, to take the lease.
+                    for step in &all_steps {
+                        if let Kind::Player { steps, .. } = &step.kind
+                            && spec::walk(steps)
+                                .iter()
+                                .any(|inner| order[*position..].contains(&inner.id))
+                            && let Some(record) = item.steps.iter_mut().find(|record| record.id == step.id)
+                        {
+                            record.status = Status::Pending;
+                        }
+                    }
+                    item.status = Status::Pending;
                 }
-                item.status = Status::Pending;
             }
             for item in &mut run.items {
                 for record in &mut item.steps {
+                    let player_block = all_steps
+                        .iter()
+                        .any(|step| step.id == record.id && matches!(step.kind, Kind::Player { .. }));
                     match record.status {
-                        Status::Interrupted if skip => {
-                            record.status = Status::Ok;
-                            record.line =
-                                "counted done by resume (was in flight when the orchestrator stopped)".into();
+                        // skip: the step that stopped it, failed or cut off, counts as passed over. A
+                        // player block is not itself skipped: it runs again around what is left.
+                        Status::Interrupted | Status::Failed if skip && !player_block => {
+                            record.line = format!(
+                                "skipped by resume (it had {})",
+                                if record.status == Status::Failed {
+                                    "failed"
+                                } else {
+                                    "been in flight when the orchestrator stopped"
+                                }
+                            );
+                            record.status = Status::Skipped;
                         }
                         Status::Interrupted | Status::Failed | Status::Running => {
                             record.status = Status::Pending
@@ -637,16 +854,21 @@ impl Pipelines {
             run.state = State::Queued;
             run.stop = None;
             run.ended_ms = None;
+            run.archived = false;
             run.activity = Some("resumed".into());
         });
-        if let Some(problem) = problem {
-            return Err(problem);
-        }
         self.start(id);
-        Ok(self
+        let mut answer = self
             .get(id)
             .map(|run| run.to_json(false, now_millis()))
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if passed_over > 0 {
+            answer["passedOver"] = json!(passed_over);
+        }
+        if replacement.is_some() {
+            answer["specReplaced"] = json!(true);
+        }
+        Ok(answer)
     }
 
     // ------------------------------------------------------------------
@@ -733,6 +955,20 @@ impl Pipelines {
                         planned["tool"] = json!(tool);
                         let instance = instance.clone().or_else(|| spec.instance.clone());
                         planned["instance"] = json!(instance);
+                        if index == 0
+                            && step.wait_seconds > 0
+                            && !step.idempotent
+                            && definitions.contains_key(tool.as_str())
+                            && !router.tool_is_read_only(tool)
+                        {
+                            check.problems.push(format!(
+                                "step '{}': waitSeconds calls {tool} again until its expect passes, and {tool} \
+                                 is not read-only, so each call could change something again. Wait with a \
+                                 read-only check after it instead, or mark the step idempotent if repeating \
+                                 it is harmless.",
+                                step.id
+                            ));
+                        }
                         match definitions.get(tool.as_str()) {
                             None => check.problems.push(format!(
                                 "step '{}': no connected game offers '{tool}'{}.",
@@ -1769,15 +2005,42 @@ impl Exec {
                 {
                     arguments.insert("leaseToken".into(), json!(lease.token));
                 }
-                let called = self
-                    .call(step, tool, arguments, instance.as_deref(), true)
-                    .await?;
-                let value = called.value();
-                let mut failures = Vec::new();
-                if called.is_error {
-                    failures.push(record::first_chars(strip_banner(&called.text), 400));
-                }
-                failures.extend(gate(&step.expect, &value, &called.text, false));
+                let gates = expand_expect(&step.expect, &ctx.scope).map_err(|message| Halt::Failed {
+                    step: step.id.clone(),
+                    kind: "error",
+                    message,
+                })?;
+                // waitSeconds: a read-only call asked again until its gate passes, for what arrives a
+                // moment after the step before it (a chat line just sent). Checked at submit to be a
+                // call that changes nothing.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(step.wait_seconds);
+                let mut polls = 0u32;
+                let (called, value, mut failures) = loop {
+                    let called = self
+                        .call(step, tool, arguments.clone(), instance.as_deref(), true)
+                        .await?;
+                    let value = called.value();
+                    let mut failures = Vec::new();
+                    if called.is_error {
+                        failures.push(record::first_chars(strip_banner(&called.text), 400));
+                    }
+                    failures.extend(gate(&gates, &value, &called.text, false));
+                    let now = tokio::time::Instant::now();
+                    if failures.is_empty() || step.wait_seconds == 0 || now >= deadline {
+                        if !failures.is_empty() && polls > 0 {
+                            failures.push(format!(
+                                "still so after waiting {} s ({} calls)",
+                                step.wait_seconds,
+                                polls + 1
+                            ));
+                        }
+                        break (called, value, failures);
+                    }
+                    polls += 1;
+                    self.activity(format!("{}: waiting for its gate ({polls})", step.id));
+                    let pause = Duration::from_millis(500 * u64::from(polls.min(4))).min(deadline - now);
+                    self.sleep(pause).await?;
+                };
                 let mut files = Vec::new();
                 if failures.is_empty()
                     && let Some(copy) = copy
@@ -2353,7 +2616,10 @@ impl Exec {
         result["jobs"] = json!(jobs);
         result["instance"] = json!(instance);
         result["state"] = json!("done");
-        let failures = gate(&step.expect, &result, "", false);
+        let failures = match expand_expect(&step.expect, &ctx.scope) {
+            Ok(gates) => gate(&gates, &result, "", false),
+            Err(message) => vec![message],
+        };
         let passed = failures.is_empty();
         let mut counts: Vec<String> = totals
             .iter()
@@ -2481,7 +2747,14 @@ impl Exec {
                 });
             }
         }
-        for (key, matcher) in &step.expect {
+        let gates = match expand_expect(&step.expect, &ctx.scope) {
+            Ok(gates) => gates,
+            Err(message) => {
+                failures.push(message);
+                Map::new()
+            }
+        };
+        for (key, matcher) in &gates {
             match key.as_str() {
                 "exit" => {}
                 "stdout" => failures.extend(expect::check_text("stdout", matcher, &outcome.output, false)),
@@ -3135,6 +3408,8 @@ fn strings_of(step: &Step) -> Vec<String> {
     }
     out.extend(step.when.clone());
     out.extend(step.unless.clone());
+    // Gates are expanded too, so a placeholder misspelt in one is caught here, not at the gate.
+    gather(&Value::Object(step.expect.clone()), &mut out);
     out
 }
 
@@ -3175,6 +3450,36 @@ fn unknown_arguments(definition: &Value, args: &Value) -> Option<String> {
         if unknown.len() == 1 { "" } else { "s" },
         names.join(", ")
     ))
+}
+
+/// A step's `expect` with its placeholders filled in for this item (#245): a gate on the chat line a
+/// step just sent names the item's pid, as its args do. Text gates are expanded as patterns, so a
+/// value inside a `/regex/` is escaped.
+fn expand_expect(expect: &Map<String, Value>, scope: &Scope) -> Result<Map<String, Value>, String> {
+    let pattern = |value: &Value| -> Result<Value, String> {
+        Ok(match value {
+            Value::String(text) => Value::String(template::expand_pattern(text, scope)?),
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(text) => template::expand_pattern(text, scope).map(Value::String),
+                        other => Ok(other.clone()),
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+            other => other.clone(),
+        })
+    };
+    let mut out = Map::new();
+    for (key, matcher) in expect {
+        let value = match key.as_str() {
+            "text" | "notText" | "stdout" | "notStdout" => pattern(matcher)?,
+            _ => template::expand(matcher, scope)?,
+        };
+        out.insert(key.clone(), value);
+    }
+    Ok(out)
 }
 
 /// Applies a tool or job step's `expect`: paths into the result, `text`/`notText` on its text.
@@ -3543,7 +3848,10 @@ spec: {label?, instance? (default for tool/job/player steps), cwd? (absolute; ru
 
 Every step: id?, expect?, attempts? (1; 2 with a repair), repair? [steps run between attempts],
   optional?, retryOn? [text or /regex/ marking passing trouble], retryDelaySeconds? (40), retryMax? (12),
-  timeoutSeconds?, when?/unless? (a ${...} placeholder), idempotent? (safe to run again after a restart).
+  timeoutSeconds?, when?/unless? (a ${...} placeholder), idempotent? (safe to run again after a restart),
+  waitSeconds? (tool steps, read-only tools: call again until expect passes, up to 600 s; e.g. a
+  client_read_chat right after client_send_chat). An id left out is the tool's or script's name,
+  numbered when it repeats (sleep, sleep-2).
 And exactly one of:
   {tool: "server_verify", args: {...}, instance?, copyTo?: dir, format?: png|jpg, quality? (85), maxEdge? (1600)}
   {job: "apply_ops", args: {...}, opsFile?: "out/${pid}/B.ops.txt", instance?}  submit + wait; big files split
@@ -3559,10 +3867,25 @@ And exactly one of:
 expect: {"path.in.result": value | {eq, ne, min, max, lt, gt, in, contains, matches, exists, len, minLen, maxLen}}
   tool/job: also text / notText. run: exit (0), stdout / notStdout, json {paths in the last JSON line}.
 Placeholders: ${pid} ${item.x} ${vars.x} ${index} ${steps.<id>.result.x} ${steps.<id>.line}
-  ${lease.token} ${pipeline.id} ${pipeline.directory}; "$${" is a literal "${".
+  ${lease.token} ${pipeline.id} ${pipeline.directory}; "$${" is a literal "${". They are filled in
+  in args and in expect alike; inside a /regex/ gate a value is escaped and matches itself.
 A busy server is retried by itself; an emergency stop, a lease wait or a missing game pauses.
-ops: submit {spec, dryRun?} | status {id, wait? (<=120 s), detail?} | list | cancel {id} |
-  pause {id} | resume {id, rerun? | skip? (a step in flight at a restart), from? "item / step"}.
+ops: submit {spec, dryRun?} (a dry run lists every problem) | status {id, wait? (<=120 s), detail?} |
+  list {limit?, includeArchived?} | cancel {id} | pause {id} | archive / unarchive {id or ids}
+  (stopped pipelines only; list leaves archived ones out; resuming one brings it back) |
+  resume {id, rerun?, skip?, from?, spec?}.
+resume, by what stopped it:
+  plain        a failed step and every failed item run again from that step; a paused step runs again;
+               a step in flight at a restart runs again if it is safe (read-only, idempotent, a job),
+               otherwise resume asks for rerun or skip.
+  rerun: true  also runs again a step that was in flight at a restart.
+  skip: true   counts the step that failed, or was in flight at a restart, as skipped, and goes on
+               after it (a player block around it still runs again, to take the lease).
+  from: "step" or "item / step"   runs again from that step: it and every step after it run again;
+               a failed or in-flight step before it is passed over (skipped), not run. With no item,
+               every item that failed (or was stopped at) starts there.
+  spec: {...}  a corrected spec replaces the stored one (same foreach items, same order); records are
+               kept by step id, so done steps stay done. For a gate that was written wrong.
 Shell: mcmcp-orchestrator pipeline wait <id> blocks and exits 0 done, 1 failed, 2 paused, 3 cancelled."#;
 
 #[cfg(test)]

@@ -22,6 +22,8 @@ pub const MAX_ATTEMPTS: u32 = 10;
 pub const MAX_RUN_SECONDS: u64 = 86_400;
 /// The default for a `run` step: half an hour.
 pub const DEFAULT_RUN_SECONDS: u64 = 1_800;
+/// The longest a step's `waitSeconds` may be.
+pub const MAX_WAIT_SECONDS: u64 = 600;
 /// The longest a player block waits for its lease before pausing, in minutes.
 pub const MAX_LEASE_WAIT_MINUTES: u64 = 24 * 60;
 
@@ -85,6 +87,9 @@ pub struct Step {
     /// May be run again after an interruption without asking: it changes nothing, or doing it twice
     /// is harmless.
     pub idempotent: bool,
+    /// A tool step's call is asked again until its expect passes, for up to this long: for what
+    /// arrives a moment after the step before it, such as a chat line. 0 asks once.
+    pub wait_seconds: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +201,7 @@ const STEP_FIELDS: &[&str] = &[
     "when",
     "unless",
     "idempotent",
+    "waitSeconds",
 ];
 const PLAYER_FIELDS: &[&str] = &[
     "name",
@@ -208,60 +214,117 @@ const PLAYER_FIELDS: &[&str] = &[
 ];
 const FOREACH_FIELDS: &[&str] = &["items", "as", "with"];
 
-/// Parses a pipeline. The error is one sentence a model can act on.
+/// What parsing carries from step to step: the count against [`MAX_STEPS`], the ids given out so
+/// far (so a second defaulted `sleep` becomes `sleep-2`), and every problem found.
+#[derive(Default)]
+struct Parsing {
+    count: usize,
+    assigned: std::collections::HashSet<String>,
+    problems: Vec<String>,
+}
+
+/// Parses a pipeline. The error is every problem found, joined: one sentence each a model can act on.
 pub fn parse(value: &Value) -> Result<Spec, String> {
+    parse_all(value).map_err(|problems| problems.join(" | "))
+}
+
+/// Parses a pipeline, or lists every problem in it (#245: a dry run that reported one problem at a
+/// time took a submit per mistake). A step with a problem is still read past, to find the next.
+pub fn parse_all(value: &Value) -> Result<Spec, Vec<String>> {
     let Some(top) = value.as_object() else {
-        return Err("A pipeline is a JSON object with 'steps'.".into());
+        return Err(vec!["A pipeline is a JSON object with 'steps'.".into()]);
     };
-    unknown_fields("the pipeline", top, TOP_FIELDS)?;
+    let mut parsing = Parsing::default();
+    let mut problems = Vec::new();
+    if let Err(problem) = unknown_fields("the pipeline", top, TOP_FIELDS) {
+        problems.push(problem);
+    }
     let foreach = match top.get("foreach") {
         None | Some(Value::Null) => None,
-        Some(Value::Array(items)) => Some(foreach_of(&Map::from_iter([(
+        Some(Value::Array(items)) => foreach_of(&Map::from_iter([(
             "items".to_string(),
             Value::Array(items.clone()),
-        )]))?),
-        Some(Value::Object(map)) => Some(foreach_of(map)?),
-        Some(_) => return Err("'foreach' is a list of items, or {items, as, with}.".into()),
+        )]))
+        .map_err(|problem| problems.push(problem))
+        .ok(),
+        Some(Value::Object(map)) => foreach_of(map).map_err(|problem| problems.push(problem)).ok(),
+        Some(_) => {
+            problems.push("'foreach' is a list of items, or {items, as, with}.".into());
+            None
+        }
     };
     let on_item_fail = match top.get("onItemFail").and_then(Value::as_str) {
         None | Some("stop") => OnItemFail::Stop,
         Some("next") => OnItemFail::Next,
-        Some(other) => return Err(format!("'onItemFail' is 'stop' or 'next', not '{other}'.")),
+        Some(other) => {
+            problems.push(format!("'onItemFail' is 'stop' or 'next', not '{other}'."));
+            OnItemFail::Stop
+        }
     };
-    let Some(steps) = top.get("steps").and_then(Value::as_array) else {
-        return Err("A pipeline needs 'steps': a list of steps.".into());
+    let steps = match top.get("steps").and_then(Value::as_array) {
+        Some(steps) => {
+            let steps = steps_of(steps, "", &mut parsing);
+            if steps.is_empty() && parsing.problems.is_empty() {
+                problems.push("'steps' is empty: there is nothing to run.".into());
+            }
+            steps
+        }
+        None => {
+            problems.push("A pipeline needs 'steps': a list of steps.".into());
+            Vec::new()
+        }
     };
-    let mut count = 0usize;
-    let steps = steps_of(steps, "", &mut count)?;
-    if steps.is_empty() {
-        return Err("'steps' is empty: there is nothing to run.".into());
-    }
+    problems.append(&mut parsing.problems);
     let mut ids = std::collections::HashSet::new();
-    check_ids(&steps, &mut ids)?;
-    Ok(Spec {
-        label: string(top, "label")?,
-        instance: string(top, "instance")?,
-        cwd: string(top, "cwd")?,
-        env: string_map(top, "env")?,
-        vars: match top.get("vars") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(vars)) => vars.clone(),
-            Some(_) => return Err("'vars' is an object of names to values.".into()),
+    check_ids(&steps, &mut ids, &mut problems);
+    let mut take = |result: Result<Option<String>, String>| {
+        result.map_err(|problem| problems.push(problem)).ok().flatten()
+    };
+    let label = take(string(top, "label"));
+    let instance = take(string(top, "instance"));
+    let cwd = take(string(top, "cwd"));
+    let env = string_map(top, "env")
+        .map_err(|problem| problems.push(problem))
+        .unwrap_or_default();
+    let vars = match top.get("vars") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(vars)) => vars.clone(),
+        Some(_) => {
+            problems.push("'vars' is an object of names to values.".into());
+            Map::new()
+        }
+    };
+    let max_item_failures = match top.get("maxItemFailures") {
+        None | Some(Value::Null) => 3,
+        Some(value) => match value.as_u64() {
+            Some(n) => n.min(1_000_000) as u32,
+            None => {
+                problems.push("'maxItemFailures' is a whole number: 0 never stops the batch.".into());
+                3
+            }
         },
+    };
+    let stop_on_repeated_failure = match top.get("stopOnRepeatedFailure") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => {
+            problems.push("'stopOnRepeatedFailure' is true or false.".into());
+            true
+        }
+    };
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    Ok(Spec {
+        label,
+        instance,
+        cwd,
+        env,
+        vars,
         foreach,
         on_item_fail,
-        max_item_failures: match top.get("maxItemFailures") {
-            None | Some(Value::Null) => 3,
-            Some(value) => value
-                .as_u64()
-                .ok_or("'maxItemFailures' is a whole number: 0 never stops the batch.")?
-                .min(1_000_000) as u32,
-        },
-        stop_on_repeated_failure: match top.get("stopOnRepeatedFailure") {
-            None | Some(Value::Null) => true,
-            Some(Value::Bool(on)) => *on,
-            Some(_) => return Err("'stopOnRepeatedFailure' is true or false.".into()),
-        },
+        max_item_failures,
+        stop_on_repeated_failure,
         steps,
         instance_wait_seconds: top
             .get("instanceWaitSeconds")
@@ -306,19 +369,27 @@ fn foreach_of(map: &Map<String, Value>) -> Result<Foreach, String> {
     })
 }
 
-fn steps_of(raw: &[Value], parent: &str, count: &mut usize) -> Result<Vec<Step>, String> {
+/// The steps of one list. A step with a problem is noted and left out, and the rest are still read.
+fn steps_of(raw: &[Value], parent: &str, parsing: &mut Parsing) -> Vec<Step> {
     let mut steps = Vec::with_capacity(raw.len());
     for (index, value) in raw.iter().enumerate() {
-        *count += 1;
-        if *count > MAX_STEPS {
-            return Err(format!(
+        parsing.count += 1;
+        if parsing.count > MAX_STEPS {
+            let message = format!(
                 "That pipeline has more than {MAX_STEPS} steps, counting those in player blocks and \
                  repairs. Use foreach for repeated work."
-            ));
+            );
+            if !parsing.problems.contains(&message) {
+                parsing.problems.push(message);
+            }
+            return steps;
         }
-        steps.push(step_of(value, index, parent, count)?);
+        match step_of(value, index, parent, parsing) {
+            Ok(step) => steps.push(step),
+            Err(problem) => parsing.problems.push(problem),
+        }
     }
-    Ok(steps)
+    steps
 }
 
 fn ordinal(index: usize) -> String {
@@ -333,7 +404,7 @@ fn ordinal(index: usize) -> String {
     format!("{n}{suffix}")
 }
 
-fn step_of(value: &Value, index: usize, parent: &str, count: &mut usize) -> Result<Step, String> {
+fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> Result<Step, String> {
     let Some(map) = value.as_object() else {
         return Err(format!(
             "The {} step{} is not an object.",
@@ -344,13 +415,22 @@ fn step_of(value: &Value, index: usize, parent: &str, count: &mut usize) -> Resu
     let id = match map.get("id") {
         None => {
             // A readable default: the tool's or job's name, or the script's, so a summary says
-            // "verify" and not "3".
+            // "verify" and not "3". A second one of the same name is numbered (`sleep-2`): two
+            // anonymous sleeps are not a mistake to refuse (#245). The same spec always numbers
+            // the same way, so a resume finds its records.
             let base = default_id(map).unwrap_or_else(|| format!("step{}", index + 1));
-            if parent.is_empty() {
+            let base = if parent.is_empty() {
                 base
             } else {
                 format!("{parent}.{base}")
+            };
+            let mut id = base.clone();
+            let mut n = 2;
+            while parsing.assigned.contains(&id) {
+                id = format!("{base}-{n}");
+                n += 1;
             }
+            id
         }
         Some(Value::String(id)) if valid_id(id) => {
             if parent.is_empty() {
@@ -366,6 +446,7 @@ fn step_of(value: &Value, index: usize, parent: &str, count: &mut usize) -> Resu
             ));
         }
     };
+    parsing.assigned.insert(id.clone());
     let named = |message: String| format!("Step '{id}': {message}");
     unknown_fields(&format!("step '{id}'"), map, STEP_FIELDS)?;
     let kinds: Vec<&str> = ["tool", "job", "run", "player", "sleep", "note"]
@@ -496,7 +577,7 @@ fn step_of(value: &Value, index: usize, parent: &str, count: &mut usize) -> Resu
                     "a player block runs its 'steps' under the lease; it has none.".into(),
                 ));
             };
-            let steps = steps_of(inner, &id, count)?;
+            let steps = steps_of(inner, &id, parsing);
             if steps.iter().any(|step| matches!(step.kind, Kind::Player { .. })) {
                 return Err(named("a player block cannot hold another.".into()));
             }
@@ -542,7 +623,7 @@ fn step_of(value: &Value, index: usize, parent: &str, count: &mut usize) -> Resu
             text: string(map, "note").map_err(&named)?.unwrap_or_default(),
         },
     };
-    let expect = match map.get("expect") {
+    let mut expect = match map.get("expect") {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(expect)) => expect.clone(),
         Some(_) => {
@@ -551,6 +632,40 @@ fn step_of(value: &Value, index: usize, parent: &str, count: &mut usize) -> Resu
             ));
         }
     };
+    // waitSeconds is said on the step or inside its expect (where a model reaches for it first);
+    // either way it is not a result path.
+    let wait = match (map.get("waitSeconds").cloned(), expect.remove("waitSeconds")) {
+        (Some(_), Some(_)) => {
+            return Err(named(
+                "give 'waitSeconds' once: on the step or in its expect.".into(),
+            ));
+        }
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    };
+    let wait_seconds = match wait {
+        None | Some(Value::Null) => 0,
+        Some(value) => match value.as_u64() {
+            Some(seconds) if seconds <= MAX_WAIT_SECONDS => seconds,
+            _ => {
+                return Err(named(format!(
+                    "'waitSeconds' is a whole number of seconds, 0 to {MAX_WAIT_SECONDS}."
+                )));
+            }
+        },
+    };
+    if wait_seconds > 0 && !matches!(kind, Kind::Tool { .. }) {
+        return Err(named(
+            "'waitSeconds' asks a tool call again until its expect passes; it is for tool steps. A run \
+             step can wait inside its script."
+                .into(),
+        ));
+    }
+    if wait_seconds > 0 && expect.is_empty() {
+        return Err(named(
+            "'waitSeconds' waits for the step's expect to pass, and it has none.".into(),
+        ));
+    }
     for (path, matcher) in &expect {
         match (path.as_str(), &kind) {
             ("stdout" | "notStdout", Kind::Run { .. })
@@ -578,7 +693,7 @@ fn step_of(value: &Value, index: usize, parent: &str, count: &mut usize) -> Resu
     let repair = match map.get("repair") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(repair)) => {
-            let steps = steps_of(repair, &format!("{id}.repair"), count)?;
+            let steps = steps_of(repair, &format!("{id}.repair"), parsing);
             if steps.iter().any(|step| matches!(step.kind, Kind::Player { .. })) {
                 return Err(named(
                     "a repair cannot be a player block; put the player block around the step.".into(),
@@ -641,6 +756,7 @@ fn step_of(value: &Value, index: usize, parent: &str, count: &mut usize) -> Resu
         when: string(map, "when").map_err(&named)?,
         unless: string(map, "unless").map_err(&named)?,
         idempotent: map.get("idempotent").and_then(Value::as_bool).unwrap_or(false),
+        wait_seconds,
         id,
         kind,
     })
@@ -699,22 +815,21 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Makes ids unique within the pipeline: a second `crun` becomes `crun-2`. Explicit duplicates are
-/// refused, since a `${steps.<id>}` naming one would be ambiguous.
-fn check_ids(steps: &[Step], seen: &mut std::collections::HashSet<String>) -> Result<(), String> {
+/// Refuses ids given twice: a `${steps.<id>}` naming one would be ambiguous. (Defaulted ids were
+/// already numbered as they were given out: a second `crun` is `crun-2`.) Every duplicate is noted.
+fn check_ids(steps: &[Step], seen: &mut std::collections::HashSet<String>, problems: &mut Vec<String>) {
     for step in steps {
         if !seen.insert(step.id.clone()) {
-            return Err(format!(
+            problems.push(format!(
                 "Two steps have the id '{}'. Give each step that shares a tool or script its own 'id'.",
                 step.id
             ));
         }
-        check_ids(&step.repair, seen)?;
+        check_ids(&step.repair, seen, problems);
         if let Kind::Player { steps, .. } = &step.kind {
-            check_ids(steps, seen)?;
+            check_ids(steps, seen, problems);
         }
     }
-    Ok(())
 }
 
 fn unknown_fields(what: &str, map: &Map<String, Value>, known: &[&str]) -> Result<(), String> {
@@ -871,7 +986,7 @@ mod tests {
 
     #[test]
     fn duplicate_ids_are_refused_and_bad_gates_are_caught_at_submit() {
-        let twice = json!({"steps": [{"tool": "server_verify"}, {"tool": "server_verify"}]});
+        let twice = json!({"steps": [{"id": "verify", "tool": "server_verify"}, {"id": "verify", "tool": "server_verify"}]});
         assert!(
             parse(&twice)
                 .unwrap_err()
@@ -881,6 +996,74 @@ mod tests {
         assert!(parse(&bad_gate).unwrap_err().contains("'mni' is not an operator"));
         let bad_regex = json!({"steps": [{"run": ["x"], "expect": {"stdout": "/(/"}}]});
         assert!(parse(&bad_regex).is_err());
+    }
+
+    #[test]
+    fn steps_left_unnamed_are_numbered_when_their_default_repeats_and_the_numbering_is_stable() {
+        let spec = json!({"steps": [
+            {"sleep": 2},
+            {"tool": "server_verify"},
+            {"sleep": 2},
+            {"player": {"name": "P"}, "steps": [{"sleep": 1}, {"sleep": 1}]},
+            {"tool": "server_verify"},
+        ]});
+        let ids = |spec: &Value| -> Vec<String> {
+            walk(&parse(spec).unwrap().steps)
+                .iter()
+                .map(|step| step.id.clone())
+                .collect()
+        };
+        assert_eq!(
+            ids(&spec),
+            [
+                "sleep",
+                "verify",
+                "sleep-2",
+                "player",
+                "player.sleep",
+                "player.sleep-2",
+                "verify-2"
+            ]
+        );
+        // A resume parses the stored spec again and must find the same records.
+        assert_eq!(ids(&spec), ids(&spec));
+    }
+
+    #[test]
+    fn every_problem_in_a_spec_is_listed_not_only_the_first() {
+        let problems = parse_all(&json!({"onItemFail": "never", "steps": [
+            {"id": "a", "tool": "t", "expect": {"differ": {"mni": 0}}},
+            {"id": "b", "sleep": "long"},
+            {"id": "b", "note": "x"},
+        ]}))
+        .unwrap_err();
+        let text = problems.join("\n");
+        assert!(text.contains("'onItemFail'"), "{text}");
+        assert!(text.contains("'mni' is not an operator"), "{text}");
+        assert!(text.contains("'sleep' is a number"), "{text}");
+    }
+
+    #[test]
+    fn wait_seconds_is_read_from_the_step_or_its_expect_and_only_for_tool_steps() {
+        let on_expect = parse(&json!({"steps": [
+            {"tool": "client_read_chat", "expect": {"text": "hi", "waitSeconds": 10}},
+        ]}))
+        .unwrap();
+        assert_eq!(on_expect.steps[0].wait_seconds, 10);
+        assert!(!on_expect.steps[0].expect.contains_key("waitSeconds"));
+        let on_step = parse(&json!({"steps": [
+            {"tool": "client_read_chat", "waitSeconds": 5, "expect": {"text": "hi"}},
+        ]}))
+        .unwrap();
+        assert_eq!(on_step.steps[0].wait_seconds, 5);
+        assert!(parse(&json!({"steps": [{"run": ["x"], "waitSeconds": 5, "expect": {"exit": 0}}]})).is_err());
+        assert!(parse(&json!({"steps": [{"tool": "t", "waitSeconds": 5}]})).is_err());
+        assert!(parse(&json!({"steps": [{"tool": "t", "waitSeconds": 9999, "expect": {"a": 1}}]})).is_err());
+    }
+
+    #[test]
+    fn a_placeholder_inside_a_regex_gate_does_not_fail_the_regex_check() {
+        assert!(parse(&json!({"steps": [{"tool": "t", "expect": {"text": "/at ${pid}$/"}}]})).is_ok());
     }
 
     #[test]

@@ -450,18 +450,51 @@ fn task_archive(state: State<'_, AppState>, list: String, archived: bool) -> Res
     Ok(updated)
 }
 
-/// Every pipeline, newest first, with every step: the Pipelines tab draws from this alone.
+/// The pipelines, newest first, with every step: the Pipelines tab draws from this alone (and sorts
+/// it). Archived ones only when asked for, and filtered before the cap, so a long history of archived
+/// runs never crowds out one that is live.
 #[tauri::command]
-fn pipeline_list(state: State<'_, AppState>) -> Vec<serde_json::Value> {
+fn pipeline_list(state: State<'_, AppState>, include_archived: Option<bool>) -> serde_json::Value {
     let now = mcmcp_orchestrator_core::events::now_millis();
-    state
-        .router
-        .pipelines()
-        .all()
+    let include_archived = include_archived.unwrap_or(false);
+    let all = state.router.pipelines().all();
+    let archived = all.iter().filter(|run| run.archived).count();
+    let runs: Vec<serde_json::Value> = all
         .iter()
-        .take(100)
+        .filter(|run| include_archived || !run.archived)
+        .take(300)
         .map(|run| run.to_json(true, now))
-        .collect()
+        .collect();
+    serde_json::json!({ "runs": runs, "archived": archived })
+}
+
+/// Archives a stopped pipeline, or brings one back.
+#[tauri::command]
+fn pipeline_archive(state: State<'_, AppState>, id: String, archived: bool) -> Result<(), String> {
+    state.router.pipelines().set_archived(&id, archived)?;
+    state.events.note(
+        Actor::Human,
+        None,
+        format!(
+            "pipeline {id}: {}",
+            if archived { "archived" } else { "restored" }
+        ),
+    );
+    Ok(())
+}
+
+/// Archives every done or cancelled pipeline. How many.
+#[tauri::command]
+fn pipeline_archive_finished(state: State<'_, AppState>) -> usize {
+    let count = state.router.pipelines().archive_finished();
+    if count > 0 {
+        state.events.note(
+            Actor::Human,
+            None,
+            format!("archived {count} finished pipeline(s)"),
+        );
+    }
+    count
 }
 
 /// A person's pause, resume, cancel (and rerun, skip, from) on a pipeline, through the same code
@@ -1583,6 +1616,8 @@ fn main() -> anyhow::Result<()> {
             task_archive,
             task_delete,
             pipeline_list,
+            pipeline_archive,
+            pipeline_archive_finished,
             pipeline_control,
             pipeline_log,
             pipeline_open,

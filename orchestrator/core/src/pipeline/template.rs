@@ -110,6 +110,22 @@ pub fn expand_str(text: &str, scope: &Scope) -> Result<Value, String> {
     {
         return scope.lookup(&trimmed[2..trimmed.len() - 1]);
     }
+    splice(text, scope, |value| value.to_string()).map(Value::String)
+}
+
+/// A text gate's pattern with its placeholders filled in (#245). Inside a `/regex/` each value is
+/// escaped, so a pid with a '.' or a '+' in it matches itself and not a pattern.
+pub fn expand_pattern(pattern: &str, scope: &Scope) -> Result<String, String> {
+    let is_regex = pattern.len() > 2 && pattern.starts_with('/') && pattern.ends_with('/');
+    if is_regex {
+        splice(pattern, scope, regex::escape)
+    } else {
+        splice(pattern, scope, |value| value.to_string())
+    }
+}
+
+/// Replaces every placeholder in `text` with its value as text, passed through `escape`.
+fn splice(text: &str, scope: &Scope, escape: impl Fn(&str) -> String) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     loop {
@@ -127,9 +143,9 @@ pub fn expand_str(text: &str, scope: &Scope) -> Result<Value, String> {
                 return Err(format!("'{text}' has a '${{' with no closing '}}'."));
             };
             match scope.lookup(&body[..end])? {
-                Value::String(value) => out.push_str(&value),
+                Value::String(value) => out.push_str(&escape(&value)),
                 Value::Null => {}
-                other => out.push_str(&other.to_string()),
+                other => out.push_str(&escape(&other.to_string())),
             }
             rest = &body[end + 1..];
         } else {
@@ -137,7 +153,7 @@ pub fn expand_str(text: &str, scope: &Scope) -> Result<Value, String> {
             rest = &after[1..];
         }
     }
-    Ok(Value::String(out))
+    Ok(out)
 }
 
 /// Replaces placeholders throughout a JSON value: in strings, and in object keys.

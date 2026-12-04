@@ -259,27 +259,46 @@ enum PipelineOp {
         #[arg(long)]
         detail: bool,
     },
-    /// Recent pipelines, newest first.
+    /// Recent pipelines, newest first. Archived ones are left out unless --all.
     List {
         #[arg(long, default_value_t = 20)]
         limit: u64,
+        /// Include archived pipelines.
+        #[arg(long)]
+        all: bool,
     },
     /// Stop it: the step in flight is stopped and every process it started is ended.
     Cancel { id: String },
     /// Pause it once the step in flight ends.
     Pause { id: String },
-    /// Carry on from where it stopped.
+    /// Put stopped pipelines out of the way: `list` and the app leave them out. Nothing is deleted.
+    Archive {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Bring archived pipelines back.
+    Unarchive {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Carry on from where it stopped. With no option, a failed step (in every failed item) runs
+    /// again; a step in flight at a restart runs again only if that is safe, otherwise it asks for
+    /// --rerun or --skip.
     Resume {
         id: String,
         /// Run again the step that was in flight when the orchestrator stopped.
         #[arg(long)]
         rerun: bool,
-        /// Count that step done instead.
+        /// Count the step that failed, or was in flight at a restart, as skipped, and go on after it.
         #[arg(long)]
         skip: bool,
-        /// Start again at this step: 'step' or 'item / step'.
+        /// Run again from this step ('step', in every failed item, or 'item / step'): it and every
+        /// step after it run; a failed step before it is skipped, not run again.
         #[arg(long)]
         from: Option<String>,
+        /// A corrected spec file to run from now on (same foreach items); done steps stay done.
+        #[arg(long)]
+        spec: Option<String>,
         /// Then wait for it, as `pipeline wait` does.
         #[arg(long)]
         wait: bool,
@@ -468,6 +487,23 @@ fn print_pipeline(value: &serde_json::Value, json: bool) {
     }
 }
 
+/// A spec from a JSON file ('-' is stdin): the spec itself, or {"spec": ...}.
+fn read_spec_file(file: &str) -> Result<serde_json::Value> {
+    let text = if file == "-" {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+        text
+    } else {
+        std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?
+    };
+    let mut spec: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("{file} is not JSON"))?;
+    if let Some(inner) = spec.get("spec").filter(|_| spec.get("steps").is_none()) {
+        spec = inner.clone();
+    }
+    Ok(spec)
+}
+
 /// Runs `pipeline <op>`; the process's exit code.
 async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> {
     use serde_json::json;
@@ -480,18 +516,7 @@ async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> 
             timeout_minutes,
             by,
         } => {
-            let text = if file == "-" {
-                let mut text = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
-                text
-            } else {
-                std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?
-            };
-            let mut spec: serde_json::Value =
-                serde_json::from_str(&text).with_context(|| format!("{file} is not JSON"))?;
-            if let Some(inner) = spec.get("spec").filter(|_| spec.get("steps").is_none()) {
-                spec = inner.clone();
-            }
+            let spec = read_spec_file(&file)?;
             let mut arguments = json!({"op": "submit", "spec": spec, "dryRun": dry_run});
             if let Some(by) = by {
                 arguments["by"] = json!(by);
@@ -502,8 +527,13 @@ async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> 
             return wait_for_pipeline(call, port, &id, timeout_minutes, json).await;
         }
         PipelineOp::Status { id, detail } => (json!({"op": "status", "id": id, "detail": detail}), None),
-        PipelineOp::List { limit } => {
-            match pipeline_call(&call, json!({"op": "list", "limit": limit})).await? {
+        PipelineOp::List { limit, all } => {
+            match pipeline_call(
+                &call,
+                json!({"op": "list", "limit": limit, "includeArchived": all}),
+            )
+            .await?
+            {
                 Ok(value) => {
                     if json {
                         println!("{}", serde_json::to_string(&value).unwrap_or_default());
@@ -527,17 +557,23 @@ async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> 
         }
         PipelineOp::Cancel { id } => (json!({"op": "cancel", "id": id}), None),
         PipelineOp::Pause { id } => (json!({"op": "pause", "id": id}), None),
+        PipelineOp::Archive { ids } => (json!({"op": "archive", "ids": ids}), None),
+        PipelineOp::Unarchive { ids } => (json!({"op": "unarchive", "ids": ids}), None),
         PipelineOp::Resume {
             id,
             rerun,
             skip,
             from,
+            spec,
             wait,
             timeout_minutes,
         } => {
             let mut arguments = json!({"op": "resume", "id": id, "rerun": rerun, "skip": skip});
             if let Some(from) = from {
                 arguments["from"] = json!(from);
+            }
+            if let Some(file) = spec {
+                arguments["spec"] = read_spec_file(&file)?;
             }
             (arguments, wait.then_some(timeout_minutes))
         }

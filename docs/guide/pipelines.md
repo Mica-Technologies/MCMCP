@@ -80,6 +80,11 @@ optional fields:
 | `timeoutSeconds` | The longest the step may run. A tool call is cancelled at the limit, and a script's whole process tree is killed. |
 | `when` / `unless` | A `${...}` placeholder; the step runs only when it is true (or false). |
 | `idempotent` | Safe to run again if the orchestrator stopped while it ran. Without it, such a step waits for you to say `rerun` or `skip`. |
+| `waitSeconds` | Tool steps on a read-only tool: call it again until `expect` passes, for up to this long (600 at most). For what arrives a moment after the step before it, such as a `client_read_chat` straight after `client_send_chat`. It may also be written inside `expect`. Repeated calls do not use up `attempts`. |
+
+A step left without an `id` is named after its tool or script (`server_verify` is `verify`, `py
+crun.py` is `crun`), and a second one of the same name is numbered: `sleep`, `sleep-2`. Two steps given
+the same `id` by hand are refused, since `${steps.<id>}` would be ambiguous.
 
 Each step does exactly one of these things:
 
@@ -132,6 +137,11 @@ A failed gate fails the step. Its `repair` and `attempts` come next, and after t
 `${steps.<id>.result.x}`, `${steps.<id>.line}`, `${lease.token}`, `${pipeline.id}` and
 `${pipeline.directory}`. `$${` is a literal `${`. A string that is one placeholder keeps its value's
 type, so `"from": "${item.camera}"` passes the array.
+
+Placeholders are filled in inside `expect` as well as `args`, so a gate can name the item:
+`"expect": {"text": "Taking control of MicaAlex at ${pid}"}`. Inside a `/regex/` the value is escaped,
+so a pid with a `.` in it matches only itself. The regular expressions are Rust's, which have no
+backreferences or look-around; a dry run says so when one uses them.
 
 ## Batches
 
@@ -190,8 +200,30 @@ in these cases, and a resume carries on from the same step:
 mcmcp_pipeline {op: "resume", id: "p208v4"}                       # carry on
 mcmcp_pipeline {op: "resume", id: "p208v4", rerun: true}          # run the in-flight step again
 mcmcp_pipeline {op: "resume", id: "p208v4", from: "sa_06 / verify"}
+mcmcp_pipeline {op: "resume", id: "p208v4", spec: {...}}          # with a corrected spec
 mcmcp-orchestrator pipeline resume p208v4 --wait
+mcmcp-orchestrator pipeline resume p208v4 --from player --spec fixed.json
 ```
+
+What each option does depends on how the step it stopped at ended. A step can have **failed** (its
+gate did not pass) or been **in flight** (the orchestrator stopped while it ran, so its effect is
+unknown):
+
+| Resume with | A failed step | A step in flight at a restart |
+|-------------|---------------|-------------------------------|
+| nothing | Runs again, in every item that failed. | Runs again if that is safe (read-only, `idempotent`, a job it can re-attach to); otherwise the resume is refused and asks for `rerun` or `skip`. |
+| `rerun: true` | Runs again. | Runs again. |
+| `skip: true` | Counted as skipped; the pipeline goes on after it. | Counted as skipped; the pipeline goes on after it. |
+| `from: "step"` | When the failed step comes before `from`, it is skipped, not run again. `from` and every step after it run again. | The same. |
+
+A player block around a step that is skipped or run again still runs again itself, to take the lease.
+`from` with no item applies to every item that failed (or the one it stopped at). With an item,
+`"sa_06 / verify"`, it applies to that item only. Steps already done stay done either way, so `from`
+re-runs only the part of a failed item you name.
+
+`spec` replaces the stored spec from then on: what you need when the mistake was in the spec itself
+(a gate written wrong), since resuming the old spec would fail the same way. It must list the same
+`foreach` items in the same order. It is checked as a submit is, and records are kept by step id.
 
 `cancel` stops it: the call in flight is cancelled, a script's whole process tree is killed, and a
 server job the step started is told to stop.
@@ -233,6 +265,20 @@ The orchestrator app has a **Pipelines** tab. Each run shows its label and id, w
 progress per item and per step, timings, the reason it stopped, and the logs and copied files. You
 can resume, pause or cancel a run from there. The tab's badge counts runs that are paused, or that
 failed in the last 12 hours.
+
+To keep the list short:
+
+- **Sort** by what needs attention first (the default: running, then paused or failed, then finished),
+  newest or oldest started, last changed, name, agent (grouped under each agent's name) or longest
+  running. The choice is remembered.
+- **Archive** a run that has stopped, or press **Archive all finished** for every done or cancelled
+  one. An archived run leaves the list and the badge. Nothing is deleted: **Show archived** brings
+  them back, each with a **Restore** button, and resuming an archived run restores it too. A running
+  or queued run cannot be archived.
+
+Agents can archive as well: `mcmcp_pipeline {op: "archive", id}` (or `ids: [...]`), `unarchive`, and
+`list` leaves archived runs out unless given `includeArchived: true`. From a shell:
+`mcmcp-orchestrator pipeline archive <id>...`, `unarchive`, and `list --all`.
 
 Each run's folder holds `run.json` (the record), `logs/` and any copied files. These folders are
 under `pipelines/` in the [state directory](orchestrator.md#where-state-lives).

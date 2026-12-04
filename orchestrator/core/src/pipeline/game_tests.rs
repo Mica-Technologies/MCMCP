@@ -32,6 +32,9 @@ struct Game {
     calls: Vec<(String, Value)>,
     jobs: Vec<String>,
     lease_held: bool,
+    /// What client_read_chat answers with, once it has answered with nothing this many times.
+    chat: String,
+    chat_hidden_calls: u32,
 }
 
 struct Bench {
@@ -110,6 +113,15 @@ fn answer(game: &mut Game, name: &str, arguments: &Value) -> Value {
         "server_job_resume" | "server_job_cancel" => ok(json!({"id": arguments["id"]})),
         "server_verify" => ok(json!({"differ": 0, "checked": 12})),
         "client_input_lock" => ok(json!({"locked": arguments["locked"]})),
+        "client_read_chat" => {
+            if game.chat_hidden_calls > 0 {
+                game.chat_hidden_calls -= 1;
+                return ok(json!({"lines": []}));
+            }
+            let text = game.chat.clone();
+            json!({"content": [{"type": "text", "text": text}], "structuredContent": {"lines": [text]}})
+        }
+        "client_send_chat" => ok(json!({"sent": true})),
         _ => error("unknown tool", json!({})),
     }
 }
@@ -167,6 +179,8 @@ fn bench(name: &str, game: Game) -> Bench {
             tool("server_job_cancel", &["id"], false),
             tool("server_verify", &["target", "leaseToken"], true),
             tool("client_input_lock", &["op", "locked", "seconds", "reason"], false),
+            tool("client_read_chat", &["lines", "filter"], true),
+            tool("client_send_chat", &["message"], false),
         ],
         ..Catalogue::default()
     });
@@ -460,4 +474,235 @@ async fn a_step_the_policy_would_ask_a_person_about_is_refused_before_anything_r
     assert_eq!(answer["isError"], true, "{answer}");
     assert!(text.contains("cannot wait on a prompt"), "{text}");
     assert!(bench.called("server_job_submit").is_empty());
+}
+
+// ----------------------------------------------------------------------------------------------
+// #245: placeholders in gates, waiting for a gate, every problem in a dry run, resuming past a
+// failure, archiving.
+// ----------------------------------------------------------------------------------------------
+
+impl Bench {
+    /// One `mcmcp_pipeline` call; the whole tool result.
+    async fn op(&self, arguments: Value) -> Value {
+        let Value::Object(arguments) = arguments else {
+            panic!("arguments are an object")
+        };
+        Arc::clone(&self.pipelines).tool(&arguments, "test").await
+    }
+
+    async fn resume(&self, mut arguments: Value) -> Run {
+        let id = arguments["id"].as_str().unwrap().to_string();
+        arguments["op"] = json!("resume");
+        let answer = self.op(arguments).await;
+        assert!(answer.get("isError").is_none(), "{answer}");
+        self.pipelines
+            .wait_until_stopped(&id, Duration::from_secs(60))
+            .await
+            .unwrap()
+    }
+}
+
+fn chat_game(chat: &str, hidden: u32) -> Game {
+    Game {
+        chat: chat.into(),
+        chat_hidden_calls: hidden,
+        ..Game::default()
+    }
+}
+
+#[tokio::test]
+async fn a_placeholder_in_a_gate_is_filled_in_for_the_item_and_escaped_inside_a_regex() {
+    let bench = bench(
+        "expect-placeholder",
+        chat_game("Taking control of MicaAlex at a.b", 0),
+    );
+    let run = bench
+        .run(json!({"instance": "srv", "foreach": {"items": ["a.b"], "as": "pid"}, "steps": [
+            {"id": "plain", "tool": "client_read_chat", "expect": {"text": "Taking control of MicaAlex at ${pid}"}},
+            {"id": "regex", "tool": "client_read_chat", "expect": {"text": "/at ${pid}$/"}},
+        ]}))
+        .await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(now_millis()));
+
+    // The '.' in the pid is the character, not any character.
+    let bench = bench_named("expect-escaped", chat_game("at aXb", 0));
+    let run = bench
+        .run(
+            json!({"instance": "srv", "foreach": {"items": ["a.b"], "as": "pid"}, "steps": [
+                {"id": "regex", "tool": "client_read_chat", "expect": {"text": "/at ${pid}$/"}},
+            ]}),
+        )
+        .await;
+    assert_eq!(run.state, State::Failed, "{}", run.summary(now_millis()));
+}
+
+fn bench_named(name: &str, game: Game) -> Bench {
+    bench(name, game)
+}
+
+#[tokio::test]
+async fn a_read_only_gate_with_wait_seconds_is_asked_again_until_its_line_arrives() {
+    let bench = bench("wait-seconds", chat_game("[Claude] hello", 2));
+    let run = bench
+        .run(json!({"instance": "srv", "steps": [
+            {"id": "send", "tool": "client_send_chat", "args": {"message": "hello"}},
+            {"id": "read", "tool": "client_read_chat", "expect": {"text": "hello", "waitSeconds": 10}},
+        ]}))
+        .await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(now_millis()));
+    assert_eq!(bench.called("client_read_chat").len(), 3);
+    assert_eq!(
+        run.items[0].step("read").unwrap().attempts,
+        1,
+        "polls are not attempts"
+    );
+}
+
+#[tokio::test]
+async fn wait_seconds_on_a_tool_that_writes_is_refused_before_anything_runs() {
+    let bench = bench("wait-seconds-write", Game::default());
+    bench.connect().await;
+    let answer = bench
+        .op(
+            json!({"op": "submit", "dryRun": true, "spec": {"instance": "srv", "steps": [
+                {"id": "send", "tool": "client_send_chat", "args": {"message": "x"}, "waitSeconds": 5,
+                 "expect": {"sent": true}},
+            ]}}),
+        )
+        .await;
+    let problems = answer["structuredContent"]["problems"].to_string();
+    assert!(problems.contains("not read-only"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_dry_run_lists_every_problem_in_the_spec_at_once() {
+    let bench = bench("dry-all", Game::default());
+    bench.connect().await;
+    let answer = bench
+        .op(json!({"op": "submit", "dryRun": true, "spec": {"steps": [
+            {"id": "a", "run": ["py", "x.py"], "expect": {"notStdout": "/(a)\\1/"}},
+            {"id": "b", "sleep": 1},
+            {"id": "b", "sleep": 1},
+            {"id": "c", "tool": "server_verify", "atempts": 2},
+        ]}}))
+        .await;
+    let structured = &answer["structuredContent"];
+    assert_eq!(structured["ok"], false, "{answer}");
+    let problems = structured["problems"].as_array().unwrap();
+    let text = structured["problems"].to_string();
+    assert!(problems.len() >= 3, "{text}");
+    assert!(text.contains("backreferences"), "{text}");
+    assert!(text.contains("Two steps have the id 'b'"), "{text}");
+    assert!(text.contains("'atempts'"), "{text}");
+}
+
+/// A pipeline over two items whose chat gate never matches: both fail at 'read'.
+fn failing_chat_spec() -> Value {
+    json!({"instance": "srv", "onItemFail": "next", "stopOnRepeatedFailure": false,
+        "foreach": {"items": ["one", "two"], "as": "pid"}, "steps": [
+        {"id": "build", "tool": "server_verify"},
+        {"id": "read", "tool": "client_read_chat", "expect": {"text": "nobody said this"}},
+        {"id": "after", "tool": "server_verify"},
+    ]})
+}
+
+#[tokio::test]
+async fn resume_from_a_later_step_passes_over_the_failed_one_in_every_failed_item() {
+    let bench = bench("resume-from", chat_game("something else", 0));
+    let run = bench.run(failing_chat_spec()).await;
+    assert_eq!(run.state, State::Failed, "{}", run.summary(now_millis()));
+    let builds = bench.called("server_verify").len();
+    let run = bench.resume(json!({"id": run.id, "from": "after"})).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(now_millis()));
+    for item in &run.items {
+        assert_eq!(item.step("read").unwrap().status, Status::Skipped, "{}", item.key);
+        assert_eq!(item.step("after").unwrap().status, Status::Ok, "{}", item.key);
+    }
+    // 'after' in each item, and 'build' (done) not again; 'read' not again either.
+    assert_eq!(bench.called("server_verify").len(), builds + 2);
+    assert_eq!(bench.called("client_read_chat").len(), 2);
+}
+
+#[tokio::test]
+async fn resume_with_skip_counts_a_failed_step_as_skipped_and_goes_on() {
+    let bench = bench("resume-skip", chat_game("something else", 0));
+    let run = bench.run(failing_chat_spec()).await;
+    let run = bench.resume(json!({"id": run.id, "skip": true})).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(now_millis()));
+    assert_eq!(
+        bench.called("client_read_chat").len(),
+        2,
+        "the skipped gate ran again"
+    );
+}
+
+#[tokio::test]
+async fn resume_with_a_corrected_spec_runs_the_fixed_gate_and_keeps_what_was_done() {
+    let bench = bench("resume-spec", chat_game("hello from one and two", 0));
+    let run = bench.run(failing_chat_spec()).await;
+    assert_eq!(run.state, State::Failed);
+    let mut fixed = failing_chat_spec();
+    fixed["cwd"] = json!(bench.work.display().to_string());
+    fixed["steps"][1]["expect"]["text"] = json!("${pid}");
+    let run = bench.resume(json!({"id": run.id, "spec": fixed})).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(now_millis()));
+    // build ran once per item, at first; after ran once per item, now.
+    assert_eq!(bench.called("server_verify").len(), 4);
+
+    // Different items are refused: records are matched to items by key.
+    let run = bench.run(failing_chat_spec()).await;
+    let mut other = failing_chat_spec();
+    other["foreach"]["items"] = json!(["one", "three"]);
+    let answer = bench
+        .op(json!({"op": "resume", "id": run.id, "spec": other}))
+        .await;
+    assert_eq!(answer["isError"], true, "{answer}");
+}
+
+#[tokio::test]
+async fn an_archived_pipeline_leaves_the_list_until_asked_for_and_a_running_one_cannot_be_archived() {
+    let bench = bench("archive", chat_game("something else", 0));
+    let done = bench
+        .run(json!({"instance": "srv", "steps": [{"id": "v", "tool": "server_verify"}]}))
+        .await;
+    assert_eq!(done.state, State::Done);
+    let answer = bench.op(json!({"op": "archive", "id": done.id})).await;
+    assert!(answer.get("isError").is_none(), "{answer}");
+    let listed = bench.op(json!({"op": "list"})).await;
+    assert_eq!(listed["structuredContent"]["pipelines"], json!([]), "{listed}");
+    assert_eq!(listed["structuredContent"]["archivedHidden"], 1);
+    let listed = bench.op(json!({"op": "list", "includeArchived": true})).await;
+    assert_eq!(
+        listed["structuredContent"]["pipelines"][0]["archived"], true,
+        "{listed}"
+    );
+
+    // A failed one, archived, comes back when it is resumed.
+    let failed = bench.run(failing_chat_spec()).await;
+    assert!(bench.pipelines.set_archived(&failed.id, true).is_ok());
+    let resumed = bench.resume(json!({"id": failed.id, "skip": true})).await;
+    assert!(!resumed.archived);
+
+    // Running: refused.
+    bench.connect().await;
+    let mut spec = json!({"steps": [{"sleep": 30}]});
+    spec["cwd"] = json!(bench.work.display().to_string());
+    let started = bench.op(json!({"op": "submit", "spec": spec})).await;
+    let id = started["structuredContent"]["id"].as_str().unwrap().to_string();
+    let refused = bench.op(json!({"op": "archive", "id": id})).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    bench.op(json!({"op": "cancel", "id": id})).await;
+
+    // Archive all finished takes the done one only.
+    assert!(bench.pipelines.set_archived(&done.id, false).is_ok());
+    bench
+        .pipelines
+        .wait_until_stopped(&id, Duration::from_secs(10))
+        .await;
+    let archived = bench.pipelines.archive_finished();
+    assert_eq!(resumed.state, State::Done);
+    assert_eq!(
+        archived, 3,
+        "the done one, the resumed one that finished, and the cancelled one"
+    );
 }

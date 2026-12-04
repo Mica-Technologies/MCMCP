@@ -210,9 +210,35 @@ pub struct Run {
     /// Bumped on every change, so waiters can tell.
     #[serde(default)]
     pub version: u64,
+    /// When it last changed: a step moved, it stopped, someone paused it. 0 in a record written
+    /// before this was kept, where the latest of its other times stands in.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub updated_ms: u64,
+    /// Put out of the way by a person or an agent: left out of lists unless asked for. Nothing about
+    /// the run itself changes, and a resume brings it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Run {
+    /// When it last changed, for a record that predates `updated_ms` too.
+    pub fn last_change(&self) -> u64 {
+        [
+            Some(self.updated_ms),
+            self.ended_ms,
+            self.started_ms,
+            Some(self.created_ms),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0)
+    }
+
     /// The step in flight or stopped at, as "item / step".
     pub fn position(&self) -> Option<String> {
         if let Some(stop) = &self.stop
@@ -407,6 +433,10 @@ impl Run {
         if let Some(ended) = self.ended_ms {
             json["ended"] = json!(ended);
         }
+        json["updated"] = json!(self.last_change());
+        if self.archived {
+            json["archived"] = json!(true);
+        }
         if detail {
             // Every step the spec has, in order, so a viewer can show what is still to come.
             if let Ok(spec) = super::spec::parse(&self.spec) {
@@ -549,6 +579,8 @@ mod tests {
             task_list: None,
             directory: "C:/state/pipelines/p7".into(),
             version: 0,
+            updated_ms: 0,
+            archived: false,
         }
     }
 

@@ -189,10 +189,48 @@ pub fn validate_text(name: &str, gate: &Value) -> Result<(), String> {
             return Err(format!("{name} takes text or a list of texts."));
         };
         if let Some(regex) = as_regex(pattern) {
-            Regex::new(regex).map_err(|error| format!("{name} '{pattern}': {error}"))?;
+            // Placeholders are filled in, escaped, as the step runs; one stands for plain text here.
+            Regex::new(&without_placeholders(regex)).map_err(|error| {
+                let mut message = format!("{name} '{pattern}': {error}");
+                if regex.contains("\\1")
+                    || regex.contains("\\2")
+                    || regex.contains("(?=")
+                    || regex.contains("(?<")
+                {
+                    message.push_str(
+                        " (Rust's regex has no backreferences or look-around; match the parts separately, or \
+                         with a plain-text gate.)",
+                    );
+                }
+                message
+            })?;
         }
     }
     Ok(())
+}
+
+/// `text` with every `${...}` replaced by a letter, and `$${` (a literal) by `\$\{`.
+fn without_placeholders(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('$') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        if let Some(literal) = after.strip_prefix("$${") {
+            out.push_str("\\$\\{");
+            rest = literal;
+        } else if let Some(body) = after.strip_prefix("${")
+            && let Some(end) = body.find('}')
+        {
+            out.push('x');
+            rest = &body[end + 1..];
+        } else {
+            out.push('$');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn as_regex(pattern: &str) -> Option<&str> {

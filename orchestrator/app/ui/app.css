@@ -308,6 +308,8 @@ button.danger.is-armed { background: var(--danger); color: #10131a; }
 .pipeline.state-paused, .pipeline.state-interrupted { border-color: var(--warn); }
 .pipeline.state-failed { border-color: var(--danger); }
 .pipeline.state-done, .pipeline.state-cancelled { opacity: .8; }
+.pipeline.is-archived { opacity: .55; border-style: dashed; }
+.pipeline-group { margin: 6px 0 -4px; font-size: 13px; font-weight: 600; color: var(--text-dim); }
 .pipeline-head { display: flex; align-items: flex-start; gap: 10px; }
 .pipeline-head .pipeline-title { flex: 1 1 auto; display: flex; flex-direction: column; gap: 3px; }
 .pipeline-head .pipeline-title code { font-size: 11.5px; color: var(--text-dim); margin-left: 6px; }

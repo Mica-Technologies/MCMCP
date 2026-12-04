@@ -831,12 +831,59 @@ let armedCancel = null;
 const ACTIVE_STATES = new Set(["queued", "running"]);
 const ATTENTION_STATES = new Set(["paused", "failed", "interrupted"]);
 
+/* The tab's own view choices, kept between launches: they are how a person reads the list. */
+const PIPELINE_PREFS = "mcmcp.pipelines.view";
+const pipelinePrefs = (() => {
+  try { return JSON.parse(localStorage.getItem(PIPELINE_PREFS)) ?? {}; } catch { return {}; }
+})();
+function savePipelinePrefs() {
+  pipelinePrefs.sort = $("pipeline-sort").value;
+  pipelinePrefs.showArchived = $("pipeline-show-archived").checked;
+  try { localStorage.setItem(PIPELINE_PREFS, JSON.stringify(pipelinePrefs)); } catch { /* private mode */ }
+}
+if (pipelinePrefs.sort && $("pipeline-sort").querySelector(`option[value="${CSS.escape(pipelinePrefs.sort)}"]`)) {
+  $("pipeline-sort").value = pipelinePrefs.sort;
+}
+$("pipeline-show-archived").checked = !!pipelinePrefs.showArchived;
+
+let pipelinesArchived = 0;
+
+/* Running or queued first, then what waits for a person, then what is over. */
+function pipelineRank(run) {
+  if (ACTIVE_STATES.has(run.state)) return 0;
+  if (ATTENTION_STATES.has(run.state)) return 1;
+  return 2;
+}
+function pipelineElapsed(run) {
+  return run.started ? (run.ended ?? Date.now()) - run.started : 0;
+}
+function pipelineName(run) {
+  return (run.label ?? run.id).toLowerCase();
+}
+const PIPELINE_SORTS = {
+  attention: (a, b) => pipelineRank(a) - pipelineRank(b) || b.created - a.created,
+  newest: (a, b) => b.created - a.created,
+  oldest: (a, b) => a.created - b.created,
+  changed: (a, b) => (b.updated ?? b.created) - (a.updated ?? a.created),
+  name: (a, b) => pipelineName(a).localeCompare(pipelineName(b)) || b.created - a.created,
+  agent: (a, b) => (a.submittedBy || "").localeCompare(b.submittedBy || "") || b.created - a.created,
+  duration: (a, b) => pipelineElapsed(b) - pipelineElapsed(a),
+};
+
 async function renderPipelines() {
-  pipelines = await invoke("pipeline_list");
+  const showArchived = $("pipeline-show-archived").checked;
+  const listed = await invoke("pipeline_list", { includeArchived: showArchived });
+  pipelines = listed.runs ?? [];
+  pipelinesArchived = listed.archived ?? 0;
   paintPipelineBadge();
   if (activePanel !== "pipelines") return;
+  $("pipeline-show-archived-label").textContent =
+    pipelinesArchived ? `Show archived (${pipelinesArchived})` : "Show archived";
+  $("pipeline-archive-finished").disabled =
+    !pipelines.some((run) => !run.archived && ["done", "cancelled"].includes(run.state));
   const stateFilter = $("pipeline-state").value;
   const search = $("pipeline-search").value.trim().toLowerCase();
+  const sort = PIPELINE_SORTS[$("pipeline-sort").value] ?? PIPELINE_SORTS.attention;
   const visible = pipelines.filter((run) => {
     if (stateFilter === "active" && !ACTIVE_STATES.has(run.state)) return false;
     if (stateFilter === "attention" && !ATTENTION_STATES.has(run.state)) return false;
@@ -845,7 +892,7 @@ async function renderPipelines() {
     const haystack = [run.id, run.label, run.submittedBy, ...(run.steps ?? []).map((item) => item.item)]
       .join(" ").toLowerCase();
     return haystack.includes(search);
-  });
+  }).sort(sort);
   const container = $("pipeline-list");
   // An open log keeps its text and where its reader scrolled to across the re-render.
   const previous = container.querySelector("pre.pipeline-log");
@@ -854,8 +901,20 @@ async function renderPipelines() {
     atEnd: previous.scrollTop + previous.clientHeight >= previous.scrollHeight - 4,
   } : null;
   container.innerHTML = "";
-  $("pipelines-empty").hidden = visible.length > 0;
-  for (const run of visible) container.appendChild(renderPipeline(run));
+  $("pipelines-empty").hidden = visible.length > 0 || pipelines.length > 0 || pipelinesArchived > 0;
+  $("pipelines-none-match").hidden = visible.length > 0 || $("pipelines-empty").hidden === false;
+  const byAgent = $("pipeline-sort").value === "agent";
+  let group = null;
+  for (const run of visible) {
+    if (byAgent && (run.submittedBy || "unknown") !== group) {
+      group = run.submittedBy || "unknown";
+      const heading = document.createElement("h3");
+      heading.className = "pipeline-group";
+      heading.textContent = group;
+      container.appendChild(heading);
+    }
+    container.appendChild(renderPipeline(run));
+  }
   const target = pipelineLog && container.querySelector(`pre[data-log="${CSS.escape(pipelineLog)}"]`);
   if (target) {
     const same = kept && kept.key === pipelineLog;
@@ -874,8 +933,9 @@ async function renderPipelines() {
 function paintPipelineBadge() {
   const badge = $("pipelines-badge");
   const running = pipelines.filter((run) => ACTIVE_STATES.has(run.state)).length;
-  // A failed one counts for half a day: long enough to be seen, not forever.
-  const attention = pipelines.filter((run) => ATTENTION_STATES.has(run.state) &&
+  // A failed one counts for half a day: long enough to be seen, not forever. An archived one is
+  // someone saying they have seen it.
+  const attention = pipelines.filter((run) => !run.archived && ATTENTION_STATES.has(run.state) &&
     (!run.ended || Date.now() - run.ended < 12 * 3600 * 1000)).length;
   const count = running + attention;
   badge.hidden = count === 0;
@@ -898,7 +958,7 @@ function pipelineItems(run) {
 
 function renderPipeline(run) {
   const element = document.createElement("div");
-  element.className = `pipeline state-${run.state}`;
+  element.className = `pipeline state-${run.state}${run.archived ? " is-archived" : ""}`;
   // Open by default while it runs or waits for someone; a person's own choice wins either way.
   const open = pipelineOpen.has(run.id) || (!pipelineOpen.has(`!${run.id}`) &&
     (ACTIVE_STATES.has(run.state) || (ATTENTION_STATES.has(run.state) && run === pipelines.find((r) => r.state === run.state))));
@@ -912,6 +972,7 @@ function renderPipeline(run) {
       <button class="ghost pipeline-toggle" title="${open ? "Fold" : "Open"}">${open ? "▾" : "▸"}</button>
       <div class="pipeline-title">
         <div><span class="pipeline-state">${escapeHtml(run.state)}</span>
+          ${run.archived ? `<span class="pill">archived</span>` : ""}
           <strong>${escapeHtml(run.label ?? run.id)}</strong>
           ${run.label ? `<code>${escapeHtml(run.id)}</code>` : ""}</div>
         <div class="task-list-meta">
@@ -986,6 +1047,15 @@ function renderPipeline(run) {
         await control("cancel");
       }, "danger");
     cancel.classList.toggle("is-armed", armedCancel === run.id);
+  }
+  // Only a stopped one: archiving a running pipeline would hide work that is happening.
+  if (!ACTIVE_STATES.has(run.state)) {
+    button(run.archived ? "Restore" : "Archive",
+      run.archived ? "Bring it back into the list" : "Put it out of the way. Nothing is deleted; Show archived brings it back.",
+      async () => {
+        await call("pipeline_archive", { id: run.id, archived: !run.archived });
+        renderPipelines();
+      }, "ghost");
   }
 
   if (!open) return element;
@@ -1082,6 +1152,12 @@ async function loadPipelineLog(target, path, toEnd) {
 
 $("pipeline-state").addEventListener("change", () => renderPipelines());
 $("pipeline-search").addEventListener("input", () => renderPipelines());
+$("pipeline-sort").addEventListener("change", () => { savePipelinePrefs(); renderPipelines(); });
+$("pipeline-show-archived").addEventListener("change", () => { savePipelinePrefs(); renderPipelines(); });
+$("pipeline-archive-finished").addEventListener("click", async () => {
+  await call("pipeline_archive_finished");
+  renderPipelines();
+});
 
 /* Changes arrive up to four times a second while a job moves; one render per frame is plenty. */
 let pipelineRenderQueued = false;
