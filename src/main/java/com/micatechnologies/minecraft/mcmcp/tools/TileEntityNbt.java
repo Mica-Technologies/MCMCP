@@ -148,6 +148,24 @@ public final class TileEntityNbt {
     }
 
     /**
+     * {@link #merge}, recorded in {@code recorder} when it changes the data: for a cell whose block the
+     * call did not write, so that the merge is the cell's only change and the undo point would otherwise
+     * not hold it (#247). The capture is taken in the same game-thread task as the merge. A cell whose
+     * block the call wrote is already recorded; pass a null recorder for it, since a second entry would
+     * restore the old block and then put the new one back over it. Game thread only.
+     */
+    public static Outcome mergeRecorded(World world, BlockPos pos, @Nullable NBTTagCompound patch,
+                                        @Nullable UndoPoints.Recorder recorder) {
+        UndoPoints.Before was = recorder == null || patch == null || patch.isEmpty() ? null
+            : recorder.capture(world, pos);
+        Outcome outcome = merge(world, pos, patch);
+        if (was != null && outcome == Outcome.APPLIED) {
+            recorder.record(pos, was, world.getBlockState(pos));
+        }
+        return outcome;
+    }
+
+    /**
      * Sets the tile entity at {@code pos} to hold {@code tag}, as an undo puts back data it took before a
      * data-only write: set, not merged, so a field the write added that the old data lacked is gone again.
      * Game thread only.

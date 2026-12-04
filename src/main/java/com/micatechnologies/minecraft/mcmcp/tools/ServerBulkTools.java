@@ -490,7 +490,10 @@ public final class ServerBulkTools {
                                     tally.failed(pos, entry.id);
                                 }
                                 if (paired != TwoPartBlocks.Outcome.FAILED && entry.nbt != null) {
-                                    TileEntityNbt.merge(world, pos, entry.nbt);
+                                    // Recorded only where the pair was already right (#247): a pair this
+                                    // call wrote is in the undo point with its data from before.
+                                    TileEntityNbt.mergeRecorded(world, pos, entry.nbt,
+                                        paired == TwoPartBlocks.Outcome.UNCHANGED ? recorder : null);
                                 }
                                 continue;
                             }

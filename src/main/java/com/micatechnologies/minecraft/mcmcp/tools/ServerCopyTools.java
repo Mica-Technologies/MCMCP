@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import javax.annotation.Nullable;
 import net.minecraft.block.Block;
 import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
@@ -195,6 +196,9 @@ public final class ServerCopyTools {
             }
 
             final ServerApplyOps.Tally tally = new ServerApplyOps.Tally();
+            // The blocks this call writes under copied data are in the undo point already; the data
+            // step records only the cells whose block was right and took new data alone (#247).
+            tally.dataCells = tags.keySet();
             final UndoPoints.Recorder recorder = dryRun ? null : ServerUndoTools.start(context, false);
             final int[] area = recorder == null ? null
                 : UndoPoints.imageArea(destination[0], destination[2], destination[3], destination[5]);
@@ -207,7 +211,7 @@ public final class ServerCopyTools {
                 Collections.<Long>emptySet(), flags, dryRun, tally, recorder, null);
             final int[] hooks = {0, 0};
             if (!dryRun) {
-                placeTileEntities(context, dimension, tags, StateRotation.rotation(turns), tally, hooks);
+                placeTileEntities(context, dimension, tags, StateRotation.rotation(turns), tally, hooks, recorder);
             }
 
             JsonObject json = new JsonObject();
@@ -441,7 +445,8 @@ public final class ServerCopyTools {
      * left over from a block that stood there before.
      */
     private static void placeTileEntities(ToolContext context, int dimension, Map<Long, NBTTagCompound> tags,
-                                          Rotation rotation, ServerApplyOps.Tally tally, int[] hooks) {
+                                          Rotation rotation, ServerApplyOps.Tally tally, int[] hooks,
+                                          @Nullable UndoPoints.Recorder recorder) {
         if (tags.isEmpty()) {
             return;
         }
@@ -461,6 +466,10 @@ public final class ServerCopyTools {
                         tally.nbtNoTileEntity++;
                         continue;
                     }
+                    // A cell whose block this call did not write: the data is its only change, so the
+                    // undo point holds it with the whole tag from before (#247).
+                    UndoPoints.Before was = recorder == null || tally.blockWrittenWithTag.contains(entry.getKey())
+                        ? null : recorder.capture(world, pos);
                     try {
                         NBTTagCompound before = tileEntity.writeToNBT(new NBTTagCompound());
                         NBTTagCompound next = entry.getValue().copy();
@@ -485,6 +494,9 @@ public final class ServerCopyTools {
                             IBlockState state = world.getBlockState(pos);
                             world.notifyBlockUpdate(pos, state, state, 3);
                             tally.nbtApplied++;
+                            if (was != null) {
+                                recorder.record(pos, was, state);
+                            }
                         }
                         else {
                             tally.nbtUnchanged++;

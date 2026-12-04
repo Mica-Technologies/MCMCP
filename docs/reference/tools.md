@@ -2372,9 +2372,8 @@ sentinel such as `[0, -500, 0]`): it is neither moved nor counted.
 - `entitiesNotCopied`: item frames, paintings, armour stands and anything else that is an entity,
   not a block.
 
-Undo restores the destination's blocks and their data as they were. A cell whose block was already
-right and only took new tile-entity data is not in the undo point (unlike `server_apply_ops`, where it
-is).
+Undo restores the destination's blocks and their data as they were, including a cell whose block was
+already right and only took new tile-entity data.
 
 ```json
 {"name": "server_copy_structure", "arguments": {
@@ -2421,7 +2420,8 @@ second mistake, not a fix. `force: true` restores anyway. A restore leaves an un
 so it can be undone too.
 
 A point can hold a cell whose block was left as it was and only its tile-entity data was changed (a
-`server_apply_ops` `{nbt}` or `blockdata` merge, or a `server_repair` data-only fix). Restoring it sets
+`server_apply_ops` `{nbt}` or `blockdata` merge, a `server_repair` data-only fix, copied data in
+`server_copy_structure`, or `{nbt}` on a door or other pair that was already in place). Restoring it sets
 the tile entity's whole tag from before back, so a field the write added is gone again. The
 changed-since check looks at the block only, so data changed again after the write is overwritten
 without a refusal.

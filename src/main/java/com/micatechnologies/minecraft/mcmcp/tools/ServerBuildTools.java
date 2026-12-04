@@ -674,7 +674,8 @@ public final class ServerBuildTools {
                                 }
                                 try {
                                     if (state != null && twoPart.containsKey(placement.pos.toLong())
-                                        && placePair(world, placement, state, replaceOnly, pairs, undo, tally)) {
+                                        && placePair(world, placement, state, replaceOnly, pairs, undo, tally,
+                                            recorder)) {
                                         continue;
                                     }
                                     place(world, placement.pos, state, placement.nbt, replaceOnly, flags, tally, recorder,
@@ -877,7 +878,8 @@ public final class ServerBuildTools {
      */
     private static boolean placePair(WorldServer world, Placement placement, IBlockState state,
                                      @Nullable Block replaceOnly, TwoPartBlocks.Writer pairs,
-                                     @Nullable TwoPartBlocks.Recorder undo, Tally tally) {
+                                     @Nullable TwoPartBlocks.Recorder undo, Tally tally,
+                                     @Nullable UndoPoints.Recorder recorder) {
         BlockPos pos = placement.pos;
         if (!world.isBlockLoaded(pos)) {
             tally.unloaded++;
@@ -888,7 +890,8 @@ public final class ServerBuildTools {
             return true;
         }
         IBlockState partner = placement.upper == null ? null : placement.block.getStateFromMeta(placement.upper);
-        switch (pairs.write(world, pos, state, partner, undo)) {
+        TwoPartBlocks.Outcome paired = pairs.write(world, pos, state, partner, undo);
+        switch (paired) {
             case NOT_TWO_PART:
                 return false;
             case WRITTEN:
@@ -908,7 +911,12 @@ public final class ServerBuildTools {
                 break;
         }
         if (placement.nbt != null) {
-            TileEntityNbt.Outcome outcome = TileEntityNbt.merge(world, pos, placement.nbt);
+            // Recorded only where this call wrote neither half here (#247): a written pair is in the
+            // undo point with its data from before, and a second entry would put the new block back.
+            boolean blockWritten = paired == TwoPartBlocks.Outcome.WRITTEN
+                || paired == TwoPartBlocks.Outcome.DONE_BY_PARTNER;
+            TileEntityNbt.Outcome outcome = TileEntityNbt.mergeRecorded(world, pos, placement.nbt,
+                blockWritten ? null : recorder);
             tally.nbt[outcome.ordinal()]++;
         }
         return true;

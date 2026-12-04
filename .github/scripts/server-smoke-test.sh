@@ -1356,6 +1356,28 @@ case "$NOTE_BODY" in
   *'"note":7'[,}]*|*'note\":7'[,}]*) echo "    the data-only fix left undo point ${NBT_UNDO}, and undoing it put note 7 back" ;;
   *) mcp_failure "the note block does not hold note 7 after the undo: ${NOTE_BODY}" ;;
 esac
+# The same for a copy (#247): a note block copied onto one that is already there changes only the data,
+# and that is in the copy's undo point too.
+CX=$((NX + 2))
+mcp_call 2392 server_apply_ops "{\"ops\":[\"setblock ${CX} ${NY} ${NZ} minecraft:noteblock 0 replace {note:3b}\"]}" > /dev/null \
+  || mcp_failure "could not place the copy's destination note block"
+COPY_NBT="$(mcp_call 2393 server_copy_structure "{\"x\":${NX},\"y\":${NY},\"z\":${NZ},\"toX\":${NX},\"toY\":${NY},\"toZ\":${NZ},\"to\":[${CX},${NY},${NZ}]}")" \
+  || mcp_failure "server_copy_structure of the note block failed: ${COPY_NBT}"
+COPY_UNDO="$(printf '%s' "$COPY_NBT" | grep -o '"undoPoint":"u[0-9]*"' | head -1 | sed 's/.*"\(u[0-9]*\)"/\1/')"
+[ -n "$COPY_UNDO" ] || mcp_failure "a copy that changed only a note block's data left no undo point: ${COPY_NBT}"
+RESTORE_BODY="$(mcp_call 2394 server_undo "{\"op\":\"restore\",\"id\":\"${COPY_UNDO}\"}")" \
+  || mcp_failure "server_undo of the copy failed: ${RESTORE_BODY}"
+case "$RESTORE_BODY" in
+  *'"isError":true'*) mcp_failure "server_undo of the copy was refused: ${RESTORE_BODY}" ;;
+  *'"restored"'*) ;;
+  *) mcp_failure "server_undo of the copy did not restore: ${RESTORE_BODY}" ;;
+esac
+NOTE_BODY="$(mcp_call 2395 server_get_block "{\"x\":${CX},\"y\":${NY},\"z\":${NZ},\"nbt\":true}")" \
+  || mcp_failure "server_get_block after the copy's undo failed: ${NOTE_BODY}"
+case "$NOTE_BODY" in
+  *'"note":3'[,}]*|*'note\":3'[,}]*) echo "    a copy that changed only data left undo point ${COPY_UNDO}, and undoing it put note 3 back" ;;
+  *) mcp_failure "the copy's destination does not hold note 3 after the undo: ${NOTE_BODY}" ;;
+esac
 mcp_call 2388 server_target '{"op":"delete","name":"smoke-nbt"}' > /dev/null
 
 echo "==> Space checks: a sealed room with a door, then a hole in its wall"
