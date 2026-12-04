@@ -143,6 +143,14 @@ Without `saveTo`, a reply whose file is not on the orchestrator's machine says s
 path you cannot open is never a surprise. A pipeline step's `copyTo` fetches a remote game's file the same
 way.
 
+**Any other tool takes `saveTo` too**, through the orchestrator. A result that names no file is itself
+the data (`server_get_tile_entities`, `server_get_blocks`, a large read). The orchestrator writes its
+structured result there as compact JSON, with a `<tool>-<time>.json` name when `saveTo` is a folder.
+In place of the data, the reply keeps the result's counts and flags, and gives `savedTo` (path, bytes,
+SHA-256) and `sizes` (how many entries each list held). A full before-dump stays on disk and out of
+your context. The same replacement rules apply: an existing file is replaced only if it is JSON. A
+tool that declares an output schema keeps its whole result, since the schema promises it.
+
 A game reached without the orchestrator reports `saveTo` as not done.
 
 ### `game_fetch_file`

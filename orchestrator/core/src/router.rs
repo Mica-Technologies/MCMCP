@@ -621,6 +621,9 @@ impl Router {
              out.\n\n\
              For a job of several steps, keep a task list with `mcmcp_tasks`: the person watching \
              sees it live, and it survives restarts.\n\n\
+             Any game tool takes `saveTo`, an absolute path on this machine: a file the result names \
+             is copied there, and a result that is itself the data (a large read) is written there as \
+             JSON, leaving you its counts and the file's path instead of the data.\n\n\
              Where a tool's description ends \"Available on:\", that is who had the tool when you \
              fetched the list. A game that connects afterwards has it too if it is the same kind \
              (client or server); `mcmcp_instances` is always current.\n\n",
@@ -1158,8 +1161,14 @@ impl Router {
                 };
                 if !is_error {
                     notes.extend(
-                        self.place_files(&instance, &mut result, save_to.as_deref(), declares_output_schema)
-                            .await,
+                        self.place_files(
+                            &instance,
+                            name,
+                            &mut result,
+                            save_to.as_deref(),
+                            declares_output_schema,
+                        )
+                        .await,
                     );
                 }
                 let thumbnail = self.keep_thumbnail(&result);
@@ -1484,6 +1493,7 @@ impl Router {
     async fn place_files(
         &self,
         instance: &Arc<Instance>,
+        tool: &str,
         result: &mut Value,
         save_to: Option<&str>,
         declares_output_schema: bool,
@@ -1515,7 +1525,12 @@ impl Router {
             return notes;
         };
         if found.is_empty() {
-            notes.push("(saveTo: this result names no file to copy.)".to_string());
+            // A result that is itself the data (tile entities, a block read): the result is the file
+            // (#246). Ignoring saveTo here once left an agent with no before-dump and no error.
+            notes.push(
+                self.save_result(tool, result, save_to, declares_output_schema)
+                    .await,
+            );
             return notes;
         }
         let several = found.len() > 1;
@@ -1551,6 +1566,49 @@ impl Router {
             );
         }
         notes
+    }
+
+    /// Writes a result that names no file to `save_to`, as compact JSON, and leaves the model a digest
+    /// in its place: the point of saveTo on a large read is to keep the data out of the context. A
+    /// tool with an output schema keeps its result whole, which the schema promises. Returns the note.
+    async fn save_result(
+        &self,
+        tool: &str,
+        result: &mut Value,
+        save_to: &str,
+        declares_output_schema: bool,
+    ) -> String {
+        use crate::files;
+        let Some(structured) = result.get("structuredContent").cloned() else {
+            return "(saveTo: this result has no structured data to save, and names no file.)".to_string();
+        };
+        let file_name = format!("{tool}-{}.json", crate::events::now_millis());
+        let target = match files::save_target(save_to, &file_name, false) {
+            Ok(target) => target,
+            Err(message) => return format!("(saveTo failed: {message}. Nothing was written.)"),
+        };
+        let state = crate::paths::state_directory().ok();
+        // Against a .json name: an existing file is replaced only if it is JSON too.
+        if let Err(message) = files::check_target(&target, &file_name, state.as_deref()) {
+            return format!("(saveTo failed: {message}. Nothing was written.)");
+        }
+        let bytes = serde_json::to_vec(&structured).unwrap_or_default();
+        let sha256 = files::sha256_hex(&bytes);
+        let length = bytes.len();
+        let written = target.clone();
+        let outcome = tokio::task::spawn_blocking(move || files::write_atomically(&written, &bytes)).await;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return format!("(saveTo failed: {error}. Nothing was written.)"),
+            Err(error) => return format!("(saveTo failed: {error}. Nothing was written.)"),
+        }
+        let path = files::shown(&target);
+        if !declares_output_schema {
+            let digest = files::result_digest(&structured, &path, length as u64, &sha256);
+            result["structuredContent"] = digest.clone();
+            result["content"] = json!([{ "type": "text", "text": digest.to_string() }]);
+        }
+        format!("(Saved the result to {path} on this machine: {length} bytes, SHA-256 {sha256}.)")
     }
 
     /// Copies one described file to where `save_to` says, fetching it from the game when it is not
@@ -4139,6 +4197,52 @@ mod tests {
             "result": result,
         }));
         request
+    }
+
+    #[tokio::test]
+    async fn save_to_on_a_result_that_is_the_data_writes_it_here_and_hands_back_only_its_counts() {
+        let (router, alpha, mut outbound) = router_with("alpha");
+        alpha.set_catalogue(Catalogue {
+            tools: vec![json!({ "name": "server_get_tile_entities", "description": "tes" })],
+            ..Catalogue::default()
+        });
+        let folder = std::env::temp_dir().join(format!("mcmcp-save-result-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let target = folder.join("snap.json");
+        let calling = {
+            let router = Arc::clone(&router);
+            let save_to = crate::files::shown(&target);
+            tokio::spawn(async move {
+                router
+                    .handle(json!({
+                        "jsonrpc": "2.0", "id": "t1", "method": "tools/call",
+                        "params": { "name": "server_get_tile_entities",
+                                    "arguments": { "x": 0, "y": 0, "z": 0, "saveTo": save_to } },
+                    }))
+                    .await
+            })
+        };
+        let data = json!({"count": 2, "tileEntities": [{"id": "a", "nbt": "x".repeat(500)}, {"id": "b"}]});
+        let call = answer_next(
+            &alpha,
+            &mut outbound,
+            json!({ "content": [{"type": "text", "text": data.to_string()}], "structuredContent": data }),
+        )
+        .await;
+        assert!(call["params"]["arguments"].get("saveTo").is_none(), "{call}");
+        let response = calling.await.unwrap().expect("an answer");
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(&target).expect("the file is written")).unwrap();
+        assert_eq!(written, data);
+        let structured = &response["result"]["structuredContent"];
+        assert_eq!(structured["count"], 2, "{response}");
+        assert_eq!(structured["sizes"]["tileEntities"], 2, "{response}");
+        assert_eq!(structured["savedTo"]["path"], crate::files::shown(&target));
+        assert!(
+            !response.to_string().contains(&"x".repeat(500)),
+            "the data stays out of the context: {response}"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[tokio::test]

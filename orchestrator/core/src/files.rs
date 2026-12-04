@@ -211,10 +211,62 @@ pub fn shown(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
+/// What a model is handed in place of a result saveTo wrote to a file (#246): the file, and the
+/// result's own top-level scalars (counts, flags), with each list or object said by its size.
+pub fn result_digest(structured: &Value, path: &str, bytes: u64, sha256: &str) -> Value {
+    let mut digest = serde_json::Map::new();
+    let mut sizes = serde_json::Map::new();
+    if let Some(map) = structured.as_object() {
+        for (key, value) in map {
+            match value {
+                Value::Array(items) => {
+                    sizes.insert(key.clone(), Value::from(items.len()));
+                }
+                Value::Object(entries) => {
+                    sizes.insert(key.clone(), Value::from(entries.len()));
+                }
+                // Long text is data too; a short one (a note, an id) stays.
+                Value::String(text) if text.chars().count() > 200 => {
+                    sizes.insert(key.clone(), Value::from(text.chars().count()));
+                }
+                scalar => {
+                    digest.insert(key.clone(), scalar.clone());
+                }
+            }
+        }
+    }
+    digest.insert(
+        "savedTo".into(),
+        serde_json::json!({"path": path, "bytes": bytes, "sha256": sha256}),
+    );
+    if !sizes.is_empty() {
+        digest.insert("sizes".into(), Value::Object(sizes));
+    }
+    Value::Object(digest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_saved_result_leaves_its_counts_and_the_sizes_of_its_lists_and_nothing_else() {
+        let result = json!({
+            "count": 10, "truncated": false, "note": "ok",
+            "tileEntities": [{"x": 1}, {"x": 2}], "palette": {"a": 1, "b": 2, "c": 3},
+            "text": "x".repeat(300),
+        });
+        let digest = result_digest(&result, "E:/kb/snap.json", 1234, "ab12");
+        assert_eq!(
+            digest,
+            json!({
+                "count": 10, "truncated": false, "note": "ok",
+                "savedTo": {"path": "E:/kb/snap.json", "bytes": 1234, "sha256": "ab12"},
+                "sizes": {"tileEntities": 2, "palette": 3, "text": 300},
+            })
+        );
+    }
 
     #[test]
     fn a_described_file_is_found_at_the_top_or_inside_a_job_result() {
