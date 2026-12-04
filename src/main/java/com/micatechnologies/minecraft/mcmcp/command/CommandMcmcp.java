@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.List;
 import javax.annotation.Nullable;
 import net.minecraft.command.CommandBase;
+import net.minecraft.command.CommandException;
 import net.minecraft.command.ICommandSender;
 import net.minecraft.command.WrongUsageException;
 import net.minecraft.entity.player.EntityPlayer;
@@ -92,7 +93,7 @@ public class CommandMcmcp extends CommandBase {
     }
 
     @Override
-    public void execute(MinecraftServer server, ICommandSender sender, String[] args) throws WrongUsageException {
+    public void execute(MinecraftServer server, ICommandSender sender, String[] args) throws CommandException {
         if (args.length == 0) {
             throw new WrongUsageException(getUsage(sender));
         }
@@ -200,13 +201,13 @@ public class CommandMcmcp extends CommandBase {
      * tools. These are for a person at the console or in the game.
      */
     private void handleCompanion(MinecraftServer server, ICommandSender sender, String[] args)
-        throws WrongUsageException {
+        throws CommandException {
         String sub = args.length < 2 ? "status" : args[1].toLowerCase(java.util.Locale.ROOT);
         boolean changes = "allow".equals(sub) || "revoke".equals(sub) || "on".equals(sub) || "off".equals(sub);
         if (changes && fromToolCall(sender)) {
-            reply(sender, TextFormatting.RED, "Changing who may use the MCMCP companion is for a person at "
+            // Thrown, so the tool call that ran it is reported as failed.
+            throw new CommandException("Changing who may use the MCMCP companion is for a person at "
                 + "the console or in the game, not for a tool call.");
-            return;
         }
         if (changes && !sender.canUseCommand(3, getName())) {
             reply(sender, TextFormatting.RED, "Changing the MCMCP companion needs operator level 3.");
@@ -270,13 +271,12 @@ public class CommandMcmcp extends CommandBase {
      * <p>Setting the stop works from anywhere, a tool call included. Lifting it is for a person: an
      * agent able to run commands as an operator must not be able to undo its own stop.
      */
-    private void handleEstop(ICommandSender sender, String[] args) {
+    private void handleEstop(ICommandSender sender, String[] args) throws CommandException {
         String sub = args.length < 2 ? "" : args[1].toLowerCase(java.util.Locale.ROOT);
         if ("reset".equals(sub) || "lift".equals(sub)) {
             if (fromToolCall(sender)) {
-                reply(sender, TextFormatting.RED, "Lifting the MCMCP emergency stop is for a person at the console "
+                throw new CommandException("Lifting the MCMCP emergency stop is for a person at the console "
                     + "or in the game, not for a tool call.");
-                return;
             }
             if (com.micatechnologies.minecraft.mcmcp.game.Estop.lift()) {
                 Mcmcp.LOGGER.warn("MCMCP emergency stop lifted by " + sender.getName() + ".");
@@ -381,7 +381,7 @@ public class CommandMcmcp extends CommandBase {
      * takes a player away from the agents for a while, as an agent takes a lease. No agent can take it
      * over, not even with force, and an agent cannot take or end one through a tool call.
      */
-    private void handleLease(MinecraftServer server, ICommandSender sender, String[] args) {
+    private void handleLease(MinecraftServer server, ICommandSender sender, String[] args) throws CommandException {
         String sub = args.length < 2 ? "status" : args[1].toLowerCase(java.util.Locale.ROOT);
         String player = args.length < 3
             ? (sender instanceof EntityPlayer ? sender.getName() : "")
@@ -392,9 +392,8 @@ public class CommandMcmcp extends CommandBase {
             return;
         }
         if (("hold".equals(sub) || "release".equals(sub)) && fromToolCall(sender)) {
-            reply(sender, TextFormatting.RED, "Holding or ending a lease as a person is for a person at the console "
+            throw new CommandException("Holding or ending a lease as a person is for a person at the console "
                 + "or in the game, not for a tool call. Agents use server_player_lease.");
-            return;
         }
         switch (sub) {
             case "hold": {
