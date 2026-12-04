@@ -130,6 +130,29 @@ public final class CameraChunks {
         return keys;
     }
 
+    /**
+     * The chunks round a camera that a screenshot's settle waits to have arrived: those within
+     * {@code radius} of the camera's chunk, less those a remote camera asked the server for and was not
+     * sent (never generated, or not populated). Those will not come, and waiting for them ran every view
+     * near the edge of the generated world to its settle_ms deadline, five seconds a view, reported as
+     * not settled.
+     *
+     * @param notComing chunks asked for and not sent, as a remote camera's scope records them; empty for
+     *                  a view nothing was streamed for
+     */
+    public static List<Long> awaited(int cameraChunkX, int cameraChunkZ, int radius, Set<Long> notComing) {
+        List<Long> keys = new ArrayList<>();
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                long key = ChunkKeys.of(cameraChunkX + dx, cameraChunkZ + dz);
+                if (!notComing.contains(key)) {
+                    keys.add(key);
+                }
+            }
+        }
+        return keys;
+    }
+
     /** What a 'from' view does about chunks the client does not hold. */
     public enum Decision {
         /** The player is being brought to the camera: their own chunks are sent, nothing is streamed. */

@@ -63,7 +63,9 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
  *   <li>the server's tick time and memory are watched, and loading slows, pauses, and — if the server
  *       stays in trouble — gives back what it holds;</li>
  *   <li>a chunk MCMCP loaded is handed back to the server to unload as soon as nothing of MCMCP's
- *       needs it, instead of waiting for the autosave; a chunk a player can see is never touched.</li>
+ *       needs it, instead of waiting for the autosave; a chunk a player can see is never touched. The
+ *       exception is a chunk sent to a client for a screenshot's view, which lingers a minute at most
+ *       ({@link ChunkLinger}): a contact sheet goes back to the places it drew.</li>
  * </ul>
  *
  * <p>The one exception is {@link ChunkPregen}, which generates on purpose for
@@ -88,6 +90,8 @@ public final class ChunkLoadGovernor {
 
     private static final HoldLedger LEDGER = new HoldLedger();
     private static final LoadBudget BUDGET = new LoadBudget();
+    /** Chunks loaded for a camera, left in memory a while after they are given back. */
+    private static final ChunkLinger LINGER = new ChunkLinger();
     private static final ServerHealth HEALTH = new ServerHealth();
     /**
      * The same readings against health.holdJobsMspt and health.refuseWritesMspt: what jobs, calls that
@@ -296,6 +300,16 @@ public final class ChunkLoadGovernor {
         final List<Long> ungeneratedChunks = new ArrayList<>();
         /** When the call was done with the hold, or 0 while it is not; see {@link HoldLedger.Hold#callEndedAt}. */
         final AtomicLong callEnded;
+        /** Whether the chunks this hold loaded linger once it is given back ({@link ChunkLinger}). */
+        volatile boolean linger;
+
+        /**
+         * Lets the chunks this hold loaded stay in memory for a while after it is given back, for a call
+         * that sends them to a client for a view ({@link ChunkLinger}). Before the release.
+         */
+        public void lingerOnRelease() {
+            linger = true;
+        }
 
         Outcome(String holdId, int inBox, AtomicLong callEnded) {
             this.holdId = holdId;
@@ -779,6 +793,7 @@ public final class ChunkLoadGovernor {
             }
             else if (provider.chunkExists(cx, cz)) {
                 outcome.alreadyLoaded++;
+                takeLingering(place);
                 force(world, place);
             }
             else if (!provider.isChunkGeneratedAt(cx, cz)) {
@@ -804,14 +819,18 @@ public final class ChunkLoadGovernor {
      */
     public static void release(Outcome outcome, String why) {
         endCall(outcome.callEnded);
-        release(outcome.holdId, why);
+        release(outcome.holdId, why, outcome.linger);
     }
 
     /** Ends a hold, from any thread. Chunks no hold needs are unforced and, if MCMCP loaded them, unloaded. */
     public static void release(String holdId, String why) {
+        release(holdId, why, false);
+    }
+
+    private static void release(String holdId, String why, boolean linger) {
         MinecraftServer server = ServerThreadBridge.server();
         if (server != null) {
-            ServerTaskPump.runLater(TaskCaller.MCMCP, () -> releaseNow(holdId, why));
+            ServerTaskPump.runLater(TaskCaller.MCMCP, () -> releaseNow(holdId, why, linger));
         }
     }
 
@@ -886,13 +905,13 @@ public final class ChunkLoadGovernor {
         endCall(outcome.callEnded);
         try {
             context.onGameThreadFollowUp(() -> {
-                releaseNow(outcome.holdId, why);
+                releaseNow(outcome.holdId, why, outcome.linger);
                 return null;
             });
         }
         catch (RuntimeException failed) {
             // The hold already reads as its call's gone; this queues the release behind whatever held it up.
-            release(outcome.holdId, why);
+            release(outcome.holdId, why, outcome.linger);
         }
     }
 
@@ -908,6 +927,11 @@ public final class ChunkLoadGovernor {
      *            call that fails because of it says which path did
      */
     public static void releaseNow(String holdId, String why) {
+        releaseNow(holdId, why, false);
+    }
+
+    /** As above; with {@code linger}, the chunks MCMCP loaded for it linger rather than unload ({@link ChunkLinger}). */
+    private static void releaseNow(String holdId, String why, boolean linger) {
         HoldLedger.Hold hold = LEDGER.get(holdId);
         if (hold == null) {
             return;
@@ -928,7 +952,7 @@ public final class ChunkLoadGovernor {
         }
         WorldServer world = DimensionManager.getWorld(hold.dimension);
         for (HoldLedger.Released released : LEDGER.remove(holdId)) {
-            unforce(world, released);
+            unforce(world, released, linger);
         }
     }
 
@@ -975,6 +999,8 @@ public final class ChunkLoadGovernor {
         }
         TICKETS.clear();
         FORCED.clear();
+        // The worlds save and unload with the server.
+        LINGER.drain();
         QUEUE.clear();
     }
 
@@ -1053,6 +1079,11 @@ public final class ChunkLoadGovernor {
      * the next autosave.
      */
     private static void unforce(@Nullable WorldServer world, HoldLedger.Released released) {
+        unforce(world, released, false);
+    }
+
+    /** As above; with {@code linger}, a chunk MCMCP loaded is left in memory for a while ({@link ChunkLinger}). */
+    private static void unforce(@Nullable WorldServer world, HoldLedger.Released released, boolean linger) {
         ForgeChunkManager.Ticket ticket = FORCED.remove(released.place);
         int cx = ChunkKeys.x(released.place.chunk);
         int cz = ChunkKeys.z(released.place.chunk);
@@ -1069,6 +1100,27 @@ public final class ChunkLoadGovernor {
         if (world == null || !released.loadedByUs) {
             return;
         }
+        if (linger) {
+            for (HoldLedger.Place pushedOut : LINGER.add(released.place, System.currentTimeMillis())) {
+                unloadIfUnused(pushedOut);
+            }
+            return;
+        }
+        unloadIfUnused(world, cx, cz);
+    }
+
+    /** Unloads a chunk MCMCP loaded, unless a hold, a player or another mod's forcing needs it. Server thread. */
+    private static void unloadIfUnused(HoldLedger.Place place) {
+        if (FORCED.containsKey(place) || LEDGER.isHeld(place.dimension, place.chunk)) {
+            return;
+        }
+        WorldServer world = DimensionManager.getWorld(place.dimension);
+        if (world != null) {
+            unloadIfUnused(world, ChunkKeys.x(place.chunk), ChunkKeys.z(place.chunk));
+        }
+    }
+
+    private static void unloadIfUnused(WorldServer world, int cx, int cz) {
         if (world.getPlayerChunkMap().contains(cx, cz)) {
             return;
         }
@@ -1078,6 +1130,27 @@ public final class ChunkLoadGovernor {
         Chunk chunk = world.getChunkProvider().getLoadedChunk(cx, cz);
         if (chunk != null) {
             world.getChunkProvider().queueUnload(chunk);
+        }
+    }
+
+    /**
+     * A chunk a hold takes that was lingering: MCMCP loaded it, so the hold gives it back as one it
+     * loaded. Server thread.
+     */
+    private static void takeLingering(HoldLedger.Place place) {
+        if (LINGER.take(place)) {
+            LEDGER.markLoadedByUs(place.dimension, place.chunk);
+        }
+    }
+
+    /** Lingering chunks whose time is up, or all of them when the server is in trouble. Server thread. */
+    private static void unloadLingering(long now) {
+        if (LINGER.size() == 0) {
+            return;
+        }
+        List<HoldLedger.Place> due = HEALTH.state() == ServerHealth.State.OK ? LINGER.due(now) : LINGER.drain();
+        for (HoldLedger.Place place : due) {
+            unloadIfUnused(place);
         }
     }
 
@@ -1131,6 +1204,7 @@ public final class ChunkLoadGovernor {
         // until it is, and at every ten seconds a slow server kept refusing loads for it (#192).
         if (ticks % 20 == 0) {
             expire(now);
+            unloadLingering(now);
         }
         if (ticks % 200 == 0) {
             reconcile();
@@ -1162,9 +1236,12 @@ public final class ChunkLoadGovernor {
             HoldLedger.Place place = new HoldLedger.Place(request.hold.dimension, chunk);
             if (provider.chunkExists(cx, cz)) {
                 request.outcome.alreadyLoaded++;
+                takeLingering(place);
                 force(world, place);
                 continue;
             }
+            // Lingering no more: unloaded since (an autosave unloads what no player can see).
+            LINGER.take(place);
             // loadChunk reads a chunk from disk and returns null for one that is not there; it
             // never generates. provideChunk would.
             Chunk loaded = provider.loadChunk(cx, cz);
@@ -1182,7 +1259,9 @@ public final class ChunkLoadGovernor {
             ChunkKeys.z(request.pending.peekFirst()))) {
             long chunk = request.pending.pollFirst();
             request.outcome.alreadyLoaded++;
-            force(world, new HoldLedger.Place(request.hold.dimension, chunk));
+            HoldLedger.Place place = new HoldLedger.Place(request.hold.dimension, chunk);
+            takeLingering(place);
+            force(world, place);
         }
         BUDGET.record(request.hold.caller, loads, now);
         return loads;

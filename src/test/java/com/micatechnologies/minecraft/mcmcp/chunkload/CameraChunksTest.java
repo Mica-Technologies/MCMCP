@@ -140,4 +140,20 @@ class CameraChunksTest {
         assertArrayEquals(new int[] {-1, 5, 1875000, -1875000}, CameraChunks.flatten(keys));
         assertEquals(keys, CameraChunks.unflatten(CameraChunks.flatten(keys)));
     }
+
+    @Test
+    void aSettleDoesNotWaitForChunksTheServerWasAskedForAndDidNotSend() {
+        Set<Long> notComing = new HashSet<>(Arrays.asList(ChunkKeys.of(50, 48), ChunkKeys.of(50, 49),
+            ChunkKeys.of(90, 90)));
+        List<Long> awaited = CameraChunks.awaited(48, 48, 2, notComing);
+        assertEquals(23, awaited.size(), "25 round the camera, less the two of them never sent");
+        assertFalse(awaited.contains(ChunkKeys.of(50, 48)));
+        assertTrue(awaited.contains(ChunkKeys.of(48, 48)), "the camera's own chunk is still waited for");
+        assertTrue(awaited.contains(ChunkKeys.of(46, 46)));
+    }
+
+    @Test
+    void withNothingStreamedEveryChunkRoundTheCameraIsWaitedFor() {
+        assertEquals(25, CameraChunks.awaited(-3, 7, 2, new HashSet<>()).size());
+    }
 }

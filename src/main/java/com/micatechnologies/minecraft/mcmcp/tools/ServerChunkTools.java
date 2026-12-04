@@ -53,6 +53,16 @@ public final class ServerChunkTools {
     /** As above, with whether to load decided by the caller rather than the 'load' argument. */
     public static ToolResult withChunks(ToolContext context, int dimension, Set<Long> chunks, boolean load,
                                         WithChunks<ToolResult> body) throws Exception {
+        return withChunks(context, dimension, chunks, load, false, body);
+    }
+
+    /**
+     * As above. With {@code linger}, the chunks this call loads stay in memory for a while after it gives
+     * them back ({@link com.micatechnologies.minecraft.mcmcp.chunkload.ChunkLinger}): for a call that sends
+     * chunks to a client for a view, which the next view of a contact sheet often asks for again.
+     */
+    public static ToolResult withChunks(ToolContext context, int dimension, Set<Long> chunks, boolean load,
+                                        boolean linger, WithChunks<ToolResult> body) throws Exception {
         if (!load) {
             return body.run(null);
         }
@@ -63,6 +73,9 @@ public final class ServerChunkTools {
         }
         catch (ChunkLoadGovernor.Busy busy) {
             return busy.toResult();
+        }
+        if (linger) {
+            outcome.lingerOnRelease();
         }
         try {
             return body.run(outcome);
@@ -106,6 +119,15 @@ public final class ServerChunkTools {
      */
     public static ToolResult walk(ToolContext context, final int dimension, int minX, int minZ, int maxX, int maxZ,
                                   int margin, TileReader reader, TileFinish finish) throws Exception {
+        return walk(context, dimension, minX, minZ, maxX, maxZ, margin, false, reader, finish);
+    }
+
+    /**
+     * As above. With {@code linger}, the chunks it loads stay in memory for a while after each piece is
+     * given back ({@link com.micatechnologies.minecraft.mcmcp.chunkload.ChunkLinger}).
+     */
+    public static ToolResult walk(ToolContext context, final int dimension, int minX, int minZ, int maxX, int maxZ,
+                                  int margin, boolean linger, TileReader reader, TileFinish finish) throws Exception {
         final ReadTiles.Tile whole = ReadTiles.whole(minX, minZ, maxX, maxZ, margin);
         final Set<Long> allChunks = whole.holdChunks();
         if (!context.getBoolean("load", false)) {
@@ -120,7 +142,7 @@ public final class ServerChunkTools {
         if (tiles == null || tiles.size() == 1) {
             // It fits in one piece, or a piece is too small for even one chunk and its margin: one hold,
             // and a refusal names the cap.
-            return withChunks(context, dimension, allChunks, true, outcome -> {
+            return withChunks(context, dimension, allChunks, true, linger, outcome -> {
                 if (reader.needs(whole)) {
                     reader.read(whole);
                 }
@@ -148,6 +170,9 @@ public final class ServerChunkTools {
                     + "cut into " + tiles.size() + " pieces of up to " + room + " chunks (chunks.readTileChunks), "
                     + "and piece " + (tile.index + 1) + " could not be loaded; nothing of the read is returned."));
                 return refused;
+            }
+            if (linger) {
+                outcome.lingerOnRelease();
             }
             boolean more;
             try {

@@ -829,7 +829,10 @@ Both go through one governor:
   60 ms a tick, and past 100 ms, or while a dedicated server's thread is stalled, calls that change
   the world are refused before they run (see [Error semantics](protocol.md#error-semantics)).
 - **Prompt unloading.** A chunk MCMCP loaded is unloaded as soon as nothing of MCMCP's needs it,
-  unless a player can see it.
+  unless a player can see it. The exception is a chunk sent to a client for a screenshot's view
+  (`server_camera_chunks`, `server_refresh_chunks`): it stays loaded for up to a minute, at most 512
+  at once, and all unloaded when the server is struggling, so a contact sheet going back to a place it drew
+  finds the chunks in memory instead of loading them again against the per-minute load budget.
 
 Every result that read or wrote has a `chunks` block:
 

@@ -6,6 +6,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import com.micatechnologies.minecraft.mcmcp.McmcpConfig;
 import com.micatechnologies.minecraft.mcmcp.McmcpConstants;
+import com.micatechnologies.minecraft.mcmcp.chunkload.CameraChunks;
+import com.micatechnologies.minecraft.mcmcp.chunkload.ChunkKeys;
 import com.micatechnologies.minecraft.mcmcp.client.ChunkRenderHealth;
 import com.micatechnologies.minecraft.mcmcp.client.ClientActivityBanner;
 import com.micatechnologies.minecraft.mcmcp.client.ClientCamera;
@@ -349,8 +351,11 @@ public final class ClientDebugTools {
                             ClientFrameClock.await(2, 1, 3000L);
                             if (from != null) {
                                 int settleMillis = context.getBoundedInt("settle_ms", 5000, 0, MAX_SETTLE_MILLIS);
-                                settleChunkMeshes(context, settleMillis, view, from, streamed);
-                                settleTileEntities(context, settleMillis, view, from);
+                                // Chunks a remote camera asked for and was not sent are not waited for.
+                                java.util.Set<Long> notComing = remote != null ? remote.notComing()
+                                    : java.util.Collections.<Long>emptySet();
+                                settleChunkMeshes(context, settleMillis, view, from, streamed, notComing);
+                                settleTileEntities(context, settleMillis, view, from, notComing);
                             }
                             else {
                                 settleAtPlayerIfGridMoved(context, view);
@@ -1310,15 +1315,21 @@ public final class ClientDebugTools {
      */
     private static void settleChunkMeshes(ToolContext context, int settleMillis, JsonObject view,
                                           final double[] camera) throws Exception {
-        settleChunkMeshes(context, settleMillis, view, camera, false);
+        settleChunkMeshes(context, settleMillis, view, camera, false, java.util.Collections.<Long>emptySet());
     }
 
     /**
      * @param remote whether the view's chunks were streamed for a remote camera (#244): the F3+A fallback
      *               judges round the player, who is far from such a camera, so it is not used for one
+     * @param notComing chunks a remote camera asked the server for and was not sent: not waited for
+     *                  ({@link CameraChunks#awaited})
      */
     private static void settleChunkMeshes(ToolContext context, int settleMillis, JsonObject view,
-                                          final double[] camera, boolean remote) throws Exception {
+                                          final double[] camera, boolean remote, java.util.Set<Long> notComing)
+        throws Exception {
+        final List<Long> awaited = CameraChunks.awaited(MathHelper.floor(camera[0]) >> 4,
+            MathHelper.floor(camera[2]) >> 4, CAMERA_CHUNK_RADIUS, notComing);
+        final int neverSent = (CAMERA_CHUNK_RADIUS * 2 + 1) * (CAMERA_CHUNK_RADIUS * 2 + 1) - awaited.size();
         long deadline = System.currentTimeMillis() + settleMillis;
         boolean settled = false;
         boolean rebuilt = false;
@@ -1340,15 +1351,11 @@ public final class ClientDebugTools {
                 public long[] call() {
                     Minecraft mc = Minecraft.getMinecraft();
                     int absent = 0;
-                    int centreX = MathHelper.floor(camera[0]) >> 4;
-                    int centreZ = MathHelper.floor(camera[2]) >> 4;
-                    for (int dx = -CAMERA_CHUNK_RADIUS; dx <= CAMERA_CHUNK_RADIUS; dx++) {
-                        for (int dz = -CAMERA_CHUNK_RADIUS; dz <= CAMERA_CHUNK_RADIUS; dz++) {
-                            net.minecraft.world.chunk.Chunk chunk =
-                                mc.world.getChunkProvider().getLoadedChunk(centreX + dx, centreZ + dz);
-                            if (chunk == null || chunk.isEmpty()) {
-                                absent++;
-                            }
+                    for (long key : awaited) {
+                        net.minecraft.world.chunk.Chunk chunk =
+                            mc.world.getChunkProvider().getLoadedChunk(ChunkKeys.x(key), ChunkKeys.z(key));
+                        if (chunk == null || chunk.isEmpty()) {
+                            absent++;
                         }
                     }
                     long grid = ChunkRenderHealth.gridOrigin(mc);
@@ -1410,6 +1417,10 @@ public final class ClientDebugTools {
             int side = CAMERA_CHUNK_RADIUS * 2 + 1;
             view.addProperty("chunksMissingAtCamera", missing + " of " + side * side);
         }
+        if (neverSent > 0) {
+            // Said, so a frame with a gap at the edge of the generated world is not a mystery.
+            view.addProperty("chunksNotSentAtCamera", neverSent);
+        }
     }
 
     /**
@@ -1427,7 +1438,7 @@ public final class ClientDebugTools {
                 : new double[] {mc.player.posX, mc.player.posY, mc.player.posZ};
         });
         if (at != null) {
-            settleChunkMeshes(context, DEFAULT_SETTLE_MILLIS, view, at, false);
+            settleChunkMeshes(context, DEFAULT_SETTLE_MILLIS, view, at);
         }
     }
 
@@ -1444,7 +1455,7 @@ public final class ClientDebugTools {
      * missing have their render chunks rebuilt and the meshes are let settle once more.
      */
     private static void settleTileEntities(ToolContext context, int settleMillis, JsonObject view,
-                                           double[] camera)
+                                           double[] camera, java.util.Set<Long> notComing)
         throws Exception {
         TileEntityCoverage.Result first = context.onGameThread(() -> TileEntityCoverage.check(Minecraft.getMinecraft()));
         if (!first.checked) {
@@ -1456,7 +1467,7 @@ public final class ClientDebugTools {
                 TileEntityCoverage.rebuild(Minecraft.getMinecraft(), first.missing);
                 return null;
             });
-            settleChunkMeshes(context, Math.max(1000, settleMillis), view, camera);
+            settleChunkMeshes(context, Math.max(1000, settleMillis), view, camera, false, notComing);
             last = context.onGameThread(() -> TileEntityCoverage.check(Minecraft.getMinecraft()));
         }
         JsonObject json = last.toJson();

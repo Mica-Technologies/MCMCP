@@ -113,6 +113,9 @@ public final class RemoteCamera {
         @Nullable
         private String cameraNotSent;
 
+        /** Chunks this call's streams asked for and were not sent: the settle does not wait for them. */
+        private Set<Long> notComing = java.util.Collections.emptySet();
+
         Prepared(CameraChunks.Decision decision, @Nullable JsonObject report) {
             this.decision = decision;
             this.report = report;
@@ -122,6 +125,14 @@ public final class RemoteCamera {
         @Nullable
         public String cameraNotSent() {
             return cameraNotSent;
+        }
+
+        /**
+         * Chunks a stream of this call asked the server for and was not sent (never generated, or not
+         * populated): none will arrive, so a settle waiting for them would only run out its time.
+         */
+        public Set<Long> notComing() {
+            return notComing;
         }
 
         /** Whether the view's chunks are fresh from the server, so the usual refresh is not needed. */
@@ -178,6 +189,7 @@ public final class RemoteCamera {
             scope.views++;
             scope.drewRemotely = true;
             Prepared prepared = new Prepared(decision, report);
+            prepared.notComing = new LinkedHashSet<>(scope.unsent);
             if (scope.unsent.contains(cameraKey)) {
                 report.addProperty("cameraChunkNotSent", true);
                 prepared.cameraNotSent = CameraChunks.notSentMessage(cameraX, cameraY, cameraZ, cameraX >> 4,
@@ -309,6 +321,7 @@ public final class RemoteCamera {
         }
         scope.drewRemotely = true;
         Prepared prepared = new Prepared(CameraChunks.Decision.STREAM, report);
+        prepared.notComing = new LinkedHashSet<>(scope.unsent);
         if (cameraNotSent) {
             prepared.cameraNotSent = CameraChunks.notSentMessage(cameraX, cameraY, cameraZ, cameraX >> 4, cameraZ >> 4,
                 planKeys.size(), distinct.size(), live, notLoaded, ungenerated, scope.loadRefused, false);

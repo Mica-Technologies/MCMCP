@@ -124,8 +124,10 @@ public final class ServerCameraChunkTools {
         final int[] counts = new int[3];
         final List<Long> sent = new ArrayList<>();
         final String[] gone = new String[1];
+        // Lingering: a contact sheet goes back to places it has drawn, and each return loading them again
+        // ran the caller out of its per-minute load budget (ChunkLinger).
         return ServerChunkTools.walk(context, dimension, Math.min(x1, x2), Math.min(z1, z2), Math.max(x1, x2),
-            Math.max(z1, z2), 0, tile -> {
+            Math.max(z1, z2), 0, true, tile -> {
                 List<Long> keys = new ArrayList<>(tile.holdChunks());
                 for (int from = 0; from < keys.size(); from += SLICE_CHUNKS) {
                     final List<Long> slice = keys.subList(from, Math.min(keys.size(), from + SLICE_CHUNKS));

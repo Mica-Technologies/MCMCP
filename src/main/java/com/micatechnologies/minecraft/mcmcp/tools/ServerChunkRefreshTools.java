@@ -93,7 +93,9 @@ public final class ServerChunkRefreshTools {
         if (dimension == null) {
             return ToolResult.error("No player named '" + name + "' is connected.");
         }
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+        // Lingering: a screenshot's view refreshes where an earlier view of its sheet streamed (ChunkLinger).
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), true,
+            outcome -> {
             JsonObject json = context.onGameThread(() -> {
                 JsonObject result = new JsonObject();
                 EntityPlayerMP player = playerNamed(name);
