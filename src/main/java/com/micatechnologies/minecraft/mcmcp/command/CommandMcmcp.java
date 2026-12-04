@@ -491,6 +491,12 @@ public class CommandMcmcp extends CommandBase {
         reply(sender, TextFormatting.WHITE, "  Holding " + status.get("heldChunks").getAsInt() + " of "
             + status.get("maxHeldChunks").getAsInt() + " chunks; " + status.get("loadsLastMinute").getAsInt()
             + " loads in the last minute; " + status.get("waitingRequests").getAsInt() + " waiting");
+        if (status.get("lingeringChunks").getAsInt() > 0) {
+            reply(sender, TextFormatting.WHITE, "  " + status.get("lingeringChunks").getAsInt() + " of at most "
+                + status.get("maxLingeringChunks").getAsInt() + " camera chunks still loaded after use, for up to "
+                + status.get("lingeringSecondsLeft").getAsLong() + " s more (chunks.lingerMaxChunks; "
+                + "/mcmcp chunks release all unloads them)");
+        }
         for (com.google.gson.JsonElement entry : status.getAsJsonArray("holds")) {
             com.google.gson.JsonObject hold = entry.getAsJsonObject();
             reply(sender, TextFormatting.GRAY, "  " + hold.get("id").getAsString() + ": "

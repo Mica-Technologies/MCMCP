@@ -529,6 +529,7 @@ read live.
 | `loadsPerTick` | 8 | 1–64 | Chunks loaded from disk in one tick (about 0.5 ms each for vanilla; at most 2 while throttled). |
 | `loadsPerMinute` | 600 | 20+ | Loads in any minute, everyone together. |
 | `loadsPerMinutePerCaller` | 400 | 20+ | Loads in any minute by one caller: one agent (on the endpoint, or of a companion player), or one job. |
+| `lingerMaxChunks` | 512 | 0–4096 | Chunks a screenshot's remote camera, or `server_refresh_chunks`, leaves loaded for up to 60 s after it is done, so a contact sheet going back to a place it drew does not load it from disk again and run out of loads per minute. They are already released: they count toward no hold cap, are unloaded at once when chunk loading is not ok, and `/mcmcp chunks` and `game_health` show them. 0 turns it off. |
 | `maxHeldChunks` | 1024 | 1–65536 | Chunks MCMCP keeps loaded at once: the bound on its memory. Raise it on a server with memory to spare. |
 | `maxHeldChunksPerCaller` | 512 | 0–65536 | Chunks one caller keeps loaded (512 is about 360 × 360 blocks), so one agent cannot take all of `maxHeldChunks`. A caller is one agent, on the endpoint or of a companion player (each agent through the orchestrator counts apart), or one background job; other callers' holds never count toward it. 0 for no per-caller limit. |
 | `maxHeldChunksPerPlayer` | 0 | 0–65536 | Chunks every agent of one companion player keeps loaded together, so one player's agents cannot take all of `maxHeldChunks` from other players. 0 for none but `maxHeldChunks`. |

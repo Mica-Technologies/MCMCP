@@ -34,7 +34,7 @@ public final class ChunkLinger {
     public static final int MAX_CHUNKS = 512;
 
     private final long lingerMillis;
-    private final int maxChunks;
+    private int maxChunks;
     /** Each place's expiry, oldest given back first. */
     private final LinkedHashMap<HoldLedger.Place, Long> until = new LinkedHashMap<>();
 
@@ -100,5 +100,35 @@ public final class ChunkLinger {
 
     public int size() {
         return until.size();
+    }
+
+    /** The cap now, read from the config on each add so a change takes effect without a restart. */
+    public int maxChunks() {
+        return maxChunks;
+    }
+
+    /**
+     * Changes the cap. Lowering it pushes the oldest out at once.
+     *
+     * @return chunks pushed out, oldest first: the caller unloads them now
+     */
+    public List<HoldLedger.Place> setMaxChunks(int max) {
+        maxChunks = Math.max(0, max);
+        List<HoldLedger.Place> pushedOut = new ArrayList<>();
+        Iterator<HoldLedger.Place> oldest = until.keySet().iterator();
+        while (until.size() > maxChunks && oldest.hasNext()) {
+            pushedOut.add(oldest.next());
+            oldest.remove();
+        }
+        return pushedOut;
+    }
+
+    /** Seconds until the last lingering chunk's time is up; 0 when none linger. */
+    public long secondsLeft(long nowMillis) {
+        long last = 0;
+        for (long expiry : until.values()) {
+            last = Math.max(last, expiry);
+        }
+        return last <= nowMillis ? 0 : (last - nowMillis + 999) / 1000;
     }
 }

@@ -144,6 +144,7 @@ public class McmcpConfig {
     private static int chunkLoadsPerMinute = 600;
     private static int chunkLoadsPerMinutePerCaller = 400;
     private static int chunkMaxHeld = 1024;
+    private static int chunkLingerMax = 512;
     private static int chunkMaxHeldPerCaller = 512;
     private static int chunkMaxHeldPerPlayer = 0;
     private static int chunkReadTileChunks = 64;
@@ -455,6 +456,11 @@ public class McmcpConfig {
         chunkLoadsPerMinutePerCaller = configuration.getInt("loadsPerMinutePerCaller", CATEGORY_CHUNKS, 400, 20,
             100000, "Most chunk loads one caller (one agent, on the endpoint or of a companion player, or one\n"
                 + "job) causes in any minute.");
+        chunkLingerMax = configuration.getInt("lingerMaxChunks", CATEGORY_CHUNKS, 512, 0, 4096,
+            "Most chunks a screenshot's remote camera (or server_refresh_chunks) leaves loaded for up to 60 s\n"
+                + "after it is done, so a contact sheet going back to a place it drew does not load it from disk\n"
+                + "again and run out of loads per minute. They are already released, count toward no hold cap,\n"
+                + "and are unloaded at once when chunk loading is not ok. /mcmcp chunks shows them. 0 turns it off.");
         chunkMaxHeld = configuration.getInt("maxHeldChunks", CATEGORY_CHUNKS, 1024, 1, 65536,
             "Most chunks MCMCP keeps loaded at once, for everyone together: the bound on its memory.");
         chunkMaxHeldPerCaller = configuration.getInt("maxHeldChunksPerCaller", CATEGORY_CHUNKS, 512, 0, 65536,
@@ -1041,6 +1047,10 @@ public class McmcpConfig {
 
     public static int getChunkMaxHeld() {
         return chunkMaxHeld;
+    }
+
+    public static int getChunkLingerMax() {
+        return chunkLingerMax;
     }
 
     public static int getChunkMaxHeldPerCaller() {

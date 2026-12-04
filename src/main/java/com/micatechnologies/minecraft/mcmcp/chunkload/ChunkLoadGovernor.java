@@ -1103,6 +1103,9 @@ public final class ChunkLoadGovernor {
             return;
         }
         if (linger) {
+            for (HoldLedger.Place pushedOut : LINGER.setMaxChunks(McmcpConfig.getChunkLingerMax())) {
+                unloadIfUnused(pushedOut);
+            }
             for (HoldLedger.Place pushedOut : LINGER.add(released.place, System.currentTimeMillis())) {
                 unloadIfUnused(pushedOut);
             }
@@ -1581,6 +1584,12 @@ public final class ChunkLoadGovernor {
             json.addProperty("yourRoom", LEDGER.room(you, caps));
         }
         json.addProperty("loadsLastMinute", BUDGET.lastMinute(now));
+        // Released camera chunks left loaded for a while (ChunkLinger): outside every hold cap, so shown here.
+        json.addProperty("lingeringChunks", LINGER.size());
+        json.addProperty("maxLingeringChunks", McmcpConfig.getChunkLingerMax());
+        if (LINGER.size() > 0) {
+            json.addProperty("lingeringSecondsLeft", LINGER.secondsLeft(now));
+        }
         json.addProperty("waitingRequests", QUEUE.size());
         json.addProperty("waitingForRoom", LINE.size());
         Map<String, String> labels = new HashMap<>();

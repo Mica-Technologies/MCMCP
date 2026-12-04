@@ -123,4 +123,27 @@ class ChunkLingerTest {
         }
         return budget.lastMinute("player:a", now);
     }
+    @Test
+    void loweringTheCapUnloadsTheOldestAtOnceAndZeroTurnsLingeringOff() {
+        ChunkLinger linger = new ChunkLinger(60_000L, 16);
+        linger.add(place(1, 1), 1_000L);
+        linger.add(place(2, 2), 2_000L);
+        linger.add(place(3, 3), 3_000L);
+        assertEquals(Arrays.asList(place(1, 1), place(2, 2)), linger.setMaxChunks(1));
+        assertEquals(1, linger.size());
+        assertEquals(Collections.singletonList(place(3, 3)), linger.setMaxChunks(0));
+        assertEquals(Collections.singletonList(place(4, 4)), linger.add(place(4, 4), 4_000L),
+            "with the cap at 0 a chunk given back is unloaded straight away");
+        assertEquals(0, linger.size());
+    }
+
+    @Test
+    void saysHowLongUntilTheLastLingeringChunkIsUnloaded() {
+        ChunkLinger linger = new ChunkLinger(60_000L, 16);
+        assertEquals(0, linger.secondsLeft(0L));
+        linger.add(place(1, 1), 1_000L);
+        linger.add(place(2, 2), 10_000L);
+        assertEquals(60, linger.secondsLeft(10_000L));
+        assertEquals(0, linger.secondsLeft(70_000L));
+    }
 }
