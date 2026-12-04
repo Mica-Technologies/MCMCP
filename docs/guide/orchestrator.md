@@ -504,7 +504,8 @@ second click to confirm; the tool does not offer it.
 
 `mcmcp_pipeline` runs a whole build recipe without the agent in the loop: writes, verify gates,
 local scripts, steps as a leased player and screenshots, over a batch of items, with one summary at
-the end. The **Pipelines** tab shows each run live. See [Pipelines](pipelines.md).
+the end. The **Pipelines** tab shows each run live, sorts the list, and archives finished runs out of
+the way. See [Pipelines](pipelines.md).
 
 ## Pointing at things: marks
 

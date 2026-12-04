@@ -624,15 +624,23 @@ async fn resume_from_a_later_step_passes_over_the_failed_one_in_every_failed_ite
 }
 
 #[tokio::test]
-async fn resume_with_skip_counts_a_failed_step_as_skipped_and_goes_on() {
+async fn resume_with_skip_passes_over_the_failed_step_it_stopped_at_and_no_other_items() {
     let bench = bench("resume-skip", chat_game("something else", 0));
     let run = bench.run(failing_chat_spec()).await;
+    let stop = run.stop.clone().unwrap();
+    assert_eq!((stop.item.as_str(), stop.step.as_str()), ("one", "read"));
     let run = bench.resume(json!({"id": run.id, "skip": true})).await;
-    assert_eq!(run.state, State::Done, "{}", run.summary(now_millis()));
+    let one = &run.items[0];
+    assert_eq!(one.step("read").unwrap().status, Status::Skipped);
+    assert_eq!(one.step("after").unwrap().status, Status::Ok);
+    // The other item failed the same gate; a skip meant for the stop does not wave it through.
+    let two = &run.items[1];
+    assert_eq!(two.step("read").unwrap().status, Status::Failed);
+    assert_eq!(run.state, State::Failed, "{}", run.summary(now_millis()));
     assert_eq!(
         bench.called("client_read_chat").len(),
-        2,
-        "the skipped gate ran again"
+        3,
+        "two's gate ran again, one's did not"
     );
 }
 
@@ -700,9 +708,7 @@ async fn an_archived_pipeline_leaves_the_list_until_asked_for_and_a_running_one_
         .wait_until_stopped(&id, Duration::from_secs(10))
         .await;
     let archived = bench.pipelines.archive_finished();
-    assert_eq!(resumed.state, State::Done);
-    assert_eq!(
-        archived, 3,
-        "the done one, the resumed one that finished, and the cancelled one"
-    );
+    // The resumed one failed again in its other item, so it is not finished and stays.
+    assert_eq!(resumed.state, State::Failed);
+    assert_eq!(archived, 2, "the done one and the cancelled one");
 }

@@ -213,7 +213,7 @@ unknown):
 |-------------|---------------|-------------------------------|
 | nothing | Runs again, in every item that failed. | Runs again if that is safe (read-only, `idempotent`, a job it can re-attach to); otherwise the resume is refused and asks for `rerun` or `skip`. |
 | `rerun: true` | Runs again. | Runs again. |
-| `skip: true` | Counted as skipped; the pipeline goes on after it. | Counted as skipped; the pipeline goes on after it. |
+| `skip: true` | The failed step the run stopped at is counted as skipped, and the pipeline goes on after it. Other items that failed run their failed step again. | Counted as skipped; the pipeline goes on after it. |
 | `from: "step"` | When the failed step comes before `from`, it is skipped, not run again. `from` and every step after it run again. | The same. |
 
 A player block around a step that is skipped or run again still runs again itself, to take the lease.

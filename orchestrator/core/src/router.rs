@@ -1525,12 +1525,22 @@ impl Router {
             return notes;
         };
         if found.is_empty() {
-            // A result that is itself the data (tile entities, a block read): the result is the file
-            // (#246). Ignoring saveTo here once left an agent with no before-dump and no error.
-            notes.push(
-                self.save_result(tool, result, save_to, declares_output_schema)
-                    .await,
-            );
+            if files::is_data_result(result) {
+                // A result that is itself the data (tile entities, a block read): the result is the
+                // file (#246). Ignoring saveTo here once left an agent with no before-dump and no error.
+                notes.push(
+                    self.save_result(tool, result, save_to, declares_output_schema)
+                        .await,
+                );
+            } else {
+                // A picture, or a file named without its hash (client_screenshot): not something to
+                // write as JSON over the path asked for, and not to be dropped from the reply.
+                notes.push(
+                    "(saveTo: this result names no file the orchestrator can copy (no bytes and sha256 \
+                     beside its path), so nothing was saved.)"
+                        .to_string(),
+                );
+            }
             return notes;
         }
         let several = found.len() > 1;

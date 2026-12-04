@@ -211,6 +211,29 @@ pub fn shown(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
+/// Whether a tool result is data that saveTo may write out as JSON: text content only, and no file
+/// named at its top (`path`, `file`, `files`). A screenshot (an image block, a `path`) is not: writing
+/// it as JSON would put text in a `.png` and drop the picture from the reply.
+pub fn is_data_result(result: &Value) -> bool {
+    let only_text = result
+        .get("content")
+        .and_then(Value::as_array)
+        .is_none_or(|blocks| {
+            blocks
+                .iter()
+                .all(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        });
+    let names_a_file = result
+        .get("structuredContent")
+        .and_then(Value::as_object)
+        .is_some_and(|map| {
+            ["path", "file", "files", "paths"]
+                .iter()
+                .any(|key| map.contains_key(*key))
+        });
+    only_text && !names_a_file && result.get("structuredContent").is_some()
+}
+
 /// What a model is handed in place of a result saveTo wrote to a file (#246): the file, and the
 /// result's own top-level scalars (counts, flags), with each list or object said by its size.
 pub fn result_digest(structured: &Value, path: &str, bytes: u64, sha256: &str) -> Value {
@@ -249,6 +272,20 @@ pub fn result_digest(structured: &Value, path: &str, bytes: u64, sha256: &str) -
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_picture_or_a_named_file_is_not_data_to_write_out_as_json() {
+        let data = json!({"content": [{"type": "text", "text": "{}"}], "structuredContent": {"count": 1}});
+        assert!(is_data_result(&data));
+        let screenshot = json!({"content": [{"type": "text", "text": "shot"}, {"type": "image", "data": "..", "mimeType": "image/png"}],
+            "structuredContent": {"width": 4}});
+        assert!(!is_data_result(&screenshot));
+        let named = json!({"content": [{"type": "text", "text": "x"}], "structuredContent": {"path": "C:/shots/a.png"}});
+        assert!(!is_data_result(&named));
+        assert!(!is_data_result(
+            &json!({"content": [{"type": "text", "text": "plain"}]})
+        ));
+    }
 
     #[test]
     fn a_saved_result_leaves_its_counts_and_the_sizes_of_its_lists_and_nothing_else() {

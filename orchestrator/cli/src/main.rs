@@ -289,7 +289,7 @@ enum PipelineOp {
         /// Run again the step that was in flight when the orchestrator stopped.
         #[arg(long)]
         rerun: bool,
-        /// Count the step that failed, or was in flight at a restart, as skipped, and go on after it.
+        /// Count the failed step it stopped at (and any step in flight at a restart) as skipped, and go on.
         #[arg(long)]
         skip: bool,
         /// Run again from this step ('step', in every failed item, or 'item / step'): it and every

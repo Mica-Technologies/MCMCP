@@ -819,15 +819,26 @@ impl Pipelines {
                     item.status = Status::Pending;
                 }
             }
+            // skip passes over a failed step only where the run stopped: in a batch with onItemFail
+            // next, other items' failures are not waved through by a skip meant for this one.
+            let stopped_at = run
+                .stop
+                .as_ref()
+                .map(|stop| (stop.item.clone(), stop.step.clone()));
             for item in &mut run.items {
                 for record in &mut item.steps {
                     let player_block = all_steps
                         .iter()
                         .any(|step| step.id == record.id && matches!(step.kind, Kind::Player { .. }));
+                    let is_stop = stopped_at.as_ref().is_some_and(|(stop_item, stop_step)| {
+                        *stop_item == item.key && *stop_step == record.id
+                    });
                     match record.status {
                         // skip: the step that stopped it, failed or cut off, counts as passed over. A
                         // player block is not itself skipped: it runs again around what is left.
-                        Status::Interrupted | Status::Failed if skip && !player_block => {
+                        Status::Interrupted | Status::Failed
+                            if skip && !player_block && (record.status == Status::Interrupted || is_stop) =>
+                        {
                             record.line = format!(
                                 "skipped by resume (it had {})",
                                 if record.status == Status::Failed {
@@ -3879,8 +3890,9 @@ resume, by what stopped it:
                a step in flight at a restart runs again if it is safe (read-only, idempotent, a job),
                otherwise resume asks for rerun or skip.
   rerun: true  also runs again a step that was in flight at a restart.
-  skip: true   counts the step that failed, or was in flight at a restart, as skipped, and goes on
-               after it (a player block around it still runs again, to take the lease).
+  skip: true   counts the failed step it stopped at, and any step in flight at a restart, as skipped,
+               and goes on after it (a player block around it still runs again, to take the lease;
+               other items that failed run their failed step again).
   from: "step" or "item / step"   runs again from that step: it and every step after it run again;
                a failed or in-flight step before it is passed over (skipped), not run. With no item,
                every item that failed (or was stopped at) starts there.

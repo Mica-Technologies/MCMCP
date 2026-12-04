@@ -225,7 +225,7 @@ pub fn definitions() -> Vec<Value> {
                     "wait": {"type": "integer", "minimum": 0, "maximum": 120, "description": "status: wait this many seconds for it to stop (done, failed, paused...)."},
                     "detail": {"type": "boolean", "description": "status: every step of every item."},
                     "rerun": {"type": "boolean", "description": "resume: run again the step that was in flight when the orchestrator stopped."},
-                    "skip": {"type": "boolean", "description": "resume: count the step that failed or was in flight as skipped, and go on."},
+                    "skip": {"type": "boolean", "description": "resume: count the failed step it stopped at (or one in flight) as skipped, and go on."},
                     "from": {"type": "string", "description": "resume: run again from this step, as 'step' (every failed item) or 'item / step'; a failed step before it is skipped."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "list: how many, newest first. Default 20."},
                     "includeArchived": {"type": "boolean", "description": "list: include archived pipelines."},
