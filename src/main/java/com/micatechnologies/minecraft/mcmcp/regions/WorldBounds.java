@@ -52,8 +52,14 @@ public final class WorldBounds {
      */
     @Nullable
     public static String refusal(String what, long x, long y, long z) {
-        if (!isY(y)) {
-            return what + " is at y=" + y + "; y must be " + MIN_Y + "-" + MAX_Y + ".";
+        return refusal(what, x, y, z, YRange.VANILLA);
+    }
+
+    /** As {@link #refusal(String, long, long, long)}, in a world whose blocks are at {@code height} (#248). */
+    @Nullable
+    public static String refusal(String what, long x, long y, long z, YRange height) {
+        if (!height.contains(y)) {
+            return what + " is at y=" + y + "; y must be " + height.describe() + ".";
         }
         return horizontalRefusal(what, x, z);
     }

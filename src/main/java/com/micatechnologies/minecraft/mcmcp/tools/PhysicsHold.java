@@ -51,8 +51,8 @@ final class PhysicsHold {
      *             exposed with no held tick is given one, as the updates would have; without, it is only
      *             reported, as a write without updates leaves it
      */
-    PhysicsHold(int[] box, boolean wake) {
-        this.ledger = new PhysicsLedger<>(box[0], box[1], box[2], box[3], box[4], box[5]);
+    PhysicsHold(int[] box, boolean wake, com.micatechnologies.minecraft.mcmcp.regions.YRange height) {
+        this.ledger = new PhysicsLedger<>(box[0], box[1], box[2], box[3], box[4], box[5], height);
         this.wake = wake;
     }
 
@@ -89,7 +89,7 @@ final class PhysicsHold {
     }
 
     private static boolean isPhysicsAt(WorldServer world, BlockPos pos) {
-        return pos.getY() >= 0 && pos.getY() <= 255 && world.isBlockLoaded(pos)
+        return world.isBlockLoaded(pos)
             && isPhysics(world.getBlockState(pos).getBlock());
     }
 
@@ -109,7 +109,8 @@ final class PhysicsHold {
         int[] box = ledger.box();
         // The world's own lookup takes x and z, exclusive at the top, and every y.
         List<NextTickListEntry> taken = world.getPendingBlockUpdates(
-            new StructureBoundingBox(box[0], 0, box[2], box[3] + 1, 255, box[5] + 1), true);
+            new StructureBoundingBox(box[0], WorldHeight.of(world).min, box[2], box[3] + 1, WorldHeight.of(world).max,
+                box[5] + 1), true);
         if (taken == null) {
             return;
         }
@@ -217,14 +218,14 @@ final class PhysicsHold {
 
     /** Game thread: counts the cell if it would move. */
     private void check(WorldServer world, BlockPos pos) {
-        if (pos.getY() < 0 || pos.getY() > 255 || !world.isBlockLoaded(pos)) {
+        if (!world.isBlockLoaded(pos)) {
             return;
         }
         IBlockState state = world.getBlockState(pos);
         Block block = state.getBlock();
         if (block instanceof BlockFalling) {
             BlockPos below = pos.down();
-            if (pos.getY() > 0 && world.isBlockLoaded(below) && BlockFalling.canFallThrough(world.getBlockState(below))) {
+            if (world.isBlockLoaded(below) && BlockFalling.canFallThrough(world.getBlockState(below))) {
                 ledger.mover(PhysicsLedger.Kind.GRAVITY, pos.getX(), pos.getY(), pos.getZ(), id(block));
             }
         }
@@ -244,7 +245,7 @@ final class PhysicsHold {
 
     /** A cell a fluid beside or above it would flow into: air, or something it washes away. */
     private static boolean open(WorldServer world, BlockPos pos) {
-        if (pos.getY() < 0 || pos.getY() > 255 || !world.isBlockLoaded(pos)) {
+        if (!world.isBlockLoaded(pos)) {
             return false;
         }
         IBlockState state = world.getBlockState(pos);

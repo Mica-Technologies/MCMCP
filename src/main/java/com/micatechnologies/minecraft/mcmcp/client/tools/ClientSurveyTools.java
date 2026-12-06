@@ -12,6 +12,7 @@ import com.micatechnologies.minecraft.mcmcp.mcp.ToolContext;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolResult;
 import com.micatechnologies.minecraft.mcmcp.tools.BlockPatterns;
 import com.micatechnologies.minecraft.mcmcp.tools.GameJson;
+import com.micatechnologies.minecraft.mcmcp.tools.WorldHeight;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -123,7 +124,7 @@ public final class ClientSurveyTools {
                 + "its mode is refused with a JSON body: error, requested, limit.")
             .schema(JsonSchema.object()
                 .integer("x", "X of one corner.")
-                .integer("y", "Y of one corner, 0-255.")
+                .integer("y", "Y of one corner.")
                 .integer("z", "Z of one corner.")
                 .integer("toX", "X of the opposite corner. Defaults to x.")
                 .integer("toY", "Y of the opposite corner. Defaults to y.")
@@ -178,8 +179,9 @@ public final class ClientSurveyTools {
                 }
 
                 long columns = (long) (Math.abs(x2 - x1) + 1) * (Math.abs(z2 - z1) + 1);
+                final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.client();
                 long volume = columns
-                    * Math.max(0, Math.min(255, Math.max(y1, y2)) - Math.max(0, Math.min(y1, y2)) + 1);
+                    * Math.max(0L, (long) Math.min(height.max, Math.max(y1, y2)) - Math.max(height.min, Math.min(y1, y2)) + 1L);
                 JsonObject refusal = sizeRefusal(mode, volume, columns,
                     (long) McmcpConfig.getMaxBlockVolume() * VOLUME_FACTOR);
                 if (refusal != null) {
@@ -196,6 +198,14 @@ public final class ClientSurveyTools {
                         Region region = new Region(
                             origin.getX() + x1, origin.getY() + y1, origin.getZ() + z1,
                             origin.getX() + x2, origin.getY() + y2, origin.getZ() + z2);
+                        // Again with the live range: the check before the call used the last one known.
+                        long liveColumns = ((long) region.maxX - region.minX + 1L) * ((long) region.maxZ - region.minZ + 1L);
+                        JsonObject late = sizeRefusal(mode, liveColumns * ((long) region.maxY - region.minY + 1L),
+                            liveColumns, (long) McmcpConfig.getMaxBlockVolume() * VOLUME_FACTOR);
+                        if (late != null) {
+                            late.addProperty("isError", true);
+                            return late;
+                        }
                         Survey survey = new Survey(mc.world, include, exclude, tileEntitiesOnly, explicitMetadata);
                         if (COLUMN_MODES.contains(mode)) {
                             return survey.heightmap(region, !"heightmap".equals(mode),
@@ -204,6 +214,10 @@ public final class ClientSurveyTools {
                         return survey.scan(region, mode, perLayer, limit);
                     }
                 });
+                if (result.has("isError") && result.has("requested")) {
+                    result.remove("isError");
+                    return ToolResult.error(Json.write(result)).withStructured(result);
+                }
                 return ToolResult.structured(result);
             })
             .build());
@@ -287,6 +301,7 @@ public final class ClientSurveyTools {
                         found.unloadedSince++;
                     }
                 }
+                found.unloadedCubes |= survey.unloadedCubes;
                 return i;
             });
             context.reportProgress(next, plan.chunks.size(), "Searched " + next + " of "
@@ -306,6 +321,13 @@ public final class ClientSurveyTools {
             json.addProperty("chunksUnloaded", unloadedCount);
             if (plan.unloaded.size() > 0 && found.unloadedSince == 0) {
                 json.add("unloadedChunks", plan.unloaded);
+            }
+        }
+        com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.client();
+        if (!height.isVanilla()) {
+            json.addProperty("worldY", height.describe());
+            if (found.unloadedCubes) {
+                json.addProperty("cubic", "Cubic world: only the cubes this client holds were searched.");
             }
         }
         json.add("counts", Survey.sortedCounts(found.counts));
@@ -410,6 +432,8 @@ public final class ClientSurveyTools {
         int nbtListed;
         int chunksSearched;
         int unloadedSince;
+        /** A cubic world's search met cubes the client does not hold (#248). */
+        boolean unloadedCubes;
 
         Found(int limit, int nbtLimit) {
             this.limit = limit;
@@ -427,11 +451,15 @@ public final class ClientSurveyTools {
         final int maxZ;
 
         Region(int x1, int y1, int z1, int x2, int y2, int z2) {
+            // The client world's own range, read live (#248): Cubic Chunks makes a client world cubic
+            // after it loads, so a range kept from the load would still say 0-255. Client thread.
+            com.micatechnologies.minecraft.mcmcp.regions.YRange height =
+                WorldHeight.of(Minecraft.getMinecraft().world);
             minX = Math.min(x1, x2);
-            minY = Math.max(0, Math.min(y1, y2));
+            minY = Math.max(height.min, Math.min(y1, y2));
             minZ = Math.min(z1, z2);
             maxX = Math.max(x1, x2);
-            maxY = Math.min(255, Math.max(y1, y2));
+            maxY = Math.min(height.max, Math.max(y1, y2));
             maxZ = Math.max(z1, z2);
         }
 
@@ -463,13 +491,47 @@ public final class ClientSurveyTools {
         /** Write metadata 0 as ':0' rather than the bare id (#216). */
         private final boolean explicitMetadata;
 
+        /** The world's y and whether it is cubic (#248): a cubic world is read a loaded cube at a time. */
+        private final com.micatechnologies.minecraft.mcmcp.regions.YRange height;
+        private final boolean cubic;
+        /** Whether a cubic read met a cube the client does not hold, and so read round it. */
+        private boolean unloadedCubes;
+
         Survey(WorldClient world, BlockPatterns include, BlockPatterns exclude,
             boolean tileEntitiesOnly, boolean explicitMetadata) {
             this.explicitMetadata = explicitMetadata;
+            this.height = WorldHeight.of(world);
+            this.cubic = WorldHeight.isCubic(world);
             this.world = world;
             this.include = include;
             this.exclude = exclude;
             this.tileEntitiesOnly = tileEntitiesOnly;
+        }
+
+        /**
+         * The chunk's sections the region reaches, bottom up, as {sectionY, blocks or null}: in vanilla
+         * every one, null when empty; in a cubic world only the loaded cubes', so a read never loads one.
+         */
+        private List<Object[]> sections(Chunk chunk, Region region) {
+            List<Object[]> out = new ArrayList<>();
+            WorldHeight.forEachSection(world, chunk, region.minY >> 4, region.maxY >> 4,
+                (sectionY, blocks) -> out.add(new Object[] {sectionY, blocks}));
+            if (cubic && out.size() < (region.maxY >> 4) - (region.minY >> 4) + 1) {
+                unloadedCubes = true;
+            }
+            return out;
+        }
+
+        /** In a world that is not 0-255, says so, and that only the cubes the client holds were read. */
+        private void cubicNote(JsonObject json) {
+            if (height.isVanilla()) {
+                return;
+            }
+            json.addProperty("worldY", height.describe());
+            if (unloadedCubes) {
+                json.addProperty("cubic", "Cubic world: only the cubes this client holds were read; "
+                    + "the parts of the box in cubes it does not hold are not in the answer.");
+            }
         }
 
         /** The loaded chunk holding column (x, z), or null — once per chunk, recording the misses. */
@@ -492,7 +554,24 @@ public final class ClientSurveyTools {
 
         /** The block's id if it passes the filters, else null. */
         private String matching(Chunk chunk, BlockPos pos) {
-            IBlockState state = chunk.getBlockState(pos);
+            IBlockState state;
+            if (cubic) {
+                // In a cubic world the chunk's getBlockState loads the cube (#248): loaded cubes only.
+                state = WorldHeight.loadedState(world, chunk, pos.getX(), pos.getY(), pos.getZ());
+                if (state == null) {
+                    unloadedCubes = true;
+                    return null;
+                }
+            }
+            else {
+                state = chunk.getBlockState(pos);
+            }
+            return matchingAt(chunk, pos, state);
+        }
+
+        /** As {@link #matching}, for a state already read. */
+        @Nullable
+        private String matchingAt(Chunk chunk, BlockPos pos, IBlockState state) {
             String id = ids.get(state);
             if (id == null) {
                 ResourceLocation name = state.getBlock().getRegistryName();
@@ -544,11 +623,11 @@ public final class ClientSurveyTools {
             int maxX = Math.min(region.maxX, (chunk.x << 4) + 15);
             int minZ = Math.max(region.minZ, chunk.z << 4);
             int maxZ = Math.min(region.maxZ, (chunk.z << 4) + 15);
-            ExtendedBlockStorage[] sections = chunk.getBlockStorageArray();
             BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-            for (int sectionY = region.minY >> 4; sectionY <= region.maxY >> 4; sectionY++) {
-                ExtendedBlockStorage section = sections[sectionY];
-                if (section == Chunk.NULL_BLOCK_STORAGE || section.isEmpty()) {
+            for (Object[] entry : sections(chunk, region)) {
+                int sectionY = (Integer) entry[0];
+                ExtendedBlockStorage section = (ExtendedBlockStorage) entry[1];
+                if (section == null || section.isEmpty()) {
                     continue;
                 }
                 int minY = Math.max(region.minY, sectionY << 4);
@@ -665,6 +744,7 @@ public final class ClientSurveyTools {
             if (unloadedChunks.size() > 0) {
                 json.add("unloadedChunks", unloadedChunks);
             }
+            cubicNote(json);
             json.add("counts", sortedCounts(counts));
             if (perLayer) {
                 JsonArray layerArray = new JsonArray();
@@ -713,8 +793,12 @@ public final class ClientSurveyTools {
             JsonArray rows = new JsonArray();
             JsonArray blockRows = new JsonArray();
             Map<String, Integer> paletteIndex = new LinkedHashMap<>();
-            int highest = -1;
-            int lowest = Integer.MAX_VALUE;
+            // "Nothing matching": -1 in vanilla, where no block is below 0; one under the world's
+            // bottom where y may be negative (#248).
+            final long none = height.isVanilla() ? -1L : (long) height.min - 1L;
+            long highest = Long.MIN_VALUE;
+            long lowest = Long.MAX_VALUE;
+            Map<Chunk, List<Object[]>> sectionsOf = new IdentityHashMap<>();
 
             for (int z = region.minZ; z <= region.maxZ; z++) {
                 JsonArray row = new JsonArray();
@@ -726,26 +810,38 @@ public final class ClientSurveyTools {
                         blockRow.add(JsonNull.INSTANCE);
                         continue;
                     }
-                    int top = -1;
+                    long top = none;
                     String topId = null;
-                    ExtendedBlockStorage[] sections = chunk.getBlockStorageArray();
-                    int step = fromBottom ? 1 : -1;
-                    for (int y = fromBottom ? region.minY : region.maxY;
-                        y >= region.minY && y <= region.maxY; y += step) {
-                        ExtendedBlockStorage section = sections[y >> 4];
-                        if (!airMatches
-                            && (section == Chunk.NULL_BLOCK_STORAGE || section.isEmpty())) {
-                            // To the last y of this section in the walk's direction; the loop's
-                            // step then crosses into the next one.
-                            y = fromBottom ? (y | 15) : (y & ~15);
+                    // The column's sections in the walk's direction: in a cubic world its loaded cubes
+                    // only, so a walk never loads one and steps over the gaps between them (#248).
+                    List<Object[]> walk = sectionsOf.get(chunk);
+                    if (walk == null) {
+                        walk = sections(chunk, region);
+                        if (!fromBottom) {
+                            Collections.reverse(walk);
+                        }
+                        sectionsOf.put(chunk, walk);
+                    }
+                    columns:
+                    for (Object[] entry : walk) {
+                        int sectionY = (Integer) entry[0];
+                        ExtendedBlockStorage section = (ExtendedBlockStorage) entry[1];
+                        if (!airMatches && (section == null || section.isEmpty())) {
                             continue;
                         }
-                        pos.setPos(x, y, z);
-                        String id = matching(chunk, pos);
-                        if (id != null) {
-                            top = y;
-                            topId = id;
-                            break;
+                        int low = Math.max(region.minY, sectionY << 4);
+                        int high = Math.min(region.maxY, (sectionY << 4) + 15);
+                        for (int i = 0; i <= high - low; i++) {
+                            int y = fromBottom ? low + i : high - i;
+                            IBlockState state = section == null ? Blocks.AIR.getDefaultState()
+                                : section.get(x & 15, y & 15, z & 15);
+                            pos.setPos(x, y, z);
+                            String id = matchingAt(chunk, pos, state);
+                            if (id != null) {
+                                top = y;
+                                topId = id;
+                                break columns;
+                            }
                         }
                     }
                     row.add(top);
@@ -760,7 +856,7 @@ public final class ClientSurveyTools {
                         }
                         blockRow.add(index);
                     }
-                    if (top >= 0) {
+                    if (top != none) {
                         highest = Math.max(highest, top);
                         lowest = Math.min(lowest, top);
                     }
@@ -773,11 +869,12 @@ public final class ClientSurveyTools {
             String which = fromBottom ? "the lowest" : "the highest";
             json.addProperty("layout", withBlocks
                 ? "heights[z - from.z][x - from.x] is the y of " + which + " matching block and "
-                    + "blocks[...] (an index into palette) which block it is; -1 = nothing "
+                    + "blocks[...] (an index into palette) which block it is; " + none + " = nothing "
                     + "matching, null = chunk not loaded"
                 : "heights[z - from.z][x - from.x] is the y of " + which + " matching block; "
-                    + "-1 = nothing matching, null = chunk not loaded");
-            if (highest >= 0) {
+                    + none + " = nothing matching, null = chunk not loaded");
+            cubicNote(json);
+            if (highest != Long.MIN_VALUE) {
                 json.addProperty("highest", highest);
                 json.addProperty("lowest", lowest);
             }

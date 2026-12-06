@@ -79,9 +79,24 @@ public final class MapSampler {
 
     private void sampleColumn(World world, Chunk chunk, MapImage.Columns columns, int px, int pz,
                               int x, int z, BlockPos.MutableBlockPos pos) {
-        int top = Math.min(yMax, chunk.getTopFilledSegment() + 15);
-        for (int y = top; y >= 0; y--) {
-            IBlockState state = chunk.getBlockState(x, y, z);
+        // A cubic world (#248): from the top asked for, through loaded cubes only, down to the world's
+        // bottom. Its chunk generates any cube a read names, and its top filled segment says nothing of
+        // where the loaded cubes are.
+        boolean cubic = WorldHeight.isCubic(world);
+        int bottom = cubic ? WorldHeight.of(world).min : 0;
+        int top = cubic ? yMax : Math.min(yMax, chunk.getTopFilledSegment() + 15);
+        for (int y = top; y >= bottom; y--) {
+            IBlockState state;
+            if (cubic) {
+                state = WorldHeight.loadedState(world, chunk, x, y, z);
+                if (state == null) {
+                    y = WorldHeight.loadedSectionBelow(world, chunk, y >> 4, bottom >> 4);
+                    continue;
+                }
+            }
+            else {
+                state = chunk.getBlockState(x, y, z);
+            }
             if (state.getMaterial() == Material.AIR) {
                 continue;
             }
@@ -100,8 +115,7 @@ public final class MapSampler {
             }
             int depth = 0;
             if (state.getMaterial().isLiquid()) {
-                while (depth < 32 && y - depth >= 0
-                    && chunk.getBlockState(x, y - depth, z).getMaterial().isLiquid()) {
+                while (depth < 32 && y - depth >= bottom && liquidAt(world, chunk, cubic, x, y - depth, z)) {
                     depth++;
                 }
             }
@@ -110,6 +124,11 @@ public final class MapSampler {
             return;
         }
         columns.setEmpty(px, pz);
+    }
+
+    private static boolean liquidAt(World world, Chunk chunk, boolean cubic, int x, int y, int z) {
+        IBlockState state = cubic ? WorldHeight.loadedState(world, chunk, x, y, z) : chunk.getBlockState(x, y, z);
+        return state != null && state.getMaterial().isLiquid();
     }
 
     private String idOf(IBlockState state) {

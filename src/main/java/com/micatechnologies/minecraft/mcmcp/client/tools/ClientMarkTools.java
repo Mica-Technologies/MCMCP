@@ -37,7 +37,7 @@ public final class ClientMarkTools {
             .schema(JsonSchema.object()
                 .enumeration("op", "What to do. Defaults to 'list'.", "list", "add", "clear")
                 .integer("x", "add: X of the spot.")
-                .integer("y", "add: Y of the spot. Omit for the surface of the column.", 0, 255)
+                .integer("y", "add: Y of the spot. Omit for the surface of the column.")
                 .integer("z", "add: Z of the spot.")
                 .string("note", "add: what the spot is, for the player.")
                 .string("id", "clear: the mark to remove.")
@@ -73,7 +73,8 @@ public final class ClientMarkTools {
                         }
                         else if (GameJson.isLoaded(mc.world, new BlockPos(x, 0, z))) {
                             // The highest block in the column, which is what a pin on a map means.
-                            pos = new BlockPos(x, Math.max(0, mc.world.getHeight(x, z) - 1), z);
+                            pos = new BlockPos(x, com.micatechnologies.minecraft.mcmcp.tools.WorldHeight.of(mc.world)
+                                .clamp(mc.world.getHeight(x, z) - 1L), z);
                         }
                         else {
                             throw new IllegalArgumentException("The column at " + x + " " + z + " is not "

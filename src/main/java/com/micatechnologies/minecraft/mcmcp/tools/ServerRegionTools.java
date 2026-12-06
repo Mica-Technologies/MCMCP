@@ -68,9 +68,10 @@ public final class ServerRegionTools {
         final int maxX = Math.max(x1, context.getInt("toX", x1));
         final int minZ = Math.min(z1, context.getInt("toZ", z1));
         final int maxZ = Math.max(z1, context.getInt("toZ", z1));
-        final int minY = Math.max(0, Math.min(y1, context.getInt("toY", y1)));
-        final int maxY = Math.min(255, Math.max(y1, context.getInt("toY", y1)));
         final int dimension = context.getInt("dimension", 0);
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension);
+        final int minY = Math.max(height.min, Math.min(y1, context.getInt("toY", y1)));
+        final int maxY = Math.min(height.max, Math.max(y1, context.getInt("toY", y1)));
         final int sizeX = maxX - minX + 1;
         final int sizeZ = maxZ - minZ + 1;
         final int sizeY = maxY - minY + 1;
@@ -223,6 +224,9 @@ public final class ServerRegionTools {
                                   int x1, int z0, int z1, int fromY, int toY, int[] states) {
         ChunkProviderServer provider = world.getChunkProvider();
         Chunk cached = null;
+        // A cubic world's chunk generates the cube a read names (#248): read loaded cubes only.
+        boolean cubic = WorldHeight.isCubic(world);
+        WorldHeight.forgetCube();
         for (int y = fromY; y <= toY; y++) {
             for (int z = z0; z <= z1; z++) {
                 for (int x = x0; x <= x1; x++) {
@@ -232,7 +236,16 @@ public final class ServerRegionTools {
                         cached = provider.getLoadedChunk(x >> 4, z >> 4);
                     }
                     int index = dx + sizeX * (dz + sizeZ * (y - minY));
-                    states[index] = cached == null ? -1 : Block.getStateId(cached.getBlockState(x, y, z));
+                    if (cached == null) {
+                        states[index] = -1;
+                    }
+                    else if (cubic) {
+                        IBlockState state = WorldHeight.loadedState(world, cached, x, y, z);
+                        states[index] = state == null ? -1 : Block.getStateId(state);
+                    }
+                    else {
+                        states[index] = Block.getStateId(cached.getBlockState(x, y, z));
+                    }
                 }
             }
         }
@@ -242,6 +255,8 @@ public final class ServerRegionTools {
     private static void readSurface(WorldServer world, int minX, int minZ, int sizeX, int minY, int maxY,
                                     Set<Block> ignore, int x0, int x1, int z0, int z1, int[] states, int[] heights) {
         ChunkProviderServer provider = world.getChunkProvider();
+        boolean cubic = WorldHeight.isCubic(world);
+        WorldHeight.forgetCube();
         for (int z = z0; z <= z1; z++) {
             for (int x = x0; x <= x1; x++) {
                 int i = (x - minX) + sizeX * (z - minZ);
@@ -251,11 +266,23 @@ public final class ServerRegionTools {
                     heights[i] = -2;
                     continue;
                 }
-                int top = Math.min(maxY, chunk.getTopFilledSegment() + 15);
+                // A cubic column's top filled segment says nothing of where its loaded cubes are.
+                int top = cubic ? maxY : Math.min(maxY, chunk.getTopFilledSegment() + 15);
                 states[i] = Block.getStateId(net.minecraft.init.Blocks.AIR.getDefaultState());
                 heights[i] = -1;
                 for (int y = top; y >= minY; y--) {
-                    IBlockState state = chunk.getBlockState(x & 15, y, z & 15);
+                    IBlockState state;
+                    if (cubic) {
+                        state = WorldHeight.loadedState(world, chunk, x, y, z);
+                        if (state == null) {
+                            // An unloaded cube: down to the next one, never through it as air.
+                            y = WorldHeight.loadedSectionBelow(world, chunk, y >> 4, minY >> 4);
+                            continue;
+                        }
+                    }
+                    else {
+                        state = chunk.getBlockState(x & 15, y, z & 15);
+                    }
                     if (!ignore.contains(state.getBlock())) {
                         states[i] = Block.getStateId(state);
                         heights[i] = y;
@@ -387,7 +414,7 @@ public final class ServerRegionTools {
                 .integer("y", "Y of one corner. Defaults to 0.")
                 .integer("z", "Z of one corner.")
                 .integer("toX", "X of the opposite corner. Defaults to x.")
-                .integer("toY", "Y of the opposite corner. Defaults to 255.")
+                .integer("toY", "Y of the opposite corner. Defaults to the world's top (255).")
                 .integer("toZ", "Z of the opposite corner. Defaults to z.")
                 .integer("dimension", "Dimension id. Defaults to 0.")
                 .string("since", "The token from your last call. Omit to get a token for now.")
@@ -419,8 +446,9 @@ public final class ServerRegionTools {
                 int z1 = context.requireInt("z");
                 int x2 = context.getInt("toX", x1);
                 int z2 = context.getInt("toZ", z1);
-                int y1 = context.getInt("y", 0);
-                int y2 = context.getInt("toY", 255);
+                com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0));
+                int y1 = context.getInt("y", height.min);
+                int y2 = context.getInt("toY", height.max);
                 ChangeRing.Result result = ring.since(since, context.getInt("dimension", 0), Math.min(x1, x2),
                     Math.min(y1, y2), Math.min(z1, z2), Math.max(x1, x2), Math.max(y1, y2), Math.max(z1, z2),
                     context.getBoundedInt("limit", 5000, 1, 20000), null);

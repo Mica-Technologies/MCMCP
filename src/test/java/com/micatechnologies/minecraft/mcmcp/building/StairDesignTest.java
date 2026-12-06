@@ -144,6 +144,39 @@ class StairDesignTest {
     }
 
     @Test
+    void floorsBelowVanillasBottomAreRefusedInVanillaAndPlannedInATallerWorld() throws Exception {
+        StairDesign.Input in = StairDesign.Input.fromJson(fixture("small_4_floors").getAsJsonObject("input"));
+        // The same core, 200 blocks lower: below y 0.
+        java.util.List<Integer> floors = new java.util.ArrayList<>();
+        for (int floor : in.floors) {
+            floors.add(floor - 200);
+        }
+        java.util.Map<Integer, java.util.List<int[]>> doors = new java.util.LinkedHashMap<>();
+        for (java.util.Map.Entry<Integer, java.util.List<int[]>> door : in.doors.entrySet()) {
+            doors.put(door.getKey() - 200, door.getValue());
+        }
+        java.util.Map<Integer, Integer> inset = new java.util.LinkedHashMap<>();
+        for (java.util.Map.Entry<Integer, Integer> cut : in.inset.entrySet()) {
+            inset.put(cut.getKey() - 200, cut.getValue());
+        }
+        in.floors = floors;
+        in.doors = doors;
+        in.inset = inset;
+        if (in.top != null) {
+            in.top -= 200;
+        }
+        StairDesign.DesignException e = assertThrows(StairDesign.DesignException.class, () -> StairDesign.plan(in));
+        assertTrue(e.getMessage().contains("floors are between y1 and y255"), e.getMessage());
+
+        in.height = new com.micatechnologies.minecraft.mcmcp.regions.YRange(-2048, 2047);
+        StairDesign.Plan plan = StairDesign.plan(in);
+        StairDesign.Plan vanilla = StairDesign.plan(
+            StairDesign.Input.fromJson(fixture("small_4_floors").getAsJsonObject("input")));
+        assertEquals(vanilla.flights.size(), plan.flights.size());
+        assertEquals(vanilla.top - 200, plan.top);
+    }
+
+    @Test
     void aFloorWithNoDoorIsRefused() throws Exception {
         StairDesign.Input in = StairDesign.Input.fromJson(fixture("small_4_floors").getAsJsonObject("input"));
         in.doors.remove(80);

@@ -71,6 +71,26 @@ class CommandBatchTest {
     }
 
     @Test
+    void aVanillaAtKeepsItsMinus64To512WhileATallerWorldsReachesFurther() {
+        // Vanilla: as before #248.
+        assertThrows(IllegalArgumentException.class,
+            () -> CommandBatch.parseAt(Json.parse("{\"x\":0,\"y\":513,\"z\":0}"), "at"));
+        assertThrows(IllegalArgumentException.class,
+            () -> CommandBatch.parseAt(Json.parse("{\"x\":0,\"y\":-65,\"z\":0}"), "at"));
+        assertEquals(512D, CommandBatch.parseAt(Json.parse("{\"x\":0,\"y\":512,\"z\":0}"), "at")[1]);
+        assertEquals(-64D, CommandBatch.parseAt(Json.parse("{\"x\":0,\"y\":-64,\"z\":0}"), "at")[1]);
+        IllegalArgumentException vanilla = assertThrows(IllegalArgumentException.class,
+            () -> CommandBatch.parseAt(Json.parse("{\"x\":0,\"y\":9000,\"z\":0}"), "at",
+                com.micatechnologies.minecraft.mcmcp.regions.YRange.VANILLA));
+        assertTrue(vanilla.getMessage().contains("between -64 and 512"), vanilla.getMessage());
+        // A cubic world's: wherever its blocks are, and as far past them.
+        com.micatechnologies.minecraft.mcmcp.regions.YRange cubic =
+            new com.micatechnologies.minecraft.mcmcp.regions.YRange(-(1 << 30), (1 << 30) - 1);
+        assertEquals(9000D, CommandBatch.parseAt(Json.parse("{\"x\":0,\"y\":9000,\"z\":0}"), "at", cubic)[1]);
+        assertEquals(-5000D, CommandBatch.parseAt(Json.parse("{\"x\":0,\"y\":-5000,\"z\":0}"), "at", cubic)[1]);
+    }
+
+    @Test
     void anObjectWithoutACommandOrAnEntryOfAnotherKindIsRefusedRatherThanSkipped() {
         assertThrows(IllegalArgumentException.class,
             () -> CommandBatch.parse(array("[{\"at\":{\"x\":0,\"y\":64,\"z\":0}}]"), null));

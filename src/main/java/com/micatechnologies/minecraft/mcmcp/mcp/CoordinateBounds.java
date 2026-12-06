@@ -26,15 +26,20 @@ import javax.annotation.Nullable;
  * <p>What is checked: a number under a name a position goes by ({@code x}, {@code toZ}, ...), and
  * every number inside a list or object that holds positions ({@code cells}, {@code box}, {@code to},
  * ...), at any depth. x and z must be within {@link WorldBounds#MAX_HORIZONTAL} of 0; y within
- * {@link #MAX_VERTICAL}, which is wide enough for an offset or a deliberate out-of-range probe and
+ * {@link #MAX_VERTICAL}, which is wide enough for a cubic world, an offset or a deliberate out-of-range probe and
  * far too small to wrap anything. Numbers given as strings count, since the readers accept them.
  *
  * <p>Pure: no Minecraft class.
  */
 public final class CoordinateBounds {
 
-    /** The farthest a y may be from 0. Not the world's height: tools clamp or refuse that themselves. */
-    public static final int MAX_VERTICAL = 4_096;
+    /**
+     * The farthest a y may be from 0. Not the world's height: tools clamp or refuse against that
+     * themselves ({@code tools/WorldHeight}). As far as x and z may go, since a Cubic Chunks world is
+     * a billion blocks tall (#248), and still far enough inside {@code int} that a span between two
+     * of them cannot wrap.
+     */
+    public static final int MAX_VERTICAL = WorldBounds.MAX_HORIZONTAL;
 
     /** Arguments that are one x or z. */
     private static final Set<String> HORIZONTAL = new HashSet<>(Arrays.asList(

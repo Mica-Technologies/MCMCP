@@ -82,6 +82,30 @@ class JobPartsTest {
     }
 
     @Test
+    void aBoxWithNoYCoversItsWorldsHeightZeroTo255InVanillaAndFurtherInATallerWorld() {
+        // A column of 1 cell a layer, 64 layers a part.
+        JsonObject column = args("{\"x\":0,\"z\":0}");
+        List<JobParts.Part> vanilla = JobParts.split("get_blocks", column, LIMITS);
+        assertEquals(0, vanilla.get(0).region.get("y").getAsInt());
+        assertEquals(255, vanilla.get(vanilla.size() - 1).region.get("toY").getAsInt());
+        assertEquals(4, vanilla.size());
+
+        JobParts.Limits tall = new JobParts.Limits(10, 100, 5, 50, 64, 1000,
+            new com.micatechnologies.minecraft.mcmcp.regions.YRange(-64, 319));
+        List<JobParts.Part> parts = JobParts.split("get_blocks", column, tall);
+        assertEquals(-64, parts.get(0).region.get("y").getAsInt());
+        assertEquals(319, parts.get(parts.size() - 1).region.get("toY").getAsInt());
+        // A y given past vanilla's top is kept in the taller world and clamped in vanilla.
+        JsonObject high = args("{\"x\":0,\"y\":250,\"z\":0,\"toY\":300}");
+        assertEquals(255, last(JobParts.split("get_blocks", high, LIMITS)).region.get("toY").getAsInt());
+        assertEquals(300, last(JobParts.split("get_blocks", high, tall)).region.get("toY").getAsInt());
+    }
+
+    private static JobParts.Part last(List<JobParts.Part> parts) {
+        return parts.get(parts.size() - 1);
+    }
+
+    @Test
     void aBoxSplitsByLayersThenRowsThenColumnsAndCoversEveryCellOnce() {
         List<JobParts.Part> layers = JobParts.split("get_blocks", args("{\"x\":0,\"y\":10,\"z\":0,\"toX\":3,\"toY\":17,\"toZ\":3}"), LIMITS);
         assertEquals(2, layers.size(), "16 cells a layer, four layers a part");

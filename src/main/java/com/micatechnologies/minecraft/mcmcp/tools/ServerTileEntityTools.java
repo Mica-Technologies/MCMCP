@@ -70,7 +70,7 @@ public final class ServerTileEntityTools {
                 .integer("y", "Y of one corner. Defaults to 0.")
                 .integer("z", "Z of one corner.")
                 .integer("toX", "X of the opposite corner. Defaults to x.")
-                .integer("toY", "Y of the opposite corner. Defaults to 255.")
+                .integer("toY", "Y of the opposite corner. Defaults to the world's top (255).")
                 .integer("toZ", "Z of the opposite corner. Defaults to z.")
                 .integer("dimension", "Dimension id. Defaults to 0.")
                 .array("blocks", "Only these blocks: ids, namespaces ending in ':', or patterns with '*' anywhere.",
@@ -113,9 +113,12 @@ public final class ServerTileEntityTools {
                 final int maxX = Math.max(x1, context.getInt("toX", x1));
                 final int minZ = Math.min(z1, context.getInt("toZ", z1));
                 final int maxZ = Math.max(z1, context.getInt("toZ", z1));
-                final int minY = Math.max(0, Math.min(context.getInt("y", 0), context.getInt("toY", 255)));
-                final int maxY = Math.min(255, Math.max(context.getInt("y", 0), context.getInt("toY", 255)));
                 final int dimension = context.getInt("dimension", 0);
+                final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension);
+                final int y1 = context.getInt("y", height.min);
+                final int y2 = context.getInt("toY", height.max);
+                final int minY = Math.max(height.min, Math.min(y1, y2));
+                final int maxY = Math.min(height.max, Math.max(y1, y2));
                 final List<String> blocks = Json.getStringList(context.getArguments(), "blocks");
                 final int limit = context.getBoundedInt("limit", 200, 1, 2000);
                 final int cursor = Math.max(0, context.getInt("cursor", 0));

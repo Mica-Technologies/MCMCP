@@ -94,6 +94,9 @@ public final class StairDesign {
         public Map<Integer, Integer> inset = new HashMap<>();
         /** Last interior air row (one under an existing roof slab); {@code null} for roof + 6. */
         public Integer top;
+        /** The y the world's blocks may be written at (#248); a floor is one above its bottom or higher. */
+        public com.micatechnologies.minecraft.mcmcp.regions.YRange height =
+            com.micatechnologies.minecraft.mcmcp.regions.YRange.VANILLA;
         /** Also emit the enclosure ring and the bulkhead roof. */
         public boolean walls;
         public Palette palette = Palette.defaults();
@@ -328,8 +331,9 @@ public final class StairDesign {
                 throw refuse("width %d is wider than any core (%d)", w, MAX_SIDE);
             }
             for (int level : in.floors) {
-                if (level < 1 || level > 255) {
-                    throw refuse("floor y%d is outside the world: floors are between y1 and y255", level);
+                if ((long) level < (long) in.height.min + 1L || level > in.height.max) {
+                    throw refuse("floor y%d is outside the world: floors are between y%d and y%d", level,
+                                 (long) in.height.min + 1L, in.height.max);
                 }
             }
             int nx = x1 - x0 - 1;

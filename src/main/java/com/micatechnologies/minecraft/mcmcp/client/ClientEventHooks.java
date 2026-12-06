@@ -71,6 +71,25 @@ public final class ClientEventHooks {
         }
     }
 
+    /**
+     * The client half of {@link com.micatechnologies.minecraft.mcmcp.perf.TrackerTurns} (#251): the
+     * client's tick runs its world's tile entities through Forge's tracker, which the integrated
+     * server's thread uses too while {@code server_profile_ticking} has it on.
+     */
+    @SubscribeEvent(priority = net.minecraftforge.fml.common.eventhandler.EventPriority.HIGHEST)
+    public void onTickStart(TickEvent.ClientTickEvent event) {
+        if (event.phase == TickEvent.Phase.START) {
+            com.micatechnologies.minecraft.mcmcp.perf.TrackerTurns.begin();
+        }
+    }
+
+    @SubscribeEvent(priority = net.minecraftforge.fml.common.eventhandler.EventPriority.LOWEST)
+    public void onTickEnd(TickEvent.ClientTickEvent event) {
+        if (event.phase == TickEvent.Phase.END) {
+            com.micatechnologies.minecraft.mcmcp.perf.TrackerTurns.end();
+        }
+    }
+
     @SubscribeEvent
     public void onClientTick(TickEvent.ClientTickEvent event) {
         if (event.phase != TickEvent.Phase.END || ++ticks % ROSTER_INTERVAL_TICKS != 0) {
@@ -78,6 +97,8 @@ public final class ClientEventHooks {
         }
         try {
             lookAtRoster(Minecraft.getMinecraft());
+            // Keeps the client world's range current for checks made off the client thread (#248).
+            com.micatechnologies.minecraft.mcmcp.tools.WorldHeight.of(Minecraft.getMinecraft().world);
         }
         catch (RuntimeException ignored) {
             // Next look.

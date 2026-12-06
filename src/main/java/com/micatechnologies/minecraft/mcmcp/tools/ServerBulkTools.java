@@ -160,6 +160,7 @@ public final class ServerBulkTools {
     /** {@code server_set_blocks} in palette mode. */
     static ToolResult paletteWrite(final ToolContext context) throws Exception {
         final int dimension = context.getInt("dimension", 0);
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension).writable();
         JsonObject arguments = context.getArguments();
         JsonArray paletteJson = Json.getArray(arguments, "palette");
         if (paletteJson == null || paletteJson.size() == 0) {
@@ -210,10 +211,10 @@ public final class ServerBulkTools {
             }
             // Both corners, in long: an origin near the edge of int plus a size wraps into a position
             // that looks real (#219).
-            String outside = WorldBounds.refusal("The box's origin", ox, oy, oz);
+            String outside = WorldBounds.refusal("The box's origin", ox, oy, oz, height);
             if (outside == null) {
                 outside = WorldBounds.refusal("The box's far corner", (long) ox + sizeX - 1L, (long) oy + sizeY - 1L,
-                    (long) oz + sizeZ - 1L);
+                    (long) oz + sizeZ - 1L, height);
             }
             if (outside != null) {
                 return ToolResult.error(outside);
@@ -256,7 +257,7 @@ public final class ServerBulkTools {
                     long x = (long) ox + cells.get(i * stride).getAsLong();
                     long y = (long) oy + cells.get(i * stride + 1).getAsLong();
                     long z = (long) oz + cells.get(i * stride + 2).getAsLong();
-                    String outside = WorldBounds.refusal("Cell " + i, x, y, z);
+                    String outside = WorldBounds.refusal("Cell " + i, x, y, z, height);
                     if (outside != null) {
                         return ToolResult.error(outside);
                     }
@@ -290,8 +291,8 @@ public final class ServerBulkTools {
             if (expects != null && (expects[i] < -1 || expects[i] >= expectPalette.size())) {
                 return ToolResult.error("Cell " + i + " names expectPalette index " + expects[i] + ".");
             }
-            if (ys[i] < 0 || ys[i] > 255) {
-                return ToolResult.error("Cell " + i + " is at y=" + ys[i] + "; y must be 0-255.");
+            if (!height.contains(ys[i])) {
+                return ToolResult.error("Cell " + i + " is at y=" + ys[i] + "; y must be " + height.describe() + ".");
             }
         }
 
@@ -432,7 +433,7 @@ public final class ServerBulkTools {
             final DeferredNeighbours deferred = (flags & 1) != 0 ? new DeferredNeighbours() : null;
             pairs.deferred = deferred;
             final java.util.Set<Integer> itemsBefore = DeferredNeighbours.itemsIn(context, dimension, dropChunks, false);
-            final PhysicsHold hold = holdPhysics ? new PhysicsHold(extent, deferred != null) : null;
+            final PhysicsHold hold = holdPhysics ? new PhysicsHold(extent, deferred != null, WorldHeight.server(dimension)) : null;
             JsonObject physics = null;
             // A cancel, a timeout or a throw between two batches leaves the earlier ones in the world;
             // what they changed still gets its undo point on the way out, after the held physics is
@@ -858,7 +859,7 @@ public final class ServerBulkTools {
         return JsonSchema.object()
             .describe(description)
             .number("x", null, -CommandBatch.MAX_HORIZONTAL, CommandBatch.MAX_HORIZONTAL)
-            .number("y", null, CommandBatch.MIN_Y, CommandBatch.MAX_Y)
+            .number("y", null)
             .number("z", null, -CommandBatch.MAX_HORIZONTAL, CommandBatch.MAX_HORIZONTAL)
             .number("yaw", "Degrees. Default: the player's own.", -360, 360)
             .number("pitch", "Degrees. Default: the player's own.", -90, 90)
@@ -886,7 +887,7 @@ public final class ServerBulkTools {
         }
         final List<CommandBatch.Entry> entries;
         try {
-            double[] callAt = CommandBatch.parseAt(context.getArguments().get("at"), "at");
+            double[] callAt = CommandBatch.parseAt(context.getArguments().get("at"), "at", WorldHeight.tallestServer());
             entries = CommandBatch.parse(Json.getArray(context.getArguments(), "commands"), callAt);
         }
         catch (IllegalArgumentException malformed) {
@@ -1271,7 +1272,7 @@ public final class ServerBulkTools {
         if (counts[1] > 0) {
             warnings.add(counts[1] + " of " + next[0] + " command(s) failed; see results."
                 + (outsideWorld[0] > 0 ? " " + outsideWorld[0] + " of them answered 'outside of the world', "
-                    + "which vanilla says both for a y outside 0-255 and for a chunk that is not loaded: check "
+                    + "which vanilla says both for a y outside the world and for a chunk that is not loaded: check "
                     + "their y, and " + (load ? "for their chunks hold the area with server_keep_loaded or name "
                     + "it with loadBoxes" : "run them with load on") + "." : ""));
         }

@@ -63,6 +63,15 @@ public final class ServerLoad {
     private static volatile double realTps = -1.0D;
     private static volatile double heapPercent;
     private static volatile long recoveryMillis;
+    /** When the last measurement came, by {@link #clock}; 0 before the first. */
+    private static volatile long measuredAtMillis;
+    /** Wall clock, in milliseconds; a test sets its own. */
+    static volatile java.util.function.LongSupplier clock = System::currentTimeMillis;
+    /**
+     * A measurement comes about once a second. Past this with none, the server thread has stopped, and
+     * the last one's numbers describe a server that is no longer running ticks.
+     */
+    static final long SILENT_AFTER_MILLIS = 5_000L;
     private static volatile boolean stalled;
     private static volatile long stalledForMillis;
     /** Why the server is idle on purpose, or null when it is not. */
@@ -134,6 +143,7 @@ public final class ServerLoad {
         realTps = tps;
         heapPercent = heap;
         recoveryMillis = untilRecoveryMillis;
+        measuredAtMillis = clock.getAsLong();
         fire(before);
     }
 
@@ -173,6 +183,7 @@ public final class ServerLoad {
         realTps = -1.0D;
         heapPercent = 0.0D;
         recoveryMillis = 0L;
+        measuredAtMillis = 0L;
     }
 
     public static double meanMspt() {
@@ -257,8 +268,16 @@ public final class ServerLoad {
                 + "; a pause mod freezes an empty server), and nothing that needs the server thread runs until a "
                 + "player joins or it is unpaused";
         }
-        return level.id() + " (mean tick " + round1(meanMspt) + " ms, " + round1(reportedTps()) + " TPS, heap "
-            + Math.round(heapPercent) + "%)";
+        String numbers = "mean tick " + round1(meanMspt) + " ms, " + round1(reportedTps()) + " TPS, heap "
+            + Math.round(heapPercent) + "%";
+        // Before the watchdog calls it a stall, a stopped thread still reads as its last measurement, whose
+        // numbers say nothing about why it stopped.
+        long silent = measuredAtMillis == 0L ? 0L : clock.getAsLong() - measuredAtMillis;
+        if (silent >= SILENT_AFTER_MILLIS) {
+            return "not ticking: the server thread has not finished a tick in " + silent / 1000L + " s (before that, "
+                + level.id() + ", " + numbers + ")";
+        }
+        return level.id() + " (" + numbers + ")";
     }
 
     /** How many tasks wait for the server thread in MCMCP's queue, or negative when there is none to ask. */

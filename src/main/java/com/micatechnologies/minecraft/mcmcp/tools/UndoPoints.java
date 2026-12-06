@@ -516,7 +516,7 @@ public final class UndoPoints {
         int pixelsZ = (depth + scale - 1) / scale;
         int cell = Math.max(1, IMAGE_EDGE / Math.max(pixelsX, pixelsZ));
         MapImage.Columns columns = new MapImage.Columns(pixelsX, pixelsZ);
-        MapSampler sampler = new MapSampler(area[0], area[1], scale, 255,
+        MapSampler sampler = new MapSampler(area[0], area[1], scale, WorldHeight.of(world).max,
             BlockPatterns.of(Collections.<String>emptyList()));
         sampler.sampleRows(world, columns, 0, pixelsZ);
         return MapImage.render(columns, area[0], area[1], scale, cell, 0, null, null);

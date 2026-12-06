@@ -88,9 +88,10 @@ final class CommandUndo {
         }
         World world = sender.getEntityWorld();
         Snapshot snapshot = new Snapshot(world);
+        com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.of(world).writable();
         for (BlockPos[] box : boxes) {
             for (BlockPos pos : BlockPos.getAllInBox(box[0], box[1])) {
-                if (pos.getY() < 0 || pos.getY() > 255 || !world.isBlockLoaded(pos)) {
+                if (!height.contains(pos.getY()) || !world.isBlockLoaded(pos)) {
                     continue;
                 }
                 BlockPos fixed = pos.toImmutable();

@@ -228,7 +228,8 @@ public final class ClientCommandBlockTools {
                 BlockPos base = GameJson.blockPosOf(mc.player).up(2);
                 for (int up = 0; up < 5; up++) {
                     BlockPos pos = base.up(up);
-                    if (pos.getY() < 256 && mc.world.isAirBlock(pos)) {
+                    if (com.micatechnologies.minecraft.mcmcp.tools.WorldHeight.of(mc.world).contains(pos.getY())
+                        && mc.world.isAirBlock(pos)) {
                         chosen[0] = pos;
                         chosen[1] = true;
                         return null;
@@ -458,7 +459,7 @@ public final class ClientCommandBlockTools {
                 + "Chisels & Bits block, client_chisel_block builds the data for you.")
             .schema(withCommandBlockArgs(JsonSchema.object()
                 .integer("x", "Block X.")
-                .integer("y", "Block Y, 0-255.")
+                .integer("y", "Block Y.")
                 .integer("z", "Block Z.")
                 .property("nbt", ServerBuildTools.nbtSchema("The data to merge. Nested compounds "
                     + "merge; a list or array replaces the old one whole."))
@@ -549,7 +550,7 @@ public final class ClientCommandBlockTools {
                 + "in the same layers shape.")
             .schema(withCommandBlockArgs(JsonSchema.object()
                 .integer("x", "Block X.")
-                .integer("y", "Block Y, 0-255.")
+                .integer("y", "Block Y.")
                 .integer("z", "Block Z.")
                 .property("palette", ChiselGrid.paletteSchema())
                 .string("start", "What the bits are before edits: 'empty' (air, default), "

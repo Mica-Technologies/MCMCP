@@ -103,7 +103,9 @@ final class SkyLight {
     }
 
     private static boolean setWithLight(World world, BlockPos pos, IBlockState state, int flags) {
-        if (!world.provider.hasSkyLight() || pos.getY() < 0 || pos.getY() > 255 || !world.isBlockLoaded(pos)) {
+        // A cubic world (#248) lights its own cubes, and leaves the chunk's sections this repairs unused.
+        if (!world.provider.hasSkyLight() || pos.getY() < 0 || pos.getY() > 255 || !world.isBlockLoaded(pos)
+            || WorldHeight.isCubic(world)) {
             return world.setBlockState(pos, state, flags);
         }
         Chunk chunk = world.getChunk(pos);

@@ -64,10 +64,10 @@ public final class ServerVoidTools {
                 + "large area in tiles of whole columns; 'load' holds the chunks a piece at a time.")
             .schema(ServerChunkTools.loadArgument(JsonSchema.object()
                 .integer("x", "X of one corner.")
-                .integer("y", "Y of one corner: below the deepest void you want found.", 0, 255)
+                .integer("y", "Y of one corner: below the deepest void you want found.")
                 .integer("z", "Z of one corner.")
                 .integer("toX", "X of the opposite corner.")
-                .integer("toY", "Y of the opposite corner: above the highest ground.", 0, 255)
+                .integer("toY", "Y of the opposite corner: above the highest ground.")
                 .integer("toZ", "Z of the opposite corner.")
                 .integer("groundRule", "How many solid blocks in a row make ground. Default 3.", 1, 16)
                 .stringArray("see", "Blocks looked through when finding the ground, and counted as part of a void "
@@ -94,10 +94,11 @@ public final class ServerVoidTools {
         final int maxX = Math.max(context.requireInt("x"), context.requireInt("toX"));
         final int minZ = Math.min(context.requireInt("z"), context.requireInt("toZ"));
         final int maxZ = Math.max(context.requireInt("z"), context.requireInt("toZ"));
-        final int minY = Math.max(0, Math.min(context.requireInt("y"), context.requireInt("toY")));
-        final int maxY = Math.min(255, Math.max(context.requireInt("y"), context.requireInt("toY")));
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0));
+        final int minY = Math.max(height.min, Math.min(context.requireInt("y"), context.requireInt("toY")));
+        final int maxY = Math.min(height.max, Math.max(context.requireInt("y"), context.requireInt("toY")));
         if (maxY < minY) {
-            return ToolResult.error("That box is wholly outside y 0-255. Nothing was read.");
+            return ToolResult.error("That box is wholly outside y " + height.describe() + ". Nothing was read.");
         }
         final int sizeX = maxX - minX + 1;
         final int sizeY = maxY - minY + 1;
@@ -156,6 +157,9 @@ public final class ServerVoidTools {
                     long started = System.nanoTime();
                     long at = from;
                     Chunk chunk = null;
+                    // A cubic world's chunk generates the cube a read names (#248): read loaded cubes only.
+                    boolean cubic = WorldHeight.isCubic(world);
+                    WorldHeight.forgetCube();
                     while (at < tileColumns && (at == from || System.nanoTime() - started < SLICE_NANOS)) {
                         int x = fromX + (int) (at % width);
                         int z = fromZ + (int) (at / width);
@@ -168,7 +172,12 @@ public final class ServerVoidTools {
                                 grid[index] = VoidFinder.UNLOADED;
                                 continue;
                             }
-                            IBlockState state = chunk.getBlockState(x & 15, y, z & 15);
+                            IBlockState state = cubic ? WorldHeight.loadedState(world, chunk, x, y, z)
+                                : chunk.getBlockState(x & 15, y, z & 15);
+                            if (state == null) {
+                                grid[index] = VoidFinder.UNLOADED;
+                                continue;
+                            }
                             byte kind = kindOf(state, seeBlocks, naturalBlocks);
                             grid[index] = kind;
                             if (builtStates != null && kind == VoidFinder.BUILT) {

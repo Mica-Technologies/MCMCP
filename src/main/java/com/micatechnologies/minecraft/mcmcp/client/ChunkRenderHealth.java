@@ -93,6 +93,8 @@ public final class ChunkRenderHealth {
          * so by a move of the renderer's grid (#242). {@link #remeshStranded} queues them.
          */
         public int stranded;
+        /** In a cubic world (#248): sections round the player whose cube has not arrived. */
+        public int cubesAbsent;
         public boolean frustumReadable = true;
 
         /** Enough unbuilt sections that a rebuild is due, not a few tile-entity-only ones. */
@@ -101,13 +103,16 @@ public final class ChunkRenderHealth {
         }
 
         public boolean healthy() {
-            return absent == 0 && stranded == 0 && !needsRebuild();
+            return absent == 0 && cubesAbsent == 0 && stranded == 0 && !needsRebuild();
         }
 
         public JsonObject toJson() {
             JsonObject json = new JsonObject();
             json.addProperty("chunksChecked", columns);
             json.addProperty("chunksAbsent", absent);
+            if (cubesAbsent > 0) {
+                json.addProperty("cubesAbsent", cubesAbsent);
+            }
             json.addProperty("sectionsWithBlocks", sections);
             json.addProperty("sectionsBuilt", built);
             json.addProperty("sectionsQueued", queued);
@@ -129,13 +134,18 @@ public final class ChunkRenderHealth {
         }
         int centreX = MathHelper.floor(mc.player.posX) >> 4;
         int centreZ = MathHelper.floor(mc.player.posZ) >> 4;
-        int centreY = MathHelper.clamp(MathHelper.floor(mc.player.posY) >> 4, 0, 15);
-        int fromY = Math.max(0, centreY - SECTION_RANGE);
-        int toY = Math.min(15, centreY + SECTION_RANGE);
+        // The sections the world has (#248): 0 to 15 in vanilla, any in a cubic world.
+        com.micatechnologies.minecraft.mcmcp.regions.YRange height =
+            com.micatechnologies.minecraft.mcmcp.tools.WorldHeight.of(mc.world);
+        boolean cubic = com.micatechnologies.minecraft.mcmcp.tools.WorldHeight.isCubic(mc.world);
+        int centreY = MathHelper.clamp(MathHelper.floor(mc.player.posY) >> 4, height.minSection(), height.maxSection());
+        int fromY = Math.max(height.minSection(), centreY - SECTION_RANGE);
+        int toY = Math.min(height.maxSection(), centreY + SECTION_RANGE);
+        int layers = toY - fromY + 1;
         int side = radius * 2 + 1;
 
         // The render chunk at each section of the box, from the renderer's own grid.
-        RenderChunk[] grid = new RenderChunk[side * side * 16];
+        RenderChunk[] grid = new RenderChunk[side * side * layers];
         ViewFrustum frustum = frustum(mc.renderGlobal);
         if (frustum == null || frustum.renderChunks == null) {
             report.frustumReadable = false;
@@ -149,8 +159,8 @@ public final class ChunkRenderHealth {
                 int dx = (at.getX() >> 4) - centreX + radius;
                 int dz = (at.getZ() >> 4) - centreZ + radius;
                 int sy = at.getY() >> 4;
-                if (dx >= 0 && dx < side && dz >= 0 && dz < side && sy >= 0 && sy < 16) {
-                    grid[(dx * side + dz) * 16 + sy] = renderChunk;
+                if (dx >= 0 && dx < side && dz >= 0 && dz < side && sy >= fromY && sy <= toY) {
+                    grid[(dx * side + dz) * layers + sy - fromY] = renderChunk;
                 }
             }
         }
@@ -166,17 +176,24 @@ public final class ChunkRenderHealth {
                 if (!report.frustumReadable) {
                     continue;
                 }
-                ExtendedBlockStorage[] storage = chunk.getBlockStorageArray();
                 for (int sy = fromY; sy <= toY; sy++) {
-                    ExtendedBlockStorage section = storage[sy];
-                    RenderChunk renderChunk = grid[(dx * side + dz) * 16 + sy];
+                    // A cubic world's blocks are in its cubes; its chunk's own sections are empty, which
+                    // read as healthy with nothing to check (#248).
+                    if (cubic && !com.micatechnologies.minecraft.mcmcp.tools.WorldHeight.sectionLoaded(mc.world,
+                        chunk.x, sy, chunk.z)) {
+                        report.cubesAbsent++;
+                        continue;
+                    }
+                    ExtendedBlockStorage section =
+                        com.micatechnologies.minecraft.mcmcp.tools.WorldHeight.section(mc.world, chunk, sy);
+                    RenderChunk renderChunk = grid[(dx * side + dz) * layers + sy - fromY];
                     if (renderChunk != null && !renderChunk.needsUpdate()
                         && renderChunk.getCompiledChunk() == CompiledChunk.DUMMY) {
                         // Air included: an unbuilt air section stops the renderer's search as surely as
                         // a solid one, and a player hovering is surrounded by them (#242).
                         report.stranded++;
                     }
-                    if (section == Chunk.NULL_BLOCK_STORAGE || section.isEmpty()) {
+                    if (section == null || section.isEmpty()) {
                         continue;
                     }
                     report.sections++;

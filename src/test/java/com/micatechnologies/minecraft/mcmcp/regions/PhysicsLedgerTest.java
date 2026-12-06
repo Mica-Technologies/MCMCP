@@ -41,6 +41,16 @@ class PhysicsLedgerTest {
     }
 
     @Test
+    void in_a_taller_world_the_hold_reaches_one_cell_past_vanilla_s_floor_and_ceiling() {
+        PhysicsLedger<String> vanilla = new PhysicsLedger<>(0, 0, 0, 9, 255, 9, YRange.VANILLA);
+        assertArrayEquals(new int[] {-1, 0, -1, 10, 255, 10}, vanilla.box());
+
+        PhysicsLedger<String> tall = new PhysicsLedger<>(0, 0, 0, 9, 255, 9, new YRange(-2048, 2047));
+        assertArrayEquals(new int[] {-1, -1, -1, 10, 256, 10}, tall.box());
+        assertTrue(tall.inBox(5, -1, 5));
+    }
+
+    @Test
     void a_held_tick_goes_back_with_what_was_left_of_its_delay_and_one_already_due_runs_next_tick() {
         assertEquals(3, PhysicsLedger.delayFrom(1003L, 1000L));
         assertEquals(0, PhysicsLedger.delayFrom(990L, 1000L));

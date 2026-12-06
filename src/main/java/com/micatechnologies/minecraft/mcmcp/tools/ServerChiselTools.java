@@ -72,7 +72,7 @@ public final class ServerChiselTools {
             .build();
         JsonObject block = JsonSchema.object()
             .integer("x", "Block X.")
-            .integer("y", "Block Y, 0-255.")
+            .integer("y", "Block Y.")
             .integer("z", "Block Z.")
             .string("start", "This block's start, overriding the call's.")
             .array("layers", "This block's layers, as the call's 'layers'.", Json.obj("type", ChiselGrid.STRING_ARRAY))
@@ -94,7 +94,7 @@ public final class ServerChiselTools {
                 + "checked. Needs Chisels & Bits in the game, and permissions.allowWorldEdits.")
             .schema(ServerChunkTools.loadArgument(JsonSchema.object()
                 .integer("x", "One block: X.")
-                .integer("y", "One block: Y, 0-255.")
+                .integer("y", "One block: Y.")
                 .integer("z", "One block: Z.")
                 .array("blocks", "Several blocks, at most " + MAX_BLOCKS + ", instead of x, y, z.", block)
                 .integer("dimension", "Dimension id. Default 0.")
@@ -162,12 +162,14 @@ public final class ServerChiselTools {
             jobs.add(new Job(new BlockPos(context.requireInt("x"), context.requireInt("y"), context.requireInt("z")),
                 args, defaultStart));
         }
+        final int dimension = context.getInt("dimension", 0);
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension).writable();
         for (Job job : jobs) {
-            if (job.pos.getY() < 0 || job.pos.getY() > 255) {
-                return ToolResult.error("y must be 0-255; got " + job.pos.getY() + " at " + job.pos + ".");
+            if (!height.contains(job.pos.getY())) {
+                return ToolResult.error("y must be " + height.describe() + "; got " + job.pos.getY() + " at "
+                    + job.pos + ".");
             }
         }
-        final int dimension = context.getInt("dimension", 0);
         final boolean dryRun = context.getBoolean("dry_run", false);
         final Set<Long> chunks = new LinkedHashSet<>();
         int minX = Integer.MAX_VALUE;

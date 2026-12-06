@@ -1668,6 +1668,53 @@ case "$BATCH_BODY" in
   *'"values":{"a":{'*'redstone_lamp'*'"w":{'*) echo "    two reads came back in one call through return" ;;
   *) mcp_failure "return did not hand back the saved reads: ${BATCH_BODY}" ;;
 esac
+echo "==> A script's leaseToken (#249) reaches steps that take one and leaves the rest alone"
+LEASE_SCRIPT='{"leaseToken":"smoke-no-such-lease","steps":[{"call":"server_get_block","args":{"x":BXV,"y":BYV,"z":BZV},"save":"a"}],"return":["a"]}'
+LEASE_SCRIPT="${LEASE_SCRIPT//BXV/$LX}"; LEASE_SCRIPT="${LEASE_SCRIPT//BYV/$LY}"; LEASE_SCRIPT="${LEASE_SCRIPT//BZV/$LZ}"
+LEASE_RUN="$(mcp_call 7301 server_run_test "$LEASE_SCRIPT")" || mcp_failure "a script with a leaseToken failed outright: ${LEASE_RUN}"
+case "$LEASE_RUN" in
+  *'Unknown argument'*) mcp_failure "the script's leaseToken was handed to a step that takes none: ${LEASE_RUN}" ;;
+  *'"values":{"a":{'*'redstone_lamp'*) echo "    a step with no leaseToken argument ran as it would without one" ;;
+  *) mcp_failure "a script with a leaseToken did not run its read: ${LEASE_RUN}" ;;
+esac
+
+LEASE_JOB="$(mcp_call 7306 server_job_submit '{"kind":"test","label":"lease token job","args":{"leaseToken":"smoke-no-such-lease","steps":[{"call":"server_world_info","args":{}},{"check":"${1 == 1}","label":"ran"}]}}')" \
+  || mcp_failure "a test job with a leaseToken failed to start: ${LEASE_JOB}"
+LEASE_JOB_ID="$(printf '%s' "$LEASE_JOB" | grep -o '"id":"j[0-9a-z]*"' | head -1 | cut -d'"' -f4)"
+LEASE_JOB_STATE="$(mcp_call 7307 server_job_status "{\"id\":\"${LEASE_JOB_ID}\",\"wait\":30}")" || mcp_failure "status failed: ${LEASE_JOB_STATE}"
+case "$LEASE_JOB_STATE" in *'"state":"running"'*|*'"state":"queued"'*)
+  LEASE_JOB_STATE="$(mcp_call 7308 server_job_status "{\"id\":\"${LEASE_JOB_ID}\",\"wait\":30}")" || mcp_failure "status failed: ${LEASE_JOB_STATE}" ;;
+esac
+case "$LEASE_JOB_STATE" in
+  *'"state":"done"'*'"verdict":{"passed":true'*) echo "    and a test job takes a leaseToken too" ;;
+  *) mcp_failure "a test job with a leaseToken did not pass: ${LEASE_JOB_STATE}" ;;
+esac
+
+echo "==> A vanilla world is still 0-255 in y (#248 must not widen it)"
+HIGH_WRITE="$(mcp_call 7302 server_set_block "{\"x\":${LX},\"y\":256,\"z\":${LZ},\"block\":\"minecraft:stone\"}")" \
+  || mcp_failure "a write at y 256 failed outright: ${HIGH_WRITE}"
+case "$HIGH_WRITE" in
+  *'"isError":true'*'y must be 0-255'* | *'y must be 0-255'*'"isError":true'*) ;;
+  *) mcp_failure "a write at y 256 in a vanilla world was not refused as before: ${HIGH_WRITE}" ;;
+esac
+LOW_WRITE="$(mcp_call 7303 server_set_block "{\"x\":${LX},\"y\":-1,\"z\":${LZ},\"block\":\"minecraft:stone\"}")" \
+  || mcp_failure "a write at y -1 failed outright: ${LOW_WRITE}"
+case "$LOW_WRITE" in
+  *'"isError":true'*'y must be 0-255'* | *'y must be 0-255'*'"isError":true'*) ;;
+  *) mcp_failure "a write at y -1 in a vanilla world was not refused as before: ${LOW_WRITE}" ;;
+esac
+HIGH_READ="$(mcp_call 7304 server_get_blocks "{\"x\":${LX},\"y\":300,\"z\":${LZ},\"toX\":$((LX + 1)),\"toY\":310,\"toZ\":$((LZ + 1))}")" \
+  || mcp_failure "a read above the world failed outright: ${HIGH_READ}"
+case "$HIGH_READ" in
+  *'wholly outside y 0-255'*) ;;
+  *) mcp_failure "a read wholly above a vanilla world was not refused as before: ${HIGH_READ}" ;;
+esac
+VANILLA_INFO="$(mcp_call 7305 server_world_info '{}')" || mcp_failure "server_world_info failed: ${VANILLA_INFO}"
+case "$VANILLA_INFO" in
+  *'"cubic"'* | *'"writableY"'*) mcp_failure "a vanilla world reported a height of its own: ${VANILLA_INFO}" ;;
+  *) echo "    writes at y 256 and -1 and a read above 255 are refused as before, and world info adds nothing" ;;
+esac
+
 MORE_SCRIPT='{"vars":{"x":MXV,"y":MYV,"z":MZV},"defs":{"note":[{"set":{"noted":true}}]},"steps":[{"mark":"start"},{"call":"server_run_commands","args":{"commands":["setblock ${x} ${y} ${z} minecraft:diamond_block"]},"restore":[["${x}","${y}","${z}"]]},{"repeat":5,"until":"${repeatIndex >= 2}","steps":[{"call":"server_get_block","args":{"x":"${x}","y":"${y}","z":"${z}"},"append":"reads"}]},{"check":"${len(reads) == 3}","label":"repeat stopped at its until"},{"check":"${reads[0].block == '"'"'minecraft:diamond_block'"'"'}","label":"the command wrote"},{"sleepUntil":1,"since":"start"},{"check":"${since.start >= 1}","label":"slept until a second after the mark"},{"include":"note"},{"check":"${noted}","label":"include ran"}]}'
 MORE_SCRIPT="${MORE_SCRIPT//MXV/$((LX + 5))}"; MORE_SCRIPT="${MORE_SCRIPT//MYV/$LY}"; MORE_SCRIPT="${MORE_SCRIPT//MZV/$LZ}"
 MORE_BODY="$(mcp_call 603 server_run_test "$MORE_SCRIPT")" || mcp_failure "the second script failed: ${MORE_BODY}"

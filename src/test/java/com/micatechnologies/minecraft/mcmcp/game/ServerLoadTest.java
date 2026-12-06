@@ -19,6 +19,22 @@ class ServerLoadTest {
     @AfterEach
     void startFresh() {
         ServerLoad.reset();
+        ServerLoad.clock = System::currentTimeMillis;
+    }
+
+    @Test
+    void aServerThreadThatStoppedBeforeTheWatchdogCallsItAStallIsDescribedAsNotTicking() {
+        long[] now = {100_000L};
+        ServerLoad.clock = () -> now[0];
+        ServerLoad.measured(ServerLoad.Level.PAUSED, 80.0D, 71.6D, 10_000L);
+        now[0] += 4_000L;
+        assertEquals("paused (mean tick 80.0 ms, 12.5 TPS, heap 72%)", ServerLoad.describe(),
+            "a measurement a few seconds old is the usual cadence");
+        now[0] += 3_000L;
+        assertEquals("not ticking: the server thread has not finished a tick in 7 s (before that, paused, "
+            + "mean tick 80.0 ms, 12.5 TPS, heap 72%)", ServerLoad.describe());
+        ServerLoad.measured(ServerLoad.Level.OK, 10.0D, 40.0D, 0L);
+        assertEquals("ok (mean tick 10.0 ms, 20.0 TPS, heap 40%)", ServerLoad.describe());
     }
 
     @Test

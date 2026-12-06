@@ -139,7 +139,8 @@ public final class CommonPrompts {
                 text.append("- Direct writes bypass other mods' block-place hooks and any claim or "
                     + "protection system. On a shared world, confirm you are allowed to build where "
                     + "you are building.\n");
-                text.append("- The world is 0 to 255 in Y. Writes outside that range are rejected.\n");
+                text.append("- The world is 0 to 255 in Y unless server_world_info gives another height (a Cubic "
+                    + "Chunks world is taller). Writes outside the world's range are rejected.\n");
 
                 return one(McpPrompt.userMessage(text.toString()));
             })

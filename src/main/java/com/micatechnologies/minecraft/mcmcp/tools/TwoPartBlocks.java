@@ -283,7 +283,7 @@ final class TwoPartBlocks {
                 derived = fromWrite == null || !isSecondHalf(fromWrite) || fromWrite.getBlock() != state.getBlock();
                 other = derived ? derivedSecondHalf(state) : fromWrite;
             }
-            if (!world.isBlockLoaded(otherPos) || otherPos.getY() < 0 || otherPos.getY() > 255) {
+            if (!world.isBlockLoaded(otherPos) || !WorldHeight.of(world).writable().contains(otherPos.getY())) {
                 return Outcome.FAILED;
             }
             if (world.getBlockState(pos) == state && world.getBlockState(otherPos) == other) {

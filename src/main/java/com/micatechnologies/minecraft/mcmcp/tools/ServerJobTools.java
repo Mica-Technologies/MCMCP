@@ -222,7 +222,8 @@ public final class ServerJobTools {
         // time (#131) rather than one oversized part waiting for the whole minute to clear.
         long perMinute = McmcpConfig.getWriteCellsPerMinutePerCaller();
         JobParts.Limits limits = new JobParts.Limits(Math.min(maxWrite, perMinute),
-            Math.min((long) maxWrite * 4L, perMinute), (long) volume * 32L, (long) volume * 32L, volume, 4_194_304L);
+            Math.min((long) maxWrite * 4L, perMinute), (long) volume * 32L, (long) volume * 32L, volume, 4_194_304L,
+            WorldHeight.server(Json.getInt(args, "dimension", 0)));
         Job job;
         long slotDeadline = System.currentTimeMillis() + context.getBoundedInt("waitForSlot", 0, 0, MAX_WAIT_SECONDS) * 1000L;
         while (true) {

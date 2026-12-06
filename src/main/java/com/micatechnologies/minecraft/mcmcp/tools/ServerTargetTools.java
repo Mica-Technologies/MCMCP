@@ -131,7 +131,7 @@ public final class ServerTargetTools {
             IBlockState state = (IBlockState) half[1];
             BlockPos other = TwoPartBlocks.partnerPos(state, pos);
             String there = target.get(other.getX(), other.getY(), other.getZ());
-            if (other.getY() >= 0 && other.getY() <= 255 && (there == null || there.startsWith("minecraft:air"))) {
+            if (WorldHeight.server(dimension).writable().contains(other.getY()) && (there == null || there.startsWith("minecraft:air"))) {
                 target.put(other.getX(), other.getY(), other.getZ(), TwoPartBlocks.derivedSecondHalf(state).toString());
             }
         }
@@ -288,11 +288,12 @@ public final class ServerTargetTools {
         final int z1 = context.requireInt("z");
         final int minX = Math.min(x1, context.getInt("toX", x1));
         final int maxX = Math.max(x1, context.getInt("toX", x1));
-        final int minY = Math.max(0, Math.min(y1, context.getInt("toY", y1)));
-        final int maxY = Math.min(255, Math.max(y1, context.getInt("toY", y1)));
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0)).writable();
+        final int minY = Math.max(height.min, Math.min(y1, context.getInt("toY", y1)));
+        final int maxY = Math.min(height.max, Math.max(y1, context.getInt("toY", y1)));
         final int minZ = Math.min(z1, context.getInt("toZ", z1));
         final int maxZ = Math.max(z1, context.getInt("toZ", z1));
-        long cells = (long) (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+        long cells = (long) (maxX - minX + 1) * Math.max(0, maxY - minY + 1) * (maxZ - minZ + 1);
         if (cells > MAX_CAPTURE_CELLS) {
             return ToolResult.error("That box is " + cells + " cells; a capture takes at most " + MAX_CAPTURE_CELLS
                 + ". Capture it in parts under the same name: they merge.");
@@ -395,8 +396,9 @@ public final class ServerTargetTools {
                 JsonArray c = item.getAsJsonArray();
                 try {
                     int y = c.get(1).getAsInt();
-                    if (y < 0 || y > 255) {
-                        return ToolResult.error("y must be 0-255; got " + y + ".");
+                    com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0)).writable();
+                    if (!height.contains(y)) {
+                        return ToolResult.error("y must be " + height.describe() + "; got " + y + ".");
                     }
                     cells.add(new int[] {c.get(0).getAsInt(), y, c.get(2).getAsInt()});
                 }

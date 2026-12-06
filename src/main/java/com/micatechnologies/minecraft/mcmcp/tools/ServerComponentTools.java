@@ -194,7 +194,7 @@ public final class ServerComponentTools {
                 .enumeration("axis", "The long axis flights run along. Default the longer interior.", "x", "z")
                 .enumeration("start", "The end the first flight leaves from. Default lo.", "lo", "hi")
                 .property("inset", Json.obj("type", "object"))
-                .integer("top", "Last interior air row, to cap under an existing roof.", 1, 255)
+                .integer("top", "Last interior air row, to cap under an existing roof.")
                 .property("walls", described(new String[] {"boolean", "string"}, "Build the enclosure ring and "
                     + "the bulkhead roof: true (default), false, or 'fill' to write ring cells only where the live cell "
                     + "is air or has no collision box, keeping a facade or neighbour's wall the core shares."))
@@ -248,6 +248,7 @@ public final class ServerComponentTools {
         final com.micatechnologies.minecraft.mcmcp.building.StairDesign.Plan plan;
         try {
             input = com.micatechnologies.minecraft.mcmcp.building.StairDesign.Input.fromJson(cfg);
+            input.height = WorldHeight.server(context.getInt("dimension", 0)).writable();
             plan = com.micatechnologies.minecraft.mcmcp.building.StairDesign.plan(input);
         }
         catch (com.micatechnologies.minecraft.mcmcp.building.StairDesign.DesignException e) {
@@ -862,7 +863,7 @@ public final class ServerComponentTools {
                                 pos.setPos(x, y, z);
                                 // Never read into a chunk that is not loaded: the read loads it, or
                                 // generates it, and a long thin box named tens of thousands of them.
-                                if (y < 0 || y > 255 || !world.isBlockLoaded(pos)) {
+                                if (!world.isBlockLoaded(pos)) {
                                     continue;
                                 }
                                 String id = idOf(world.getBlockState(pos));

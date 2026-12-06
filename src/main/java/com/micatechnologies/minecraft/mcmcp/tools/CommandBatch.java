@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import com.micatechnologies.minecraft.mcmcp.json.Json;
+import com.micatechnologies.minecraft.mcmcp.regions.YRange;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -27,10 +28,15 @@ public final class CommandBatch {
     /** As vanilla's world border: a position past this is not one a player can stand at. */
     static final double MAX_HORIZONTAL = 30_000_000D;
 
-    /** Lowest and highest y {@code at} accepts: a little past the world, as a player can stand. */
+    /** Lowest and highest y {@code at} accepts in a vanilla world: a little past it, as a player can stand. */
     static final double MIN_Y = -64D;
 
     static final double MAX_Y = 512D;
+
+    /** How far below a world's bottom, and above its top, an {@code at} may be. */
+    private static final double BELOW = 64D;
+
+    private static final double ABOVE = 257D;
 
     private CommandBatch() {
     }
@@ -156,6 +162,12 @@ public final class CommandBatch {
      */
     @Nullable
     public static double[] parseAt(@Nullable JsonElement element, String name) {
+        return parseAt(element, name, YRange.VANILLA);
+    }
+
+    /** As {@link #parseAt(JsonElement, String)}, its y checked against a world whose blocks are at {@code height} (#248). */
+    @Nullable
+    public static double[] parseAt(@Nullable JsonElement element, String name, YRange height) {
         if (element == null || element.isJsonNull()) {
             return null;
         }
@@ -187,8 +199,11 @@ public final class CommandBatch {
             throw new IllegalArgumentException("'" + name + "' is past the world border (x and z within "
                 + "30,000,000).");
         }
-        if (at[1] < MIN_Y || at[1] > MAX_Y) {
-            throw new IllegalArgumentException("'" + name + ".y' is " + at[1] + "; it is between -64 and 512.");
+        double lowest = height.min - BELOW;
+        double highest = height.max + ABOVE;
+        if (at[1] < lowest || at[1] > highest) {
+            throw new IllegalArgumentException("'" + name + ".y' is " + at[1] + "; it is between "
+                + (long) lowest + " and " + (long) highest + ".");
         }
         if (!Double.isNaN(at[4]) && Math.abs(at[4]) > 90D) {
             throw new IllegalArgumentException("'" + name + ".pitch' is " + at[4] + "; it is between -90 and 90.");

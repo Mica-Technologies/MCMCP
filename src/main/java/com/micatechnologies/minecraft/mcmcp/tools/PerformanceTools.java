@@ -106,6 +106,31 @@ public final class PerformanceTools {
         registerProfileTicking();
         registerProfileSections();
         registerCensus();
+        net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(new ServerTrackerTurns());
+    }
+
+    /**
+     * The server half of {@link com.micatechnologies.minecraft.mcmcp.perf.TrackerTurns} (#251): each
+     * server world's tick, which runs its tile entities and entities through Forge's tracker, is one turn.
+     */
+    public static final class ServerTrackerTurns {
+        @net.minecraftforge.fml.common.eventhandler.SubscribeEvent(
+            priority = net.minecraftforge.fml.common.eventhandler.EventPriority.HIGHEST)
+        public void onStart(net.minecraftforge.fml.common.gameevent.TickEvent.WorldTickEvent event) {
+            if (event.phase == net.minecraftforge.fml.common.gameevent.TickEvent.Phase.START
+                && event.side == net.minecraftforge.fml.relauncher.Side.SERVER) {
+                com.micatechnologies.minecraft.mcmcp.perf.TrackerTurns.begin();
+            }
+        }
+
+        @net.minecraftforge.fml.common.eventhandler.SubscribeEvent(
+            priority = net.minecraftforge.fml.common.eventhandler.EventPriority.LOWEST)
+        public void onEnd(net.minecraftforge.fml.common.gameevent.TickEvent.WorldTickEvent event) {
+            if (event.phase == net.minecraftforge.fml.common.gameevent.TickEvent.Phase.END
+                && event.side == net.minecraftforge.fml.relauncher.Side.SERVER) {
+                com.micatechnologies.minecraft.mcmcp.perf.TrackerTurns.end();
+            }
+        }
     }
 
     /** Sleeps on the calling worker in slices, so a cancelled request stops within a tenth of a second. */
@@ -856,7 +881,8 @@ public final class PerformanceTools {
                 + "Covers update() time only. Work a block does elsewhere — neighbour updates, "
                 + "scheduled and random ticks, event handlers — is not attributed here; use "
                 + "server_profile_sections or game_cpu_sample for that. Blocks for the duration. "
-                + "Uses Forge's own tracker, so it resets any '/forge track' in progress.")
+                + "Uses Forge's own tracker, so it resets any '/forge track' in progress. In "
+                + "singleplayer the client's tick waits its turn with the server's while it runs.")
             .schema(JsonSchema.object()
                 .integer("duration_seconds", "How long to measure. Default 5, which already fills "
                     + "the 99-update history kept per object.", 1, 30)
@@ -871,23 +897,46 @@ public final class PerformanceTools {
                 final int top = context.getBoundedInt("top", 15, 1, 50);
                 final Integer dimension = context.has("dimension") ? context.getInt("dimension", 0) : null;
 
-                final long ticksBefore = ServerTickRecorder.tickCount();
-                final long startedNanos = System.nanoTime();
-                context.onGameThread(new Callable<Void>() {
+                // In singleplayer the client's world calls the same tracker from its own thread, and the
+                // tracker is not thread-safe (#251): the two take turns while it is on. The turns open a
+                // few client ticks before the tracker does, so a client tick already under way when they
+                // opened has ended before anything is tracked.
+                final boolean turns = context.onGameThread(new Callable<Boolean>() {
                     @Override
-                    public Void call() {
-                        TimeTracker.TILE_ENTITY_UPDATE.reset();
-                        TimeTracker.ENTITY_UPDATE.reset();
-                        // The tracker switches itself off after this long. Longer than the window,
-                        // so that it is still recording when the window is read; the reset below is
-                        // what actually ends it.
-                        TimeTracker.TILE_ENTITY_UPDATE.enable(durationSeconds + 10);
-                        TimeTracker.ENTITY_UPDATE.enable(durationSeconds + 10);
-                        return null;
+                    public Boolean call() {
+                        MinecraftServer server = ServerThreadBridge.server();
+                        boolean integrated = server != null && !server.isDedicatedServer();
+                        if (integrated) {
+                            com.micatechnologies.minecraft.mcmcp.perf.TrackerTurns.open();
+                        }
+                        return integrated;
                     }
                 });
-
+                if (turns) {
+                    try {
+                        sleepCancellable(context, 200L);
+                    }
+                    catch (InterruptedException | RuntimeException e) {
+                        com.micatechnologies.minecraft.mcmcp.perf.TrackerTurns.close();
+                        throw e;
+                    }
+                }
+                final long ticksBefore = ServerTickRecorder.tickCount();
+                final long startedNanos = System.nanoTime();
                 try {
+                    context.onGameThread(new Callable<Void>() {
+                        @Override
+                        public Void call() {
+                            TimeTracker.TILE_ENTITY_UPDATE.reset();
+                            TimeTracker.ENTITY_UPDATE.reset();
+                            // The tracker switches itself off after this long. Longer than the window,
+                            // so that it is still recording when the window is read; the reset below is
+                            // what actually ends it.
+                            TimeTracker.TILE_ENTITY_UPDATE.enable(durationSeconds + 10);
+                            TimeTracker.ENTITY_UPDATE.enable(durationSeconds + 10);
+                            return null;
+                        }
+                    });
                     sleepCancellable(context, durationSeconds * 1000L);
                     JsonObject result = context.onGameThread(new Callable<JsonObject>() {
                         @Override
@@ -905,6 +954,8 @@ public final class PerformanceTools {
                         public void run() {
                             TimeTracker.TILE_ENTITY_UPDATE.reset();
                             TimeTracker.ENTITY_UPDATE.reset();
+                            // Only once the tracker is off: until then the client must keep taking turns.
+                            com.micatechnologies.minecraft.mcmcp.perf.TrackerTurns.close();
                         }
                     });
                 }

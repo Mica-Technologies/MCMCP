@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import com.micatechnologies.minecraft.mcmcp.json.Json;
 import com.micatechnologies.minecraft.mcmcp.regions.CommandOps;
+import com.micatechnologies.minecraft.mcmcp.regions.YRange;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -70,15 +71,23 @@ public final class JobParts {
         final long fillCells;
         final long readCells;
         final long relightCells;
+        /** The y the job's world has (#248): a box's y left out, and its clamp, come from it. */
+        final YRange height;
 
         public Limits(long writeCells, long replayCells, long listPlacements, long fillCells, long readCells,
                       long relightCells) {
+            this(writeCells, replayCells, listPlacements, fillCells, readCells, relightCells, YRange.VANILLA);
+        }
+
+        public Limits(long writeCells, long replayCells, long listPlacements, long fillCells, long readCells,
+                      long relightCells, YRange height) {
             this.writeCells = writeCells;
             this.replayCells = replayCells;
             this.listPlacements = listPlacements;
             this.fillCells = fillCells;
             this.readCells = readCells;
             this.relightCells = relightCells;
+            this.height = height;
         }
     }
 
@@ -115,9 +124,9 @@ public final class JobParts {
             case "set_blocks":
                 return splitWrite(args, limits);
             case "get_blocks":
-                return splitBox(args, limits.readCells, 0, 255);
+                return splitBox(args, limits.readCells, limits.height);
             case "relight":
-                return splitBox(args, limits.relightCells, 0, 255);
+                return splitBox(args, limits.relightCells, limits.height);
             case "find_blocks":
             case "count_blocks":
                 return splitColumns(args);
@@ -354,11 +363,15 @@ public final class JobParts {
         if (!withY.has("toY")) {
             withY.addProperty("toY", y);
         }
-        return splitBox(withY, limits.fillCells, y, y);
+        return splitBox(withY, limits.fillCells, y, y, limits.height);
     }
 
     /** Splits a box into parts of at most {@code maxCells}: by layers, then rows, then columns. */
-    private static List<Part> splitBox(JsonObject args, long maxCells, int defaultY, int defaultToY) {
+    private static List<Part> splitBox(JsonObject args, long maxCells, YRange height) {
+        return splitBox(args, maxCells, height.min, height.max, height);
+    }
+
+    private static List<Part> splitBox(JsonObject args, long maxCells, int defaultY, int defaultToY, YRange height) {
         if (!args.has("x") || !args.has("z")) {
             throw new IllegalArgumentException("A box job needs x and z, and usually y, toX, toY, toZ.");
         }
@@ -370,8 +383,8 @@ public final class JobParts {
         int y2 = Json.getInt(args, "toY", args.has("y") ? y1 : defaultToY);
         int minX = Math.min(x1, x2);
         int maxX = Math.max(x1, x2);
-        int minY = Math.max(0, Math.min(y1, y2));
-        int maxY = Math.min(255, Math.max(y1, y2));
+        int minY = Math.max(height.min, Math.min(y1, y2));
+        int maxY = Math.min(height.max, Math.max(y1, y2));
         int minZ = Math.min(z1, z2);
         int maxZ = Math.max(z1, z2);
         long sizeX = maxX - minX + 1L;

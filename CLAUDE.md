@@ -167,7 +167,7 @@ vanilla `getEntitiesWithinAABB` over it held a live server's thread until the se
 A read of the tools then found the same family in a dozen places. The rules that came out of it:
 
 - **Positions are checked once, in the dispatcher** (`mcp/CoordinateBounds`): x and z within
-  30,000,000 of 0, y within 4,096, under the names positions go by (`x`, `toZ`, ...) and inside the
+  30,000,000 of 0, y too (a Cubic Chunks world is that tall, #248), under the names positions go by (`x`, `toZ`, ...) and inside the
   lists that hold them (`cells`, `box`, `to`, ...). A new argument that carries positions under a new
   name goes on those lists. A step that resolves its arguments late (`server_run_test`) checks again.
 - **Never scan a box round a call's cells.** Its cost is its area, not the cells. Walk the cells'
@@ -178,6 +178,12 @@ A read of the tools then found the same family in a dozen places. The rules that
 - **`for (v = min; v <= max; v++)` never ends at `Integer.MAX_VALUE`,** and `max - min + 1` wraps.
   The dispatcher's check keeps both out of reach; do not rely on a volume limit computed in `int`.
 - **A read never touches an unloaded chunk** (`isBlockLoaded` first): the read loads or generates it.
+- **No tool takes 0-255 for granted** (#248). The world's y is `WorldHeight.of(world)` /
+  `server(dim)` / `client()`, a pure `YRange`; a write is held to its `writable()` part, the 12 bits
+  of y a packed cell key keeps. In a Cubic Chunks world `chunk.getBlockState` and
+  `getBlockStorageArray` load or miss the cube: read through `WorldHeight.section`, `forEachSection`
+  or `loadedState`, which see loaded cubes only. Every vanilla path keeps its exact behaviour and
+  messages; `YRange.VANILLA` is what the vanilla overloads pass.
 - **Every block write goes through `SkyLight.setBlockState`, and every neighbour notification through
   `SkyLight.notifyLoaded`** (#220). Vanilla's own notifying (`setBlockState` with flag 1,
   `notifyNeighborsOfStateChange`) reads each of the six neighbours, which loads or generates the

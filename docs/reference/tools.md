@@ -21,6 +21,18 @@ entity's `nbt`) stays whole in its cell. Shorter lists stay lists. In a
 [`server_run_test`](#server_run_test) script a table reads exactly as the list it stands for:
 `r.tileEntities[*].nbt`, `len(r.entities)` and `where` all work on either shape.
 
+**World height.** Where this page says 0-255, it means the world's own height: a vanilla world's is
+0 to 255, and a [Cubic Chunks](https://github.com/OpenCubicChunks/CubicChunks) world's runs from its
+own bottom to its own top, far past both. A `y` left out defaults to the world's bottom or top, and
+is clamped to and refused against the world's range, with the range in the message.
+[`server_world_info`](#server_world_info) gives `y` (and `cubic`) for each dimension whose height is
+not 0-255. In a cubic world:
+
+- Reads see **loaded cubes only**: a read never loads or generates one, as one never loads a chunk.
+  A count, find, survey or column read that met a cube nobody holds says so (`cubic`, `worldY`).
+- Writes reach y -2,048 to 2,047 (`writableY`), the y an undo point and a build target can hold.
+- Light is left to Cubic Chunks' own engine: `server_relight` relights block light only.
+
 !!! tip "Try them live"
 
     The [API explorer](../api-explorer.md) lists the tools your own instance actually exposes,
@@ -1575,7 +1587,7 @@ counts.
 
 #### `server_run_test`
 
-:material-alert: Destructive · `steps` required · optional `finally`, `vars`, `defs`, `hold`, `dimension`, `maxSeconds`, `stopOnFail`, `return`
+:material-alert: Destructive · `steps` required · optional `finally`, `vars`, `defs`, `hold`, `dimension`, `maxSeconds`, `stopOnFail`, `return`, `leaseToken`
 
 A building test in one call: a script of ordinary tool calls with waits, loops, checks and report
 rows, after which the world is put back. It exists because acceptance tests (ride every lift to
@@ -1643,6 +1655,11 @@ nobody.
 misspelt argument in step nine leaves steps one to eight unapplied. A step cannot call
 `server_run_test`, the job tools, `server_stop` or `server_estop`. Through the companion, each step
 needs its own tool's class.
+
+**Under a player lease.** A script's steps run as their own callers, so a player you have leased
+([`server_player_lease`](#server_player_lease)) refuses them. Give the script your `leaseToken`:
+every step whose tool takes one, and `holdItem`, acts under it, unless the step names its own. A step
+whose tool takes no `leaseToken` is called as it would be without one.
 
 **The verdict.** `passed`, `checksPassed`, `checksFailed`, the first 20 `failures` by label,
 `stopped` with the reason when it stopped early, `calls`, `seconds`, the `table` of rows as `columns`
@@ -2041,6 +2058,12 @@ changes — and it resets any `/forge track` in progress. Means are taken over t
 actually happened; Forge's own average divides by a fixed 99 and under-reports anything that ticked
 for less than five seconds.
 
+**In singleplayer** the tracker is shared: it is one object in Forge, and the client's world calls it
+from the client thread while the integrated server calls it from its own. It is not thread-safe, and
+the two at once crashed the client ("Ticking block entity", an NPE in `TimeTracker.trackEnd`). While
+the window is open, the server's world ticks and the client's tick take turns, so only one is ever
+inside it. The client runs a little slower for those seconds; a dedicated server is not affected.
+
 !!! note "What it cannot see"
 
     Only `update()` is timed. Work a block does anywhere else — neighbour updates, scheduled and
@@ -2356,7 +2379,7 @@ runs the copied rooftop unit, not the original's. `nbt.moved` counts them by key
 that points *outside* the box is left as it was and counted under `nbt.outside`: the copy still
 refers to the original's. An outside position is counted by its key, `"lp[3]: 15"` for an int array or
 a list of three ints named `lp`, so a copied fire-alarm station still linked to another building's
-panel shows in a dry run. A position whose y is outside 0-255 is not one (a mod's "not linked"
+panel shows in a dry run. A position whose y is outside the world (0-255 in vanilla) is not one (a mod's "not linked"
 sentinel such as `[0, -500, 0]`): it is neither moved nor counted.
 
 **What is not turned, and how the reply says so.**
@@ -3014,8 +3037,9 @@ Chunks outside the view distance are listed in `unloadedChunks` and skipped, nev
 in a heightmap their columns are `null`. One read covers up to `limits.maxBlockVolume` × 8 blocks:
 a client read of chunks already in memory is cheap, and the size of the answer is bounded by the mode
 rather than the volume. `heightmap`, `surface` and `underside` are the exception: they stop at the
-first match in each column, so they are limited to 128 × 128 columns instead and can cover the whole
-0–255 range. A region too large for its mode is refused with a JSON body, `error`, `requested`,
+first match in each column, so they are limited to 128 × 128 columns instead and can cover the
+world's whole height. With no match in a column the height is -1, or in a world that goes below 0,
+one under its bottom (the reply's `layout` says which). A region too large for its mode is refused with a JSON body, `error`, `requested`,
 `limit` and `unit`, so a script splitting a large survey can tell the refusal from an answer.
 
 `find` is for locating something rare in an area far larger than one read: a block type along a
@@ -4506,6 +4530,10 @@ Saved worlds, newest first, with game mode, cheats and last-played. `folderName`
 
 :material-alert: Destructive · Requires `permissions.allowPlayerControl` · `name` required · optional
 `worldType`, `gameMode`, `seed`, `generateStructures`, `allowCheats`, `hardcore`
+
+`worldType` is `default`, `flat`, `largeBiomes`, `amplified`, `void`, or any world type a mod
+registers, by its name (Cubic Chunks' `VanillaCubic`). An unknown one is refused with the list this
+game has.
 
 The folder name is made from `name` the way the game's own screen makes it: characters a file name cannot hold are replaced, and it is cut to 64.
 

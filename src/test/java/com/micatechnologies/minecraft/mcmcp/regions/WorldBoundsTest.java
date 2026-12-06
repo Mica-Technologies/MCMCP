@@ -27,6 +27,26 @@ class WorldBoundsTest {
     }
 
     @Test
+    void aVanillaWorldStillRefusesYOutside0To255WithTheSameMessage() {
+        // #248 widened the y a taller world takes; a vanilla world's refusal must not change.
+        assertEquals("Cell 1 is at y=256; y must be 0-255.", WorldBounds.refusal("Cell 1", 0, 256, 0));
+        assertEquals("Cell 1 is at y=-1; y must be 0-255.", WorldBounds.refusal("Cell 1", 0, -1, 0));
+        assertEquals(WorldBounds.refusal("Cell 1", 0, 256, 0), WorldBounds.refusal("Cell 1", 0, 256, 0, YRange.VANILLA));
+    }
+
+    @Test
+    void aTallerWorldTakesItsOwnYAndStillRefusesPastIt() {
+        YRange tall = new YRange(-2048, 2047);
+        assertNull(WorldBounds.refusal("Cell 1", 0, 256, 0, tall));
+        assertNull(WorldBounds.refusal("Cell 1", 0, -700, 0, tall));
+        String refusal = WorldBounds.refusal("Cell 1", 0, 2048, 0, tall);
+        assertNotNull(refusal);
+        assertTrue(refusal.contains("-2048 to 2047"), refusal);
+        // The horizontal check is the same in every world.
+        assertNotNull(WorldBounds.refusal("Cell 1", WorldBounds.MAX_HORIZONTAL + 1L, 64, 0, tall));
+    }
+
+    @Test
     void theSentinelsOfABoxNobodySetAreRefused() {
         // What a box drawn round no cells at all holds: the #219 box.
         assertNotNull(WorldBounds.horizontalRefusal("The box", Integer.MAX_VALUE, Integer.MAX_VALUE));

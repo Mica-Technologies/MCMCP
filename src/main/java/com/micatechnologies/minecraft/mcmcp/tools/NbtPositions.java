@@ -52,6 +52,13 @@ final class NbtPositions {
     /** What a rewrite did, by key: for the caller's reply. */
     static final class Report {
 
+        /**
+         * The y of the world being copied in (#248): a y outside it is a "not linked" sentinel, not a
+         * position. Vanilla's unless the copy says otherwise.
+         */
+        com.micatechnologies.minecraft.mcmcp.regions.YRange height =
+            com.micatechnologies.minecraft.mcmcp.regions.YRange.VANILLA;
+
         /** Positions inside the box that were moved, by key shape ({@code linkX/Y/Z}, {@code lU[3]}). */
         final Map<String, Integer> moved = new TreeMap<>();
         /** Positions found by name that lie outside the box and were left pointing where they did. */
@@ -142,7 +149,7 @@ final class NbtPositions {
             long x = ((NBTPrimitive) tag.getTag(key)).getLong();
             long z = ((NBTPrimitive) tag.getTag(keyZ)).getLong();
             long y = hasY ? ((NBTPrimitive) tag.getTag(keyY)).getLong() : box.minY;
-            if (hasY && !inWorld(y)) {
+            if (hasY && !report.height.contains(y)) {
                 // A "not linked" sentinel such as y -500 (#231): no block is there to point at.
                 continue;
             }
@@ -221,7 +228,7 @@ final class NbtPositions {
      * @return whether it was moved
      */
     static boolean triple(int[] values, QuarterTurns.Box box, Report report, String label) {
-        if (values.length != 3 || !inWorld(values[1])) {
+        if (values.length != 3 || !report.height.contains(values[1])) {
             return false;
         }
         if (!box.contains(values[0], values[1], values[2])) {
@@ -239,10 +246,6 @@ final class NbtPositions {
     /** As far out as a block can be, as vanilla's world border. */
     private static final long MAX_HORIZONTAL = 30_000_000L;
 
-    /** Whether a y is one a block can be at. */
-    private static boolean inWorld(long y) {
-        return y >= 0 && y <= 255;
-    }
 
     /** The packed position moved, or null when {@code value} does not unpack to a cell of the box. */
     private static Long packed(long value, QuarterTurns.Box box) {

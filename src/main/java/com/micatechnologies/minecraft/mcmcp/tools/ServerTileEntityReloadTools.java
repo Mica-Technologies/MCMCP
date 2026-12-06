@@ -84,11 +84,12 @@ public final class ServerTileEntityReloadTools {
         int z1 = context.requireInt("z");
         final int minX = Math.min(x1, context.getInt("toX", x1));
         final int maxX = Math.max(x1, context.getInt("toX", x1));
-        final int minY = Math.max(0, Math.min(y1, context.getInt("toY", y1)));
-        final int maxY = Math.min(255, Math.max(y1, context.getInt("toY", y1)));
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0));
+        final int minY = Math.max(height.min, Math.min(y1, context.getInt("toY", y1)));
+        final int maxY = Math.min(height.max, Math.max(y1, context.getInt("toY", y1)));
         final int minZ = Math.min(z1, context.getInt("toZ", z1));
         final int maxZ = Math.max(z1, context.getInt("toZ", z1));
-        long cells = (long) (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+        long cells = (long) (maxX - minX + 1) * Math.max(0, maxY - minY + 1) * (maxZ - minZ + 1);
         if (cells > MAX_CELLS) {
             return ToolResult.error("That box is " + cells + " cells; at most " + MAX_CELLS + ".");
         }

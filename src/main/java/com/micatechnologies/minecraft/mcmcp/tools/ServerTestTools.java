@@ -144,6 +144,8 @@ public final class ServerTestTools {
                 .array("return", "Variables to hand back in the result's 'values', as saved: several reads "
                     + "in one call, e.g. steps that each call and save, then return them all.",
                     Json.obj("type", "string"))
+                .string(ServerPlayerLeaseTools.LEASE_TOKEN, ServerPlayerLeaseTools.LEASE_TOKEN_DESCRIPTION
+                    + " Every step that takes one, and holdItem, acts under it unless the step names its own.")
                 .required("steps")
                 .build())
             .serverOnly()
@@ -717,6 +719,30 @@ public final class ServerTestTools {
         return resolved.getAsJsonObject();
     }
 
+    /**
+     * A step's arguments with the script's lease token added (#249), when the script was given one, the
+     * step's tool takes one and the step does not name its own. A script run inside a pipeline's player
+     * block is another connection of the lease's holder, so without it every leased step was refused by
+     * the very lease the pipeline held for it.
+     */
+    private static JsonObject withLeaseToken(Run run, JsonObject args, McpTool tool) {
+        String token = ServerPlayerLeaseTools.leaseToken(run.context);
+        if (token == null || args.has(ServerPlayerLeaseTools.LEASE_TOKEN) || !takesLeaseToken(tool)) {
+            return args;
+        }
+        JsonObject copy = new JsonObject();
+        for (Map.Entry<String, JsonElement> entry : args.entrySet()) {
+            copy.add(entry.getKey(), entry.getValue());
+        }
+        copy.addProperty(ServerPlayerLeaseTools.LEASE_TOKEN, token);
+        return copy;
+    }
+
+    private static boolean takesLeaseToken(McpTool tool) {
+        JsonObject properties = Json.getObject(tool.getInputSchema(), "properties");
+        return properties != null && properties.has(ServerPlayerLeaseTools.LEASE_TOKEN);
+    }
+
     /** One tool call as its own call: the tool's own handler, checks and limits. */
     private static JsonElement call(Run run, String name, JsonObject args, boolean restore, boolean optional) {
         McpTool tool = McpRegistry.tool(name, McmcpSide.SERVER);
@@ -726,7 +752,7 @@ public final class ServerTestTools {
         if (outside != null) {
             throw new IllegalArgumentException(name + ": " + outside);
         }
-        ToolContext part = nested(run.context, args, tool);
+        ToolContext part = nested(run.context, withLeaseToken(run, args, tool), tool);
         part.setUndoRequired(restore);
         run.calls++;
         run.context.reportProgress(run.progress += 1.0D, -1.0D, "Step " + (int) run.progress + ": " + name);
@@ -850,6 +876,13 @@ public final class ServerTestTools {
         final int count = Math.max(1, Math.min(64, Json.getInt(spec, "count", 1)));
         final int meta = Math.max(0, Json.getInt(spec, "meta", 0));
         final String nbt = Json.getString(spec, "nbt", null);
+        // A leased player's hotbar is its holder's (#144): the script goes ahead as the holder, or with
+        // the holder's token (#249), and otherwise stops rather than swap an item under them.
+        String busy = com.micatechnologies.minecraft.mcmcp.mcp.PlayerLeases.get().refusalFor(playerName,
+            run.context.callerKey(), ServerPlayerLeaseTools.leaseToken(run.context), System.currentTimeMillis());
+        if (busy != null) {
+            throw new Stop("holdItem: " + busy);
+        }
         final String key = (playerName + "/" + slot).toLowerCase(java.util.Locale.ROOT);
         final boolean alreadyHeld = run.heldSlots.containsKey(key);
         // The slot's own item, as SNBT: no Minecraft object leaves the game thread.

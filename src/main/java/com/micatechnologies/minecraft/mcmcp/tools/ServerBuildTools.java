@@ -87,7 +87,7 @@ public final class ServerBuildTools {
                 + "the index array.")
             .schema(JsonSchema.object()
                 .integer("x", "X coordinate of one corner of the region.")
-                .integer("y", "Y coordinate of one corner, 0-255.")
+                .integer("y", "Y coordinate of one corner.")
                 .integer("z", "Z coordinate of one corner.")
                 .integer("toX", "X coordinate of the opposite corner. Defaults to x.")
                 .integer("toY", "Y coordinate of the opposite corner. Defaults to y.")
@@ -157,11 +157,12 @@ public final class ServerBuildTools {
                 final int dimension = context.getInt("dimension", 0);
                 final String format = context.getString("format", "palette");
 
+                final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension);
                 final int minX = Math.min(x1, x2);
-                final int minY = Math.max(0, Math.min(y1, y2));
+                final int minY = Math.max(height.min, Math.min(y1, y2));
                 final int minZ = Math.min(z1, z2);
                 final int maxX = Math.max(x1, x2);
-                final int maxY = Math.min(255, Math.max(y1, y2));
+                final int maxY = Math.min(height.max, Math.max(y1, y2));
                 final int maxZ = Math.max(z1, z2);
 
                 final int sizeX = maxX - minX + 1;
@@ -169,11 +170,12 @@ public final class ServerBuildTools {
                 final int sizeZ = maxZ - minZ + 1;
                 final long volume = (long) sizeX * sizeY * sizeZ;
 
-                // Before the volume is compared or a chunk set built (#219): with both y above 255 or
-                // both below 0 the clamped height is zero or less, the volume passes every limit, and
+                // Before the volume is compared or a chunk set built (#219): with both y above the world or
+                // both below it the clamped height is zero or less, the volume passes every limit, and
                 // the chunks of the whole footprint would be held to read no cell at all.
                 if (maxY < minY) {
-                    return ToolResult.error("That region is wholly outside y 0-255, so there is nothing to read.");
+                    return ToolResult.error("That region is wholly outside y " + height.describe()
+                        + ", so there is nothing to read.");
                 }
                 if (volume > McmcpConfig.getMaxBlockVolume()) {
                     return ToolResult.error("That region is " + volume + " blocks, over the limit of "
@@ -508,7 +510,7 @@ public final class ServerBuildTools {
                 .property("nbt", nbtSchema("Fill mode: tile-entity data merged into every block "
                     + "filled."))
                 .integer("x", "Fill mode: X of one corner.")
-                .integer("y", "Fill mode: Y of one corner, 0-255.")
+                .integer("y", "Fill mode: Y of one corner.")
                 .integer("z", "Fill mode: Z of one corner.")
                 .integer("toX", "Fill mode: X of the opposite corner. Defaults to x.")
                 .integer("toY", "Fill mode: Y of the opposite corner. Defaults to y.")
@@ -516,7 +518,7 @@ public final class ServerBuildTools {
                 .array("blocks", "List mode: the placements to apply, in order.",
                     JsonSchema.object()
                         .integer("x", "Block X coordinate.")
-                        .integer("y", "Block Y coordinate, 0-255.")
+                        .integer("y", "Block Y coordinate.")
                         .integer("z", "Block Z coordinate.")
                         .string("block", "Namespaced block id. Omit it, with nbt, to keep the block and "
                             + "metadata already there and only merge the nbt.")
@@ -546,6 +548,7 @@ public final class ServerBuildTools {
                 }
 
                 final int dimension = context.getInt("dimension", 0);
+                final com.micatechnologies.minecraft.mcmcp.regions.YRange listHeight = WorldHeight.server(dimension).writable();
                 final String replaceOnlyId = context.getString("replaceOnly", null);
                 final int flags = context.getBoolean("neighbourUpdates", true) ? 3 : 2 | 16;
                 final boolean keepDrops = "keep".equals(context.getString("drops", "discard"));
@@ -607,8 +610,8 @@ public final class ServerBuildTools {
                                 + placement.pos.getY() + ", z=" + placement.pos.getZ() + " has 'upper', but "
                                 + placement.blockId + " is not a two-part block (door, tall plant or bed).");
                         }
-                        if (placement.pos.getY() < 0 || placement.pos.getY() > 255) {
-                            return ToolResult.error("y must be between 0 and 255; got "
+                        if (!listHeight.contains(placement.pos.getY())) {
+                            return ToolResult.error("y must be " + listHeight.describe() + "; got "
                                 + placement.pos.getY() + " at x=" + placement.pos.getX()
                                 + ", z=" + placement.pos.getZ() + ".");
                         }
@@ -751,18 +754,20 @@ public final class ServerBuildTools {
                 if (outside != null) {
                     return ToolResult.error(outside);
                 }
+                final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0)).writable();
                 final int minX = Math.min(x1, context.getInt("toX", x1));
-                final int minY = Math.max(0, Math.min(y1, context.getInt("toY", y1)));
+                final int minY = Math.max(height.min, Math.min(y1, context.getInt("toY", y1)));
                 final int minZ = Math.min(z1, context.getInt("toZ", z1));
                 final int maxX = Math.max(x1, context.getInt("toX", x1));
-                final int maxY = Math.min(255, Math.max(y1, context.getInt("toY", y1)));
+                final int maxY = Math.min(height.max, Math.max(y1, context.getInt("toY", y1)));
                 final int maxZ = Math.max(z1, context.getInt("toZ", z1));
 
                 final int sizeX = maxX - minX + 1;
                 final int sizeZ = maxZ - minZ + 1;
-                final long volume = (long) sizeX * (maxY - minY + 1) * sizeZ;
+                final long volume = (long) sizeX * ((long) maxY - minY + 1L) * sizeZ;
                 if (maxY < minY) {
-                    return ToolResult.error("That region is wholly outside y 0-255, so there is nothing to fill.");
+                    return ToolResult.error("That region is wholly outside y " + height.describe()
+                        + ", so there is nothing to fill.");
                 }
                 if (volume > callLimit) {
                     return ToolResult.error("That region is " + volume + " blocks, over the limit of "

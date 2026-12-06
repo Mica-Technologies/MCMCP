@@ -91,7 +91,7 @@ public final class ServerWireTools {
                 .integer("y", "Y of one corner. Default 0.")
                 .integer("z", "Z of one corner. Required unless whole.")
                 .integer("toX", "X of the opposite corner. Default x.")
-                .integer("toY", "Y of the opposite corner. Default 255.")
+                .integer("toY", "Y of the opposite corner. Default the world's top (255).")
                 .integer("toZ", "Z of the opposite corner. Default z.")
                 .integer("dimension", "Dimension id. Default 0.")
                 .bool("whole", "Read the whole dimension; the box is ignored.")
@@ -119,9 +119,10 @@ public final class ServerWireTools {
             }
             final int x1 = context.requireInt("x");
             final int z1 = context.requireInt("z");
-            final int y1 = context.getInt("y", 0);
+            final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0));
+            final int y1 = context.getInt("y", height.min);
             final int x2 = context.getInt("toX", x1);
-            final int y2 = context.getInt("toY", 255);
+            final int y2 = context.getInt("toY", height.max);
             final int z2 = context.getInt("toZ", z1);
             box = new int[] {Math.min(x1, x2), Math.min(y1, y2), Math.min(z1, z2), Math.max(x1, x2),
                 Math.max(y1, y2), Math.max(z1, z2)};

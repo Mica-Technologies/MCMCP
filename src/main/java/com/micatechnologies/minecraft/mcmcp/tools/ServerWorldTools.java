@@ -89,7 +89,7 @@ public final class ServerWorldTools {
                 + "when the block is not a full cube.")
             .schema(ServerChunkTools.loadArgument(JsonSchema.object()
                 .integer("x", "Block X coordinate.")
-                .integer("y", "Block Y coordinate, 0-255.")
+                .integer("y", "Block Y coordinate.")
                 .integer("z", "Block Z coordinate.")
                 .integer("dimension", "Dimension id: 0 overworld, -1 nether, 1 end. Defaults to 0."))
                 .bool("nbt", "Also return 'blockEntity':the tile entity's full saved NBT, or "
@@ -185,10 +185,10 @@ public final class ServerWorldTools {
                 .array("blocks", "Several blocks to search for at once: ids, namespaces ending in ':', or "
                     + "patterns with '*' anywhere ('*car_panel*').", Json.obj("type", "string"))
                 .integer("x", "Centre X, or in box mode one corner's X.")
-                .integer("y", "Centre Y, or in box mode one corner's Y (default 0).")
+                .integer("y", "Centre Y, or in box mode one corner's Y (default the world's bottom, 0).")
                 .integer("z", "Centre Z, or in box mode one corner's Z.")
                 .integer("toX", "Box mode: the opposite corner's X.")
-                .integer("toY", "Box mode: the opposite corner's Y. Defaults to 255, or y if y is given.")
+                .integer("toY", "Box mode: the opposite corner's Y. Defaults to the world's top (255), or y if y is given.")
                 .integer("toZ", "Box mode: the opposite corner's Z.")
                 .integer("radius", "Cube mode: search radius in blocks. Cost grows with the cube of this value.",
                     1, 128)
@@ -411,6 +411,15 @@ public final class ServerWorldTools {
                             dimension.addProperty("loadedChunks",
                                 world.getChunkProvider().getLoadedChunkCount());
                             dimension.addProperty("entities", world.loadedEntityList.size());
+                            // Only where it is not vanilla's 0-255 (#248), which every tool otherwise assumes.
+                            com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.of(world);
+                            if (!height.isVanilla()) {
+                                dimension.addProperty("y", height.describe());
+                                dimension.addProperty("cubic", WorldHeight.isCubic(world));
+                                if (!height.writable().equals(height)) {
+                                    dimension.addProperty("writableY", height.writable().describe());
+                                }
+                            }
                             WorldIdle.describe(world, dimension);
                             dimension.add("spawnPoint", GameJson.blockPos(world.getSpawnPoint()));
                             dimensions.add(dimension);
@@ -450,7 +459,7 @@ public final class ServerWorldTools {
             .schema(JsonSchema.object()
                 .string("block", "Namespaced block id, e.g. 'minecraft:stone'.")
                 .integer("x", "Block X coordinate.")
-                .integer("y", "Block Y coordinate, 0-255.")
+                .integer("y", "Block Y coordinate.")
                 .integer("z", "Block Z coordinate.")
                 .integer("metadata", "Block metadata / state value. Defaults to 0.", 0, 15)
                 .property("nbt", ServerBuildTools.nbtSchema("Tile-entity data merged into the block "
@@ -482,8 +491,9 @@ public final class ServerWorldTools {
                 final int metadata = context.getBoundedInt("metadata", 0, 0, 15);
                 final int dimension = context.getInt("dimension", 0);
 
-                if (y < 0 || y > 255) {
-                    return ToolResult.error("y must be between 0 and 255; got " + y + ".");
+                com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension).writable();
+                if (!height.contains(y)) {
+                    return ToolResult.error("y must be " + height.describe() + "; got " + y + ".");
                 }
                 final net.minecraft.nbt.NBTTagCompound nbt;
                 try {

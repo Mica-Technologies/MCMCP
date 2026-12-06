@@ -171,8 +171,8 @@ public final class ClientWorldTools {
                 + "client_gui_state or use client_wait until a world is loaded before acting.")
             .schema(JsonSchema.object()
                 .string("name", "Display name for the world. Also the basis of the folder name.")
-                .enumeration("worldType", "Terrain generator. Defaults to 'default'.",
-                    "default", "flat", "largeBiomes", "amplified", "void")
+                .string("worldType", "Terrain generator: default, flat, largeBiomes, amplified, void, or "
+                    + "any world type a mod registers (VanillaCubic). Defaults to 'default'.")
                 .enumeration("gameMode", "Starting game mode. Defaults to 'creative'.",
                     "survival", "creative", "adventure", "spectator")
                 .string("seed", "World seed. A number is used directly; any other text is hashed, the "
@@ -205,7 +205,8 @@ public final class ClientWorldTools {
 
                 final WorldType worldType = parseWorldType(worldTypeName);
                 if (worldType == null) {
-                    return ToolResult.error("Unknown worldType '" + worldTypeName + "'.");
+                    return ToolResult.error("Unknown worldType '" + worldTypeName + "'. This game has: "
+                        + worldTypeNames() + ", void.");
                 }
                 final GameType gameType = parseGameType(gameModeName);
                 if (gameType == null) {
@@ -322,6 +323,17 @@ public final class ClientWorldTools {
             return WorldType.LARGE_BIOMES;
         }
         return null;
+    }
+
+    /** The world types this game can create, mods' included, by the names worldType takes. */
+    private static String worldTypeNames() {
+        StringBuilder names = new StringBuilder();
+        for (WorldType type : WorldType.WORLD_TYPES) {
+            if (type != null && type.canBeCreated()) {
+                names.append(names.length() == 0 ? "" : ", ").append(type.getName());
+            }
+        }
+        return names.toString();
     }
 
     private static GameType parseGameType(String name) {

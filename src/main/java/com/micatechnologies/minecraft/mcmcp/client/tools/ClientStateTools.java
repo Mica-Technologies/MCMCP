@@ -260,7 +260,7 @@ public final class ClientStateTools {
                 + "full cube.")
             .schema(JsonSchema.object()
                 .integer("x", "Block X coordinate.")
-                .integer("y", "Block Y coordinate, 0-255.")
+                .integer("y", "Block Y coordinate.")
                 .integer("z", "Block Z coordinate.")
                 .bool("relative", "Treat x, y and z as offsets from the player's block position "
                     + "instead of absolute coordinates.")

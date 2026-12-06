@@ -41,6 +41,16 @@ class CoordinateBoundsTest {
     }
 
     @Test
+    void aCubicWorldsYFarAboveAndBelowVanillaIsLetThroughToTheTool() {
+        // #248: the world's own height decides, not this check.
+        assertNull(refusal("{\"x\":0,\"y\":-200,\"z\":0,\"toY\":1000}"));
+        assertNull(refusal("{\"x\":0,\"y\":29999999,\"z\":0}"));
+        assertNull(refusal("{\"box\":[0,-30000000,0,15,30000000,15]}"));
+        assertNotNull(refusal("{\"x\":0,\"y\":30000001,\"z\":0}"));
+        assertNotNull(refusal("{\"box\":[0,-30000001,0,15,0,15]}"));
+    }
+
+    @Test
     void positionsInsideListsAndNestedObjectsAreChecked() {
         assertTrue(refusal("{\"to\":[2147483647,64,0]}").startsWith("'to[0]'"));
         assertTrue(refusal("{\"box\":[2147483647,64,5000000,2147483647,65,5000000]}").startsWith("'box[0]'"));

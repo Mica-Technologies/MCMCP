@@ -14,6 +14,7 @@ import com.micatechnologies.minecraft.mcmcp.mcp.ToolContext;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolResult;
 import com.micatechnologies.minecraft.mcmcp.regions.NbtProjection;
 import com.micatechnologies.minecraft.mcmcp.regions.NearQuery;
+import com.micatechnologies.minecraft.mcmcp.regions.YRange;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -74,7 +75,10 @@ public final class ServerAreaTools {
         registerRelight();
     }
 
-    /** A box from the usual x, y, z, toX, toY, toZ arguments, y clamped to the world. */
+    /**
+     * A box from the usual x, y, z, toX, toY, toZ arguments, y clamped to the world's height (#248):
+     * a y left out is the world's bottom, a toY left out its top (0 and 255 in vanilla).
+     */
     private static final class Box {
         final int minX;
         final int minY;
@@ -82,22 +86,24 @@ public final class ServerAreaTools {
         final int maxX;
         final int maxY;
         final int maxZ;
+        final YRange height;
 
-        Box(ToolContext context, int defaultMinY, int defaultMaxY) {
+        Box(ToolContext context) {
+            height = WorldHeight.server(context.getInt("dimension", 0));
             int x = context.requireInt("x");
             int z = context.requireInt("z");
-            int y = context.getInt("y", defaultMinY);
-            int toY = context.getInt("toY", context.has("y") ? y : defaultMaxY);
+            int y = context.getInt("y", height.min);
+            int toY = context.getInt("toY", context.has("y") ? y : height.max);
             minX = Math.min(x, context.getInt("toX", x));
             maxX = Math.max(x, context.getInt("toX", x));
             minZ = Math.min(z, context.getInt("toZ", z));
             maxZ = Math.max(z, context.getInt("toZ", z));
-            minY = Math.max(0, Math.min(y, toY));
-            maxY = Math.min(255, Math.max(y, toY));
+            minY = height.clamp(Math.min(y, toY));
+            maxY = height.clamp(Math.max(y, toY));
         }
 
         long cells() {
-            return (long) (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+            return ((long) maxX - minX + 1L) * Math.max(0L, (long) maxY - minY + 1L) * ((long) maxZ - minZ + 1L);
         }
 
         Set<Long> chunks() {
@@ -143,10 +149,10 @@ public final class ServerAreaTools {
     private static JsonSchema boxSchema(JsonSchema schema) {
         return schema
             .integer("x", "X of one corner.")
-            .integer("y", "Y of one corner. Defaults to 0.")
+            .integer("y", "Y of one corner. Defaults to the world's bottom (0).")
             .integer("z", "Z of one corner.")
             .integer("toX", "X of the opposite corner. Defaults to x.")
-            .integer("toY", "Y of the opposite corner. Defaults to 255, or y if y is given.")
+            .integer("toY", "Y of the opposite corner. Defaults to the world's top (255), or y if y is given.")
             .integer("toZ", "Z of the opposite corner. Defaults to z.")
             .integer("dimension", "Dimension id. Defaults to 0.")
             .bool("load", "Load the box's unloaded chunks for this call, and release them afterwards.");
@@ -187,7 +193,7 @@ public final class ServerAreaTools {
     }
 
     private static ToolResult count(final ToolContext context) throws Exception {
-        final Box box = new Box(context, 0, 255);
+        final Box box = new Box(context);
         ToolResult refused = sizeRefusal(context, box, "count");
         if (refused != null) {
             return refused;
@@ -225,7 +231,7 @@ public final class ServerAreaTools {
                         long key = pending.get(at++);
                         Chunk chunk = world.getChunkProvider().getLoadedChunk(ChunkKeys.x(key), ChunkKeys.z(key));
                         if (chunk != null) {
-                            countChunk(chunk, box, keys, include, exclude, includeAir, byState, extents, byY, counts,
+                            countChunk(world, chunk, box, keys, include, exclude, includeAir, byState, extents, byY, counts,
                                 sampled, samples, counted);
                         }
                     }
@@ -254,17 +260,8 @@ public final class ServerAreaTools {
                     entry.add("min", xyz(tally.min));
                     entry.add("max", xyz(tally.max));
                 }
-                if (tally.perY != null) {
-                    JsonArray layers = new JsonArray();
-                    for (int y = 0; y < tally.perY.length; y++) {
-                        if (tally.perY[y] > 0) {
-                            JsonArray layer = new JsonArray();
-                            layer.add(y);
-                            layer.add(tally.perY[y]);
-                            layers.add(layer);
-                        }
-                    }
-                    entry.add("byY", layers);
+                if (tally.perY != null || tally.perYSparse != null) {
+                    entry.add("byY", tally.layers());
                 }
                 blocks.add(entry);
             }
@@ -278,6 +275,7 @@ public final class ServerAreaTools {
             }
             json.add("blocks", blocks);
             json.add("chunks", chunksBlock);
+            cubicNote(json, box.height, "counted");
             // A bare 0 read as "none here" when it meant "not looked at" or "that filter names nothing"
             // (#208): say which.
             JsonArray unmatched = filtersMatchingNoBlock(include);
@@ -292,6 +290,17 @@ public final class ServerAreaTools {
             }
             return ToolResult.structured(json);
         });
+    }
+
+    /**
+     * In a world that is not 0-255 (#248), says what the box was clamped to and that only loaded cubes
+     * were read: a cube not loaded is neither counted nor air.
+     */
+    static void cubicNote(JsonObject json, YRange height, String verb) {
+        if (!height.isVanilla()) {
+            json.addProperty("worldY", height.describe());
+            json.addProperty("cubic", "Only loaded cubes are " + verb + "; load a cube by going near it.");
+        }
     }
 
     /**
@@ -320,16 +329,54 @@ public final class ServerAreaTools {
         long count;
         int[] min;
         int[] max;
+        /** Count per layer, from {@link #perYBase} up: an array for a box of ordinary height. */
         long[] perY;
+        int perYBase;
+        /** Count per layer for a box taller than {@link #DENSE_LAYERS}: a cubic world's whole height (#248). */
+        java.util.TreeMap<Integer, long[]> perYSparse;
 
-        Counted(boolean extents, boolean byY) {
+        /** The tallest box whose layers are counted in an array. */
+        static final int DENSE_LAYERS = 4096;
+
+        Counted(boolean extents, boolean byY, int boxMinY, int boxMaxY) {
             if (extents) {
                 min = new int[] {Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE};
                 max = new int[] {Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
             }
             if (byY) {
-                perY = new long[256];
+                long layers = (long) boxMaxY - boxMinY + 1L;
+                if (layers <= DENSE_LAYERS) {
+                    perY = new long[(int) Math.max(1L, layers)];
+                    perYBase = boxMinY;
+                }
+                else {
+                    perYSparse = new java.util.TreeMap<>();
+                }
             }
+        }
+
+        /** Each layer with any, bottom up, as [y, count]. */
+        JsonArray layers() {
+            JsonArray layers = new JsonArray();
+            if (perY != null) {
+                for (int i = 0; i < perY.length; i++) {
+                    if (perY[i] > 0) {
+                        JsonArray layer = new JsonArray();
+                        layer.add(perYBase + i);
+                        layer.add(perY[i]);
+                        layers.add(layer);
+                    }
+                }
+            }
+            else if (perYSparse != null) {
+                for (Map.Entry<Integer, long[]> entry : perYSparse.entrySet()) {
+                    JsonArray layer = new JsonArray();
+                    layer.add(entry.getKey());
+                    layer.add(entry.getValue()[0]);
+                    layers.add(layer);
+                }
+            }
+            return layers;
         }
 
         void add(int x, int y, int z) {
@@ -343,7 +390,10 @@ public final class ServerAreaTools {
                 max[2] = Math.max(max[2], z);
             }
             if (perY != null) {
-                perY[y]++;
+                perY[y - perYBase]++;
+            }
+            else if (perYSparse != null) {
+                perYSparse.computeIfAbsent(y, layer -> new long[1])[0]++;
             }
         }
     }
@@ -357,7 +407,7 @@ public final class ServerAreaTools {
     }
 
     /** Game thread: one chunk's share of the box, read straight from its sections. */
-    private static void countChunk(Chunk chunk, Box box, Map<Integer, String> keys, List<String> include,
+    private static void countChunk(WorldServer world, Chunk chunk, Box box, Map<Integer, String> keys, List<String> include,
                                    List<String> exclude, boolean includeAir, boolean byState, boolean extents,
                                    boolean byY, Map<String, Counted> counts, Map<String, JsonArray> sampled,
                                    int samples, long[] counted) {
@@ -367,19 +417,32 @@ public final class ServerAreaTools {
         int toX = Math.min(box.maxX, baseX + 15) - baseX;
         int fromZ = Math.max(box.minZ, baseZ) - baseZ;
         int toZ = Math.min(box.maxZ, baseZ + 15) - baseZ;
-        ExtendedBlockStorage[] sections = chunk.getBlockStorageArray();
-        for (int y = box.minY; y <= box.maxY; y++) {
-            ExtendedBlockStorage section = sections[y >> 4];
-            if (section == Chunk.NULL_BLOCK_STORAGE || section.isEmpty()) {
-                if (!includeAir) {
-                    // An empty section is all air: skip to the next one.
-                    y = ((y >> 4) << 4) + 15;
-                    continue;
-                }
+        // Section by section, through WorldHeight (#248): a cubic world's blocks are in its cubes, and its
+        // chunk's own sections are empty, which counted nothing anywhere in such a world.
+        WorldHeight.forEachSection(world, chunk, box.minY >> 4, box.maxY >> 4, (sectionY, section) -> {
+            if ((section == null || section.isEmpty()) && !includeAir) {
+                // An empty section is all air.
+                return;
             }
+            int fromY = Math.max(box.minY, sectionY << 4);
+            int toY = Math.min(box.maxY, (sectionY << 4) + 15);
+            for (int y = fromY; y <= toY; y++) {
+                countLayer(section, y, baseX, baseZ, fromX, toX, fromZ, toZ, keys, include, exclude, includeAir,
+                    byState, extents, byY, counts, sampled, samples, counted, box.minY, box.maxY);
+            }
+        });
+    }
+
+    /** Game thread: one y layer of one section's share of the box. */
+    private static void countLayer(@Nullable ExtendedBlockStorage section, int y, int baseX, int baseZ, int fromX,
+                                   int toX, int fromZ, int toZ, Map<Integer, String> keys, List<String> include,
+                                   List<String> exclude, boolean includeAir, boolean byState, boolean extents,
+                                   boolean byY, Map<String, Counted> counts, Map<String, JsonArray> sampled,
+                                   int samples, long[] counted, int boxMinY, int boxMaxY) {
+        {
             for (int z = fromZ; z <= toZ; z++) {
                 for (int x = fromX; x <= toX; x++) {
-                    IBlockState state = section == Chunk.NULL_BLOCK_STORAGE
+                    IBlockState state = section == null
                         ? Blocks.AIR.getDefaultState() : section.get(x, y & 15, z);
                     int stateId = Block.getStateId(state);
                     String key;
@@ -396,7 +459,7 @@ public final class ServerAreaTools {
                     counted[0]++;
                     Counted count = counts.get(key);
                     if (count == null) {
-                        count = new Counted(extents, byY);
+                        count = new Counted(extents, byY, boxMinY, boxMaxY);
                         counts.put(key, count);
                     }
                     count.add(baseX + x, y, baseZ + z);
@@ -455,7 +518,7 @@ public final class ServerAreaTools {
      */
     static ToolResult findInBox(final ToolContext context, final List<String> patterns,
                                 final List<String> nearby, final NearQuery near) throws Exception {
-        final Box box = new Box(context, 0, 255);
+        final Box box = new Box(context);
         ToolResult refused = sizeRefusal(context, box, "search");
         if (refused != null) {
             return refused;
@@ -463,7 +526,12 @@ public final class ServerAreaTools {
         final List<Long> pending = new ArrayList<>(box.chunks());
         final int dimension = context.getInt("dimension", 0);
         final int limit = context.getBoundedInt("limit", 1000, 1, MAX_FIND_LIMIT);
-        final long end = pending.size() * 256L;
+        // The cursor counts layers: chunk index times a stride, plus the layer's height above a base. In
+        // a vanilla world the base is 0 and the stride 256, as it always was; in a taller one (#248) they
+        // cover the box's own sections.
+        final int base = box.height.isVanilla() ? 0 : (box.minY >> 4) << 4;
+        final long stride = box.height.isVanilla() ? 256L : (((long) (box.maxY >> 4) - (box.minY >> 4) + 1L) << 4);
+        final long end = pending.size() * stride;
         final long start;
         try {
             start = context.has("cursor") ? Long.parseLong(context.getString("cursor", "0").trim()) : 0L;
@@ -482,13 +550,13 @@ public final class ServerAreaTools {
             near == null ? 0 : near.radius(), new ServerChunkTools.TileReader() {
             @Override
             public boolean needs(ReadTiles.Tile tile) {
-                return at[0] < end && finder.matches.size() < limit && (at[0] >> 8) <= tile.lastChunk;
+                return at[0] < end && finder.matches.size() < limit && at[0] / stride <= tile.lastChunk;
             }
 
             @Override
             public boolean read(ReadTiles.Tile tile) {
-            at[0] = Math.max(at[0], (long) tile.firstChunk << 8);
-            final long tileEnd = Math.min(end, (long) (tile.lastChunk + 1) << 8);
+            at[0] = Math.max(at[0], tile.firstChunk * stride);
+            final long tileEnd = Math.min(end, (tile.lastChunk + 1) * stride);
             while (at[0] < tileEnd && finder.matches.size() < limit) {
                 context.onGameThread(() -> {
                     WorldServer world = ServerWorldTools.requireWorld(dimension);
@@ -497,25 +565,29 @@ public final class ServerAreaTools {
                     long started = System.nanoTime();
                     while (at[0] < tileEnd && finder.matches.size() < limit
                         && System.nanoTime() - started < SLICE_NANOS) {
-                        int index = (int) (at[0] >> 8);
-                        int y = (int) (at[0] & 255);
+                        int index = (int) (at[0] / stride);
+                        int y = (int) (base + at[0] % stride);
                         if (y < box.minY) {
-                            at[0] = ((long) index << 8) + box.minY;
+                            at[0] = index * stride + (box.minY - base);
                             continue;
                         }
                         if (y > box.maxY) {
-                            at[0] = (long) (index + 1) << 8;
+                            at[0] = (index + 1) * stride;
                             continue;
                         }
                         long key = pending.get(index);
                         Chunk chunk = world.getChunkProvider().getLoadedChunk(ChunkKeys.x(key), ChunkKeys.z(key));
                         if (chunk == null) {
-                            at[0] = (long) (index + 1) << 8;
+                            at[0] = (index + 1) * stride;
                             continue;
                         }
-                        ExtendedBlockStorage section = chunk.getBlockStorageArray()[y >> 4];
-                        if (section == Chunk.NULL_BLOCK_STORAGE || section.isEmpty()) {
-                            at[0] = ((long) index << 8) + ((y | 15) + 1);
+                        ExtendedBlockStorage section = WorldHeight.section(world, chunk, y >> 4);
+                        if (section == null || section.isEmpty()) {
+                            // Straight to the next section with blocks: in a cubic world, the next loaded
+                            // cube, rather than one empty section at a time up a billion blocks.
+                            int next = WorldHeight.nextSectionWithBlocks(world, chunk, (y >> 4) + 1, box.maxY >> 4);
+                            at[0] = next == Integer.MAX_VALUE ? (index + 1) * stride
+                                : index * stride + ((long) next << 4) - base;
                             continue;
                         }
                         finder.layer(chunk, section, y);
@@ -526,7 +598,7 @@ public final class ServerAreaTools {
                 });
                 if (System.nanoTime() - lastReport[0] >= REPORT_NANOS) {
                     lastReport[0] = System.nanoTime();
-                    context.reportProgress(at[0] >> 8, pending.size(), "Searched " + (at[0] >> 8) + " of "
+                    context.reportProgress(at[0] / stride, pending.size(), "Searched " + (at[0] / stride) + " of "
                         + pending.size() + " chunks");
                 }
             }
@@ -554,6 +626,7 @@ public final class ServerAreaTools {
                 json.addProperty("note", "More matches may follow: call again with the same box and this cursor.");
             }
             json.add("chunks", chunksBlock);
+            cubicNote(json, box.height, "searched");
             return ToolResult.structured(json);
         });
     }
@@ -583,6 +656,7 @@ public final class ServerAreaTools {
         final int radius = context.getBoundedInt("radius", 16, 1, McmcpConfig.getMaxScanRadius());
         final int dimension = context.getInt("dimension", 0);
         final int limit = context.getBoundedInt("limit", 64, 1, 500);
+        final YRange height = WorldHeight.server(dimension);
 
         // Written by the game thread one task at a time, read here after each.
         final ShellWalk walk = new ShellWalk(radius);
@@ -604,7 +678,7 @@ public final class ServerAreaTools {
                         break;
                     }
                     int y = centreY + walk.dy;
-                    if (y >= 0 && y <= 255) {
+                    if (height.contains(y)) {
                         pos.setPos(centreX + walk.dx, y, centreZ + walk.dz);
                         if (world.isBlockLoaded(pos)) {
                             scanned[0]++;
@@ -848,13 +922,13 @@ public final class ServerAreaTools {
                 lastKey = key;
                 lastChunk = chunk;
             }
-            if (chunk == null) {
+            if (chunk == null || !WorldHeight.sectionLoaded(world, chunkX, y >> 4, chunkZ)) {
                 return NearQuery.UNLOADED;
             }
-            ExtendedBlockStorage section = chunk.getBlockStorageArray()[y >> 4];
+            ExtendedBlockStorage section = WorldHeight.section(world, chunk, y >> 4);
             // An empty section is all air, and so is an air cell: both match only if near.blocks names
             // air (#135), never through a namespace or "*".
-            if (section == Chunk.NULL_BLOCK_STORAGE || section.isEmpty()) {
+            if (section == null || section.isEmpty()) {
                 return nearAir ? NearQuery.MATCH : NearQuery.NO_MATCH;
             }
             IBlockState state = section.get(x & 15, y & 15, z & 15);
@@ -883,6 +957,11 @@ public final class ServerAreaTools {
                     + "load: true to settle them.");
             }
             return json;
+        }
+
+        @Override
+        public YRange height() {
+            return box.height;
         }
 
         private static String idOf(Block block) {
@@ -914,7 +993,7 @@ public final class ServerAreaTools {
     }
 
     private static ToolResult relight(final ToolContext context) throws Exception {
-        final Box box = new Box(context, 0, 255);
+        final Box box = new Box(context);
         if (box.cells() > MAX_RELIGHT_CELLS) {
             return ToolResult.error("That box is " + box.cells() + " cells; relight at most " + MAX_RELIGHT_CELLS
                 + " at once. Limit y to the height that was built, or relight in pieces.");
@@ -944,7 +1023,11 @@ public final class ServerAreaTools {
                             continue;
                         }
                         if (cursor[1] < box.minY) {
-                            relightSky(chunk, box, totals);
+                            // Cubic Chunks keeps its own heights and sky light, in its cubes (#248): the
+                            // vanilla column pass would only write the chunk's unused sections.
+                            if (!WorldHeight.isCubic(world)) {
+                                relightSky(chunk, box, totals);
+                            }
                         }
                         else {
                             relightLayer(world, chunk, box, cursor[1], totals);

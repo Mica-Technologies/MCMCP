@@ -78,10 +78,10 @@ public final class ServerCopyTools {
                 + "in a chiselled block's shape, is not turned. Needs permissions.allowWorldEdits.")
             .schema(ServerChunkTools.loadArgument(JsonSchema.object()
                 .integer("x", "X of one corner of the source box.")
-                .integer("y", "Y of one corner.", 0, 255)
+                .integer("y", "Y of one corner.")
                 .integer("z", "Z of one corner.")
                 .integer("toX", "X of the opposite corner.")
-                .integer("toY", "Y of the opposite corner.", 0, 255)
+                .integer("toY", "Y of the opposite corner.")
                 .integer("toZ", "Z of the opposite corner.")
                 .array("to", "[x, y, z]: where the copy's minimum corner goes. The reply's 'destination' is "
                     + "the box it fills; at 90 and 270 its x and z sizes are the source's swapped.",
@@ -150,9 +150,11 @@ public final class ServerCopyTools {
             context.requireInt("z"), context.requireInt("toX"), context.requireInt("toY"), context.requireInt("toZ"),
             turns, to[0], to[1], to[2]);
         final int[] destination = box.destination();
-        if (box.minY < 0 || box.maxY > 255 || destination[1] < 0 || destination[4] > 255) {
-            return ToolResult.error("y must be 0-255, for the source box and for the copy (which would reach y "
-                + destination[4] + ").");
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0)).writable();
+        if (!height.contains(box.minY) || !height.contains(box.maxY) || !height.contains(destination[1])
+            || !height.contains(destination[4])) {
+            return ToolResult.error("y must be " + height.describe() + ", for the source box and for the copy "
+                + "(which would reach y " + destination[1] + " to " + destination[4] + ").");
         }
         long cap = (long) McmcpConfig.getMaxWriteCells() * 4L;
         if (box.cells() > cap) {
@@ -179,6 +181,7 @@ public final class ServerCopyTools {
             final ServerApplyOps.StatePalette palette = new ServerApplyOps.StatePalette();
             final Map<Long, NBTTagCompound> tags = new LinkedHashMap<>();
             final Survey survey = new Survey();
+            survey.nbt.height = WorldHeight.server(context.getInt("dimension", 0));
             read(context, dimension, box, skipAir, withTileEntities, overlay, palette, tags, survey);
             if (survey.unloaded > 0) {
                 return ToolResult.error(survey.unloaded + " cell(s) of the source box are in chunks that are not "

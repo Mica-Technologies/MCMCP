@@ -78,7 +78,13 @@ public final class PhysicsLedger<B> {
      *             block resting on or flowing into a written cell sits
      */
     public PhysicsLedger(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
-        this.box = new int[] {minX - 1, Math.max(0, minY - 1), minZ - 1, maxX + 1, Math.min(255, maxY + 1), maxZ + 1};
+        this(minX, minY, minZ, maxX, maxY, maxZ, YRange.VANILLA);
+    }
+
+    /** As the vanilla one, in a world whose blocks are at {@code height} (#248). */
+    public PhysicsLedger(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, YRange height) {
+        this.box = new int[] {minX - 1, Math.max(height.min, minY - 1), minZ - 1, maxX + 1,
+            Math.min(height.max, maxY + 1), maxZ + 1};
     }
 
     /** The box held, one cell larger than the write's on every side: min x, y, z, max x, y, z, inclusive. */

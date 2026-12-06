@@ -77,8 +77,8 @@ public final class ServerPlanTools {
                 .integer("toZ", "Z of the opposite corner.")
                 .string("target", "Instead of a box: a build target or pattern whose bounds are drawn.")
                 .string("diffTarget", "A build target or pattern; columns where the world differs are painted red.")
-                .integer("y_max", "Ignore everything above this height. Default 255, or the target's top.", 0, 255)
-                .integer("y_min", "With diffTarget: ignore differences below this height. Default 0.", 0, 255)
+                .integer("y_max", "Ignore everything above this height. Default the world's top (255), or the target's top.")
+                .integer("y_min", "With diffTarget: ignore differences below this height. Default the world's bottom (0).")
                 .integer("scale", "Blocks per pixel, 1-16. Default: the smallest that fits.", 1, MAX_SCALE)
                 .integer("grid", "Blocks between grid lines; 0 for none. Default: about eight lines.", 0, 4096)
                 .stringArray("highlight", "Block patterns to paint magenta.")
@@ -101,8 +101,9 @@ public final class ServerPlanTools {
         int z1;
         int x2;
         int z2;
-        int yMaxDefault = 255;
         int dimension = context.getInt("dimension", 0);
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension);
+        int yMaxDefault = height.max;
         if (context.has("target")) {
             String name = TargetStore.normalise(context.getString("target", ""));
             BuildTarget target = store.union(name);
@@ -134,7 +135,7 @@ public final class ServerPlanTools {
             return ToolResult.error("That box is " + spanX + " x " + spanZ + " blocks; a plan covers at most "
                 + MAX_SPAN + " on a side. Nothing was drawn.");
         }
-        final int yMax = context.getBoundedInt("y_max", yMaxDefault, 0, 255);
+        final int yMax = height.clamp(context.getInt("y_max", yMaxDefault));
         final int maxDimension = context.getBoundedInt("max_dimension", DEFAULT_MAX_DIMENSION,
             ScreenshotImages.MIN_MAX_DIMENSION, ScreenshotImages.PROVIDER_CEILING);
         int fitting = Math.max(1, (Math.max(spanX, spanZ) + maxDimension - 1) / maxDimension);
@@ -160,7 +161,7 @@ public final class ServerPlanTools {
         if (diffName != null && diffTarget == null) {
             return ToolResult.error("No target '" + diffName + "' in this world. Nothing was drawn.");
         }
-        final int yMin = context.getBoundedInt("y_min", 0, 0, 255);
+        final int yMin = height.clamp(context.getInt("y_min", height.min));
         final TargetDiff.Normaliser normaliser = ServerTargetTools.normaliser(context, store);
 
         final boolean wantHeights = context.getBoolean("heights", false);

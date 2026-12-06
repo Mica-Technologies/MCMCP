@@ -60,8 +60,13 @@ public final class NearQuery {
 
     /** One cell of the world as the query sees it. */
     public interface Neighbourhood {
-        /** {@link #MATCH}, {@link #NO_MATCH} or {@link #UNLOADED} for the cell at x, y, z (y in 0..255). */
+        /** {@link #MATCH}, {@link #NO_MATCH} or {@link #UNLOADED} for the cell at x, y, z (y in {@link #height}). */
         int probe(int x, int y, int z);
+
+        /** The y the world's blocks can have (#248): a cell outside it is never probed. */
+        default YRange height() {
+            return YRange.VANILLA;
+        }
     }
 
     /** One candidate's outcome: the verdict and, for mode "with", the matching neighbours found. */
@@ -137,9 +142,10 @@ public final class NearQuery {
         int wanted = mode == Mode.WITH ? MAX_REPORTED : 1;
         List<int[]> found = new ArrayList<>(wanted);
         boolean unloaded = false;
+        YRange height = world.height();
         for (int i = 0; i < offsets.length && found.size() < wanted; i += 3) {
             int ny = y + offsets[i + 1];
-            if (ny < 0 || ny > 255) {
+            if (!height.contains(ny)) {
                 continue;
             }
             int nx = x + offsets[i];

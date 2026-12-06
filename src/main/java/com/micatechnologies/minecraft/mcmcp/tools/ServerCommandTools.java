@@ -119,7 +119,7 @@ public final class ServerCommandTools {
                 }
                 final double[] at;
                 try {
-                    at = CommandBatch.parseAt(context.getArguments().get("at"), "at");
+                    at = CommandBatch.parseAt(context.getArguments().get("at"), "at", WorldHeight.tallestServer());
                 }
                 catch (IllegalArgumentException malformed) {
                     return ToolResult.error(malformed.getMessage());

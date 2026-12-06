@@ -80,7 +80,7 @@ public final class ClientMapTools {
                 .integer("toZ", "Z of the opposite corner, for a box instead of a radius.")
                 .integer("scale", "Blocks per pixel, 1-16. Defaults to the smallest that fits "
                     + "max_dimension.", 1, MAX_SCALE)
-                .integer("y_max", "Ignore everything above this height. Default 255.", 0, 255)
+                .integer("y_max", "Ignore everything above this height. Default the world's top (255).")
                 .stringArray("highlight", "Block patterns to paint magenta, as in client_get_blocks.")
                 .integer("grid", "Blocks between grid lines, labelled with their coordinate. Default "
                     + "chosen for about eight lines; 0 for none.", 0, 4096)
@@ -107,7 +107,9 @@ public final class ClientMapTools {
                         + "Nothing was drawn.");
                 }
                 final int radius = context.getBoundedInt("radius", DEFAULT_RADIUS, 8, MAX_RADIUS);
-                final int yMax = context.getBoundedInt("y_max", 255, 0, 255);
+                final com.micatechnologies.minecraft.mcmcp.regions.YRange height =
+                    com.micatechnologies.minecraft.mcmcp.tools.WorldHeight.client();
+                final int yMax = height.clamp(context.getInt("y_max", height.max));
                 final int maxDimension = context.getBoundedInt("max_dimension", DEFAULT_MAX_DIMENSION,
                     ScreenshotImages.MIN_MAX_DIMENSION, ScreenshotImages.PROVIDER_CEILING);
                 final boolean inline = context.getBoolean("inline", true);

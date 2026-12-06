@@ -179,6 +179,7 @@ public final class ServerApplyOps {
             return ToolResult.error("'ops' takes 1 to " + MAX_OPS + " command lines; it had " + lines.size() + ".");
         }
         final int dimension = context.getInt("dimension", 0);
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension).writable();
         final boolean dryRun = context.getBoolean("dryRun", false);
         final String saveTarget = com.micatechnologies.minecraft.mcmcp.regions.TargetStore.normalise(
             context.getString("saveTarget", null));
@@ -225,8 +226,8 @@ public final class ServerApplyOps {
             IBlockState state = null;
             Block filter = null;
             NBTTagCompound nbt = null;
-            if (op.y1 < 0 || op.y2 > 255) {
-                why = "y must be 0-255.";
+            if (!height.contains(op.y1) || !height.contains(op.y2)) {
+                why = "y must be " + height.describe() + ".";
             }
             if (why == null && op.block != null) {
                 Block block = BlockIds.resolve(op.block);
@@ -346,7 +347,7 @@ public final class ServerApplyOps {
             final UndoPoints.Recorder recorder = dryRun ? null : ServerUndoTools.start(context, false);
             final int[] area = recorder == null ? null : UndoPoints.imageArea(box[0], box[2], box[3], box[5]);
             final BufferedImage beforeImage = recorder == null ? null : ServerUndoTools.drawImage(context, dimension, area);
-            final PhysicsHold hold = holdPhysics && !dryRun ? new PhysicsHold(box, (flags & 1) != 0) : null;
+            final PhysicsHold hold = holdPhysics && !dryRun ? new PhysicsHold(box, (flags & 1) != 0, height) : null;
             JsonObject physics = null;
             TwoPartBlocks.Writer pairs;
             // A cancel, a timeout or a throw between two slices leaves the earlier ones in the world;
