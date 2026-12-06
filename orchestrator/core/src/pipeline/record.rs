@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::schedule::Priority;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -218,6 +220,9 @@ pub struct Run {
     /// the run itself changes, and a resume brings it back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// Where it waits in the queue. A record written before priorities were kept is normal.
+    #[serde(default, skip_serializing_if = "Priority::is_normal")]
+    pub priority: Priority,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -292,8 +297,13 @@ impl Run {
             (_, State::Running) => self.position().map(|at| format!(" at {at}")).unwrap_or_default(),
             _ => String::new(),
         };
+        let priority = if self.state == State::Queued {
+            format!(", {} priority", self.priority.name())
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "pipeline {}{label}: {}{at}{elapsed}",
+            "pipeline {}{label}: {}{priority}{at}{elapsed}",
             self.id,
             self.state.name().to_uppercase()
         ));
@@ -402,6 +412,9 @@ impl Run {
         });
         if let Some(label) = &self.label {
             json["label"] = json!(label);
+        }
+        if self.state == State::Queued || !self.priority.is_normal() {
+            json["priority"] = json!(self.priority.name());
         }
         if let Some(stop) = &self.stop {
             json["stop"] = serde_json::to_value(stop).unwrap_or(Value::Null);
@@ -581,6 +594,7 @@ mod tests {
             version: 0,
             updated_ms: 0,
             archived: false,
+            priority: Priority::Normal,
         }
     }
 

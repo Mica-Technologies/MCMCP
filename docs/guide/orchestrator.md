@@ -505,7 +505,9 @@ second click to confirm; the tool does not offer it.
 `mcmcp_pipeline` runs a whole build recipe without the agent in the loop: writes, verify gates,
 local scripts, steps as a leased player and screenshots, over a batch of items, with one summary at
 the end. The **Pipelines** tab shows each run live, sorts the list, and archives finished runs out of
-the way. See [Pipelines](pipelines.md).
+the way. A set number run at once (4 unless you change it, in that tab or with
+`mcmcp-orchestrator pipeline config`); the rest queue by priority (`high`, `normal`, `low`). See
+[Pipelines](pipelines.md#the-queue-priority-and-how-many-run-at-once).
 
 ## Pointing at things: marks
 
@@ -663,7 +665,7 @@ Network settings are read when the link starts, so changing them needs `/mcmcp r
 
 Holding approvals (`instances.json`), trusted folders (`trusted-roots.json`), the gating policy (`policy.json`), the event log
 (`events.jsonl`), the diagnostic log (`orchestrator.log`), the cached tool catalogue, agents' task
-lists (`tasks/`), pipeline runs with their logs and copied files (`pipelines/`), screenshot thumbnails (`thumbnails/`), exported session reports (`reports/`),
+lists (`tasks/`), pipeline runs with their logs and copied files (`pipelines/`), how many pipelines run at once (`pipeline-settings.json`), screenshot thumbnails (`thumbnails/`), exported session reports (`reports/`),
 the Data tab's expiry ages (`storage.json`), and the shim's token. Approvals store a **hash** of each instance secret, never the secret — the secrets stay in
 each game's own config.
 

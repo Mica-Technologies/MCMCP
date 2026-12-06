@@ -157,6 +157,19 @@
           <button id="pipeline-archive-finished" class="ghost"
             title="Archive every done or cancelled pipeline. Nothing is deleted; Show archived brings them back.">Archive all finished</button>
         </div>
+        <!--
+          How many run at once: a person's setting, deliberately not a tool. A raise starts queued
+          pipelines at once; a lowering stops none that run.
+        -->
+        <div class="filters pipeline-slots">
+          <span id="pipeline-slots-line" title="Pipelines running now, of how many may run at once"></span>
+          <label title="The most pipelines running at once. More wait as queued: high, then normal, then low priority.">
+            At once <select id="pipeline-max-running"></select>
+          </label>
+          <label title="The most low-priority pipelines running at once, within that. A long background sweep then never takes every slot.">
+            Low at most <select id="pipeline-max-running-low"></select>
+          </label>
+        </div>
         <div id="pipeline-list" class="pipeline-list"></div>
         <p id="pipelines-none-match" class="empty" hidden>
           No pipelines match these filters. Archived ones are hidden until <em>Show archived</em> is on.

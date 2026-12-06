@@ -457,15 +457,50 @@ fn task_archive(state: State<'_, AppState>, list: String, archived: bool) -> Res
 fn pipeline_list(state: State<'_, AppState>, include_archived: Option<bool>) -> serde_json::Value {
     let now = mcmcp_orchestrator_core::events::now_millis();
     let include_archived = include_archived.unwrap_or(false);
-    let all = state.router.pipelines().all();
+    let pipelines = state.router.pipelines();
+    let all = pipelines.all();
     let archived = all.iter().filter(|run| run.archived).count();
     let runs: Vec<serde_json::Value> = all
         .iter()
         .filter(|run| include_archived || !run.archived)
         .take(300)
-        .map(|run| run.to_json(true, now))
+        .map(|run| {
+            let mut json = run.to_json(true, now);
+            if let Some(position) = pipelines.queue_position(&run.id) {
+                json["queuePosition"] = serde_json::json!(position);
+            }
+            json
+        })
         .collect();
-    serde_json::json!({ "runs": runs, "archived": archived })
+    serde_json::json!({ "runs": runs, "archived": archived, "slots": pipelines.slots() })
+}
+
+/// How many pipelines run at once, and how many of them may be low priority (`null`: no cap of
+/// its own). A person's setting, saved where `pipeline config` reads it; in force at once.
+#[tauri::command]
+fn pipeline_set_limits(
+    state: State<'_, AppState>,
+    max_running: usize,
+    max_running_low: Option<usize>,
+) -> Result<(), String> {
+    let limits = state
+        .router
+        .pipelines()
+        .set_limits(Some(max_running), Some(max_running_low), Authority::Human)
+        .map_err(|error| error.to_string())?;
+    state.events.note(
+        Actor::Human,
+        None,
+        format!(
+            "pipelines: at most {} at once{}",
+            limits.max_running,
+            limits
+                .max_running_low
+                .map(|low| format!(", {low} of them low priority"))
+                .unwrap_or_default()
+        ),
+    );
+    Ok(())
 }
 
 /// Archives a stopped pipeline, or brings one back.
@@ -507,8 +542,9 @@ async fn pipeline_control(
     rerun: Option<bool>,
     skip: Option<bool>,
     from: Option<String>,
+    priority: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    if !matches!(op.as_str(), "pause" | "resume" | "cancel") {
+    if !matches!(op.as_str(), "pause" | "resume" | "cancel" | "reprioritize") {
         return Err(format!("'{op}' is not something the panel does to a pipeline"));
     }
     let mut arguments = serde_json::Map::new();
@@ -523,6 +559,9 @@ async fn pipeline_control(
     if let Some(from) = from.filter(|from| !from.trim().is_empty()) {
         arguments.insert("from".into(), serde_json::json!(from));
     }
+    if let Some(priority) = &priority {
+        arguments.insert("priority".into(), serde_json::json!(priority));
+    }
     let result = state.router.pipelines().tool(&arguments, "a person").await;
     let text = result
         .pointer("/content/0/text")
@@ -532,9 +571,14 @@ async fn pipeline_control(
     if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
         return Err(text);
     }
-    state
-        .events
-        .note(Actor::Human, None, format!("pipeline {id}: {op}"));
+    state.events.note(
+        Actor::Human,
+        None,
+        match &priority {
+            Some(priority) if op == "reprioritize" => format!("pipeline {id}: {op} {priority}"),
+            _ => format!("pipeline {id}: {op}"),
+        },
+    );
     Ok(result
         .get("structuredContent")
         .cloned()
@@ -1618,6 +1662,7 @@ fn main() -> anyhow::Result<()> {
             pipeline_list,
             pipeline_archive,
             pipeline_archive_finished,
+            pipeline_set_limits,
             pipeline_control,
             pipeline_log,
             pipeline_open,
@@ -1937,6 +1982,9 @@ fn spawn_background(
                 if let Ok(directory) = paths::state_directory() {
                     tokio::spawn(storage::retention_loop(Arc::clone(&router), directory));
                 }
+
+                // How many pipelines run at once, as `pipeline config` may change it while this runs.
+                tokio::spawn(router.pipelines().watch_settings());
 
                 // Pipelines, at most four times a second: a job's progress moves faster than that.
                 {

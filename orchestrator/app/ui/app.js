@@ -871,12 +871,15 @@ const PIPELINE_SORTS = {
 };
 
 async function renderPipelines() {
+  // A priority list a person has open would close under them on a re-render; the next change redraws.
+  if (document.activeElement?.classList?.contains("pipeline-priority")) return;
   const showArchived = $("pipeline-show-archived").checked;
   const listed = await invoke("pipeline_list", { includeArchived: showArchived });
   pipelines = listed.runs ?? [];
   pipelinesArchived = listed.archived ?? 0;
   paintPipelineBadge();
   if (activePanel !== "pipelines") return;
+  paintPipelineSlots(listed.slots);
   $("pipeline-show-archived-label").textContent =
     pipelinesArchived ? `Show archived (${pipelinesArchived})` : "Show archived";
   $("pipeline-archive-finished").disabled =
@@ -973,6 +976,8 @@ function renderPipeline(run) {
       <div class="pipeline-title">
         <div><span class="pipeline-state">${escapeHtml(run.state)}</span>
           ${run.archived ? `<span class="pill">archived</span>` : ""}
+          ${run.priority && run.state !== "queued" ? `<span class="pill" title="Queue priority">${escapeHtml(run.priority)}</span>` : ""}
+          ${run.queuePosition ? `<span class="pill" title="Starts when a slot is free; 1 is next">#${run.queuePosition} in line</span>` : ""}
           <strong>${escapeHtml(run.label ?? run.id)}</strong>
           ${run.label ? `<code>${escapeHtml(run.id)}</code>` : ""}</div>
         <div class="task-list-meta">
@@ -1019,6 +1024,19 @@ function renderPipeline(run) {
     await call("pipeline_control", { id: run.id, op, ...extra });
     renderPipelines();
   };
+  if (run.state === "queued") {
+    const priority = document.createElement("select");
+    priority.className = "pipeline-priority";
+    priority.title = "Queue priority: high starts before normal, normal before low";
+    priority.innerHTML = ["high", "normal", "low"].map((p) => `<option value="${p}">${p}</option>`).join("");
+    priority.value = run.priority ?? "normal";
+    priority.addEventListener("change", () => {
+      priority.blur();
+      control("reprioritize", { priority: priority.value }).catch(() => renderPipelines());
+    });
+    priority.addEventListener("blur", () => renderPipelines());
+    actions.appendChild(priority);
+  }
   if (ACTIVE_STATES.has(run.state)) {
     button("Pause", "Pause once the step in flight ends", () => control("pause"));
   }
@@ -1158,6 +1176,36 @@ $("pipeline-archive-finished").addEventListener("click", async () => {
   await call("pipeline_archive_finished");
   renderPipelines();
 });
+
+/* How many run at once, and the low cap: a person's settings, so only here and in the CLI. */
+const SLOT_CHOICES = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32];
+function fillSlotSelect(select, choices, current, none) {
+  const values = none === undefined ? choices : ["", ...choices];
+  const wanted = current === null || current === undefined ? "" : String(current);
+  const all = values.map(String);
+  if (!all.includes(wanted)) all.push(wanted);
+  if (select.options.length !== all.length || [...select.options].some((option, i) => option.value !== all[i])) {
+    select.innerHTML = all.map((value) =>
+      `<option value="${value}">${value === "" ? none : value}</option>`).join("");
+  }
+  if (document.activeElement !== select) select.value = wanted;
+}
+function paintPipelineSlots(slots) {
+  if (!slots) return;
+  $("pipeline-slots-line").textContent = slots.line ?? "";
+  fillSlotSelect($("pipeline-max-running"), SLOT_CHOICES, slots.maxRunning);
+  fillSlotSelect($("pipeline-max-running-low"), [0, ...SLOT_CHOICES.slice(0, 6)], slots.maxRunningLow ?? null, "no cap");
+}
+async function savePipelineSlots() {
+  const low = $("pipeline-max-running-low").value;
+  await call("pipeline_set_limits", {
+    maxRunning: Number($("pipeline-max-running").value),
+    maxRunningLow: low === "" ? null : Number(low),
+  }).catch(() => {});
+  renderPipelines();
+}
+$("pipeline-max-running").addEventListener("change", savePipelineSlots);
+$("pipeline-max-running-low").addEventListener("change", savePipelineSlots);
 
 /* Changes arrive up to four times a second while a job moves; one render per frame is plenty. */
 let pipelineRenderQueued = false;

@@ -228,6 +228,64 @@ re-runs only the part of a failed item you name.
 `cancel` stops it: the call in flight is cancelled, a script's whole process tree is killed, and a
 server job the step started is told to stop.
 
+## The queue: priority and how many run at once
+
+A set number of pipelines run at once, 4 unless you change it. The rest wait as `queued` and start
+as slots free up:
+
+- **By priority, then in order of arrival.** A pipeline's `priority` is `high`, `normal` (the
+  default) or `low`. Every queued `high` starts before any `normal`, and every `normal` before any
+  `low`; within one priority, the first submitted starts first.
+- **A running pipeline is never stopped for another.** Priority only decides who gets the next free
+  slot. A `high` pipeline submitted while every slot is busy waits for one to free.
+- **A resumed pipeline queues again with its priority**, at the back of that priority.
+
+Set the priority in the spec (`"priority": "low"`), or when submitting, which wins over the spec's:
+
+```
+mcmcp_pipeline {op: "submit", spec: {...}, priority: "low"}
+mcmcp-orchestrator pipeline submit sweep.json --priority low
+```
+
+Change it later, while it waits, with `reprioritize`. The pipeline keeps its place in arrival order
+within its new priority. On a running pipeline, the change applies only to later queue decisions;
+nothing stops.
+
+```
+mcmcp_pipeline {op: "reprioritize", id: "p208v4", priority: "high"}
+mcmcp-orchestrator pipeline reprioritize p208v4 high
+```
+
+`list` starts with the slots (`running 2 of 4`). Each queued pipeline shows its priority and its
+`queuePosition`, where 1 is the next to start once a slot is free. `status` on a queued pipeline
+shows the same.
+
+### How many run at once
+
+Two settings decide it. Only a person can change them. Agents can read them in `list`, but no tool
+changes them, because they decide how much of the machine and the games pipelines take.
+
+- **The most running at once**: 1 to 32, default 4.
+- **The most `low` pipelines running at once** (optional): a cap within that, so that a long
+  background sweep never takes every slot. With no cap set, `low` pipelines are limited only by the
+  first setting. A cap of 0 holds every `low` pipeline in the queue until you raise it. A `low`
+  pipeline that this cap holds back does not hold back a `normal` one queued behind it.
+
+Change them in the app's **Pipelines** tab (**At once** and **Low at most**, above the list), or from
+a shell:
+
+```bash
+mcmcp-orchestrator pipeline config                        # print them
+mcmcp-orchestrator pipeline config --max-running 6
+mcmcp-orchestrator pipeline config --max-running-low 1    # 'none' removes the cap
+```
+
+A change takes effect while pipelines run. Raising a setting starts queued pipelines at once.
+Lowering one stops nothing that is running: fewer start until enough have ended. The settings are
+kept in `pipeline-settings.json` in the [state directory](orchestrator.md#where-state-lives). A
+running orchestrator reads that file again every two seconds. A missing or damaged file means the
+defaults.
+
 ## The summary
 
 Every `status`, and every `wait` that ends, gives the same summary:
@@ -263,7 +321,9 @@ script's last lines are shown inline. `status` with `detail: true` lists every s
 
 The orchestrator app has a **Pipelines** tab. Each run shows its label and id, who submitted it,
 progress per item and per step, timings, the reason it stopped, and the logs and copied files. You
-can resume, pause or cancel a run from there. The tab's badge counts runs that are paused, or that
+can resume, pause or cancel a run from there, and change a queued run's priority. Above the list,
+the tab shows how many pipelines are running and lets you set
+[how many run at once](#how-many-run-at-once). The tab's badge counts runs that are paused, or that
 failed in the last 12 hours.
 
 To keep the list short:

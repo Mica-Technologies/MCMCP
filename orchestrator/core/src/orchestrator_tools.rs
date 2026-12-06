@@ -217,10 +217,11 @@ pub fn definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["submit", "status", "list", "cancel", "pause", "resume", "archive", "unarchive", "help"], "default": "status"},
+                    "op": {"type": "string", "enum": ["submit", "status", "list", "cancel", "pause", "resume", "reprioritize", "archive", "unarchive", "help"], "default": "status"},
+                    "priority": {"type": "string", "enum": ["high", "normal", "low"], "description": "submit (over the spec's), reprioritize: queue order. Default normal."},
                     "spec": {"type": "object", "description": "submit: the pipeline. resume: a corrected one (same items). See op 'help'."},
                     "dryRun": {"type": "boolean", "description": "submit: check and expand every step; run nothing. Lists every problem."},
-                    "id": {"type": "string", "description": "status, cancel, pause, resume, archive: the pipeline's id."},
+                    "id": {"type": "string", "description": "status, cancel, pause, resume, reprioritize, archive: the pipeline's id."},
                     "ids": {"type": "array", "items": {"type": "string"}, "maxItems": 200, "description": "archive, unarchive: several at once."},
                     "wait": {"type": "integer", "minimum": 0, "maximum": 120, "description": "status: wait this many seconds for it to stop (done, failed, paused...)."},
                     "detail": {"type": "boolean", "description": "status: every step of every item."},

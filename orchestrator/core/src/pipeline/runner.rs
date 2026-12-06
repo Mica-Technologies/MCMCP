@@ -30,22 +30,20 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing::{debug, warn};
 
 use super::expect;
 use super::images;
 use super::process;
 use super::record::{self, ItemRecord, Run, State, Status, Stop};
+use super::schedule::{Limits, Priority, Queue};
 use super::spec::{self, Kind, OnItemFail, Spec, Step};
 use super::template::{self, Scope};
 use crate::caller::Caller;
 use crate::control::Authority;
 use crate::events::{Actor, Event, EventKind, Level, now_millis};
 use crate::router::Router;
-
-/// Pipelines running at once. More wait their turn as `queued`.
-pub const MAX_RUNNING: usize = 4;
 
 /// The client name a pipeline's calls carry to the game.
 pub const CLIENT_NAME: &str = "mcmcp-pipeline";
@@ -94,6 +92,17 @@ struct Inner {
     live: HashMap<String, Live>,
 }
 
+/// Who runs and who waits (#250): the pure [`Queue`] decides, and this tells the chosen to go.
+struct Scheduler {
+    queue: Queue,
+    limits: Limits,
+    /// The go-ahead for each waiting run, taken when it is sent.
+    go: HashMap<String, oneshot::Sender<()>>,
+}
+
+/// How often a running orchestrator looks for settings changed by `pipeline config`.
+const SETTINGS_POLL: Duration = Duration::from_secs(2);
+
 pub struct Pipelines {
     /// `None` keeps runs in memory only: tests.
     directory: Option<PathBuf>,
@@ -102,7 +111,8 @@ pub struct Pipelines {
     inner: Mutex<Inner>,
     router: OnceLock<Weak<Router>>,
     changed: watch::Sender<u64>,
-    slots: Arc<tokio::sync::Semaphore>,
+    /// When both are held, this one is taken first, then `inner`.
+    scheduler: Mutex<Scheduler>,
     next_request: AtomicU64,
 }
 
@@ -117,6 +127,7 @@ impl Pipelines {
         runs: BTreeMap<String, Run>,
     ) -> Self {
         let (changed, _) = watch::channel(0);
+        let limits = state_directory.as_deref().map(Limits::load).unwrap_or_default();
         Self {
             directory,
             state_directory,
@@ -126,7 +137,11 @@ impl Pipelines {
             }),
             router: OnceLock::new(),
             changed,
-            slots: Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING)),
+            scheduler: Mutex::new(Scheduler {
+                queue: Queue::default(),
+                limits,
+                go: HashMap::new(),
+            }),
             next_request: AtomicU64::new(1),
         }
     }
@@ -281,14 +296,40 @@ impl Pipelines {
             "pause" => self.pause(id),
             "resume" => self.resume(id, arguments).await,
             "archive" | "unarchive" => self.archive_op(id, arguments, op == "archive"),
+            "reprioritize" => self.reprioritize_op(id, arguments),
             "help" => Ok(json!({"help": HELP})),
             other => Err(format!(
-                "'op' is submit, status, list, cancel, pause, resume, archive, unarchive or help, not '{other}'."
+                "'op' is submit, status, list, cancel, pause, resume, reprioritize, archive, unarchive or \
+                 help, not '{other}'."
             )),
         };
         match result {
             Ok(value) => structured(value),
             Err(message) => error_result(&message),
+        }
+    }
+
+    /// `reprioritize {id, priority}`.
+    fn reprioritize_op(&self, id: &str, arguments: &Map<String, Value>) -> Result<Value, String> {
+        let priority = match arguments.get("priority").and_then(Value::as_str) {
+            Some(text) => Priority::parse(text)?,
+            None => return Err("Give 'priority': high, normal or low.".into()),
+        };
+        let run = self.reprioritize(id, priority)?;
+        let mut answer = run.to_json(false, now_millis());
+        if let Some(position) = self.queue_position(id) {
+            answer["queuePosition"] = json!(position);
+        }
+        answer["slots"] = json!(self.slots()["line"]);
+        Ok(answer)
+    }
+
+    /// `priority` as an argument: `None` when not given.
+    fn priority_argument(arguments: &Map<String, Value>) -> Result<Option<Priority>, String> {
+        match arguments.get("priority") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Priority::parse(text).map(Some),
+            Some(_) => Err("'priority' is high, normal or low.".into()),
         }
     }
 
@@ -328,6 +369,7 @@ impl Pipelines {
             other => other.clone(),
         };
         let dry = arguments.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+        let priority_override = Self::priority_argument(arguments)?;
         let spec = match spec::parse_all(&raw) {
             Ok(spec) => spec,
             // Every problem the spec has, in one answer: a dry run that named one at a time cost a
@@ -419,6 +461,7 @@ impl Pipelines {
             version: 0,
             updated_ms: 0,
             archived: false,
+            priority: priority_override.or(spec.priority).unwrap_or_default(),
         };
         self.inner
             .lock()
@@ -434,8 +477,15 @@ impl Pipelines {
             .get(&id)
             .map(|run| run.to_json(false, now_millis()))
             .unwrap_or_default();
+        let queued = match self.queue_position(&id) {
+            Some(position) => format!(
+                "Queued ({}, {position} in line). ",
+                self.slots()["line"].as_str().unwrap_or("")
+            ),
+            None => "Started. ".to_string(),
+        };
         answer["note"] = json!(format!(
-            "Started. Wait for it with op 'status' and 'wait' (up to {MAX_WAIT_SECONDS} s a call), or from a \
+            "{queued}Wait for it with op 'status' and 'wait' (up to {MAX_WAIT_SECONDS} s a call), or from a \
              shell, `mcmcp-orchestrator pipeline wait {id}`, which blocks until it stops and exits 0 done, 1 \
              failed, 2 paused, 3 cancelled, 4 interrupted."
         ));
@@ -473,7 +523,12 @@ impl Pipelines {
         } else {
             run
         };
-        Ok(run.to_json(detail, now_millis()))
+        let mut answer = run.to_json(detail, now_millis());
+        if let Some(position) = self.queue_position(id) {
+            answer["queuePosition"] = json!(position);
+            answer["slots"] = json!(self.slots()["line"]);
+        }
+        Ok(answer)
     }
 
     /// Waits until the run is no longer queued or running, or `limit` passes. The run as it is then.
@@ -560,10 +615,17 @@ impl Pipelines {
                 if run.archived {
                     line["archived"] = json!(true);
                 }
+                if run.state == State::Queued || !run.priority.is_normal() {
+                    line["priority"] = json!(run.priority.name());
+                }
+                if let Some(position) = self.queue_position(&run.id) {
+                    line["queuePosition"] = json!(position);
+                }
                 line
             })
             .collect();
-        let mut answer = json!({ "pipelines": runs });
+        let slots = self.slots();
+        let mut answer = json!({ "slots": slots["line"], "pipelines": runs });
         if archived > 0 && !include_archived {
             answer["archivedHidden"] = json!(archived);
         }
@@ -752,6 +814,9 @@ impl Pipelines {
             if let Some((raw, spec)) = &replacement {
                 run.spec = raw.clone();
                 run.label = spec.label.clone();
+                if let Some(priority) = spec.priority {
+                    run.priority = priority;
+                }
             }
             if let Some((item_key, position)) = &from {
                 // An item named applies to that item; none, to every item that did not finish: the one
@@ -1156,29 +1221,169 @@ impl Pipelines {
     // Running
     // ------------------------------------------------------------------
 
+    /// Queues a run with its priority and starts it once the scheduler gives it a slot. A cancel
+    /// while it waits takes it out of the queue; it never starts.
     fn start(self: &Arc<Self>, id: &str) {
+        let priority = self.get(id).map(|run| run.priority).unwrap_or_default();
+        let (go_tx, go_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let pause = Arc::new(AtomicBool::new(false));
-        self.inner.lock().expect("pipelines lock").live.insert(
-            id.to_string(),
-            Live {
-                cancel: cancel_tx,
-                pause: Arc::clone(&pause),
-            },
-        );
+        {
+            let mut scheduler = self.scheduler.lock().expect("scheduler lock");
+            if !scheduler.queue.enqueue(id, priority) {
+                // Already waiting or running: a second task for it would run it twice.
+                warn!(id, "a pipeline already in the queue was started again; ignored");
+                return;
+            }
+            scheduler.go.insert(id.to_string(), go_tx);
+            // Live before the scheduler lock is let go, so a cancel can never find the run queued
+            // with nothing to tell it.
+            self.inner.lock().expect("pipelines lock").live.insert(
+                id.to_string(),
+                Live {
+                    cancel: cancel_tx,
+                    pause: Arc::clone(&pause),
+                },
+            );
+        }
         let pipelines = Arc::clone(self);
         let id = id.to_string();
         tokio::spawn(async move {
-            let permit = tokio::select! {
-                permit = Arc::clone(&pipelines.slots).acquire_owned() => permit.ok(),
-                _ = wait_cancel(cancel_rx.clone()) => None,
+            let started = tokio::select! {
+                go = go_rx => go.is_ok(),
+                _ = wait_cancel(cancel_rx.clone()) => false,
             };
-            let outcome = match permit {
-                Some(_permit) => pipelines.execute(&id, cancel_rx, pause).await,
-                None => Err(Halt::Cancelled),
+            let outcome = if started {
+                pipelines.execute(&id, cancel_rx, pause).await
+            } else {
+                Err(Halt::Cancelled)
             };
+            pipelines.release(&id);
             pipelines.finish(&id, outcome);
         });
+        self.dispatch();
+    }
+
+    /// Starts every queued run the settings allow now.
+    fn dispatch(&self) {
+        let mut scheduler = self.scheduler.lock().expect("scheduler lock");
+        loop {
+            let limits = scheduler.limits;
+            let started = scheduler.queue.start_next(&limits);
+            if started.is_empty() {
+                return;
+            }
+            let mut freed = false;
+            for id in started {
+                let sent = scheduler.go.remove(&id).is_some_and(|go| go.send(()).is_ok());
+                if !sent {
+                    // Its task has gone (it was cancelled as it was chosen): give the slot back.
+                    scheduler.queue.remove(&id);
+                    freed = true;
+                }
+            }
+            if !freed {
+                return;
+            }
+        }
+    }
+
+    /// A run left the queue or stopped running: its slot goes to the next in line.
+    fn release(&self, id: &str) {
+        {
+            let mut scheduler = self.scheduler.lock().expect("scheduler lock");
+            scheduler.queue.remove(id);
+            scheduler.go.remove(id);
+        }
+        self.dispatch();
+    }
+
+    /// How many pipelines may run at once, as set now.
+    pub fn limits(&self) -> Limits {
+        self.scheduler.lock().expect("scheduler lock").limits
+    }
+
+    /// Changes how many run at once: a person's operation. Saved, and in force at once: a raise
+    /// starts queued runs now; a lowering stops none that run.
+    pub fn set_limits(
+        &self,
+        max_running: Option<usize>,
+        max_running_low: Option<Option<usize>>,
+        authority: Authority,
+    ) -> Result<Limits> {
+        let mut limits = self.limits();
+        limits.set(max_running, max_running_low, authority)?;
+        if let Some(state) = &self.state_directory {
+            limits.save(state)?;
+        }
+        self.apply_limits(limits);
+        Ok(limits)
+    }
+
+    fn apply_limits(&self, limits: Limits) {
+        {
+            let mut scheduler = self.scheduler.lock().expect("scheduler lock");
+            if scheduler.limits == limits {
+                return;
+            }
+            scheduler.limits = limits;
+        }
+        self.dispatch();
+        self.changed.send_modify(|generation| *generation += 1);
+    }
+
+    /// Follows the settings file, which `mcmcp-orchestrator pipeline config` writes while this runs.
+    /// Runs for as long as the orchestrator does.
+    pub async fn watch_settings(self: Arc<Self>) {
+        let Some(state) = self.state_directory.clone() else {
+            return;
+        };
+        loop {
+            tokio::time::sleep(SETTINGS_POLL).await;
+            self.apply_limits(Limits::load(&state));
+        }
+    }
+
+    /// The slots as the list shows them: "running 2 of 4", and the numbers behind it.
+    pub fn slots(&self) -> Value {
+        let scheduler = self.scheduler.lock().expect("scheduler lock");
+        let running = scheduler.queue.running();
+        let running_low = scheduler.queue.running_low();
+        let mut slots = json!({
+            "line": scheduler.limits.describe(running, running_low),
+            "running": running,
+            "maxRunning": scheduler.limits.max_running,
+            "queued": scheduler.queue.waiting().len(),
+        });
+        if let Some(low) = scheduler.limits.max_running_low {
+            slots["runningLow"] = json!(running_low);
+            slots["maxRunningLow"] = json!(low);
+        }
+        slots
+    }
+
+    /// 1 for the next to start (were every cap open); `None` if it is not waiting.
+    pub fn queue_position(&self, id: &str) -> Option<usize> {
+        self.scheduler.lock().expect("scheduler lock").queue.position(id)
+    }
+
+    /// Gives a pipeline a new priority. One waiting moves in the queue; one running is never
+    /// stopped, and the priority only counts toward the low cap from now on.
+    pub fn reprioritize(&self, id: &str, priority: Priority) -> Result<Run, String> {
+        let run = self.known(id)?;
+        if run.state.is_final() {
+            return Err(format!("Pipeline {id} has ended ({}).", run.state.name()));
+        }
+        let run = self
+            .update(id, |run| run.priority = priority)
+            .ok_or_else(|| format!("There is no pipeline '{id}'."))?;
+        self.scheduler
+            .lock()
+            .expect("scheduler lock")
+            .queue
+            .reprioritize(id, priority);
+        self.dispatch();
+        Ok(run)
     }
 
     fn finish(&self, id: &str, outcome: Result<(), Halt>) {
@@ -1224,6 +1429,8 @@ impl Pipelines {
                     run.stop = Some(Stop { item, step, kind: kind.into(), message });
                 }
                 Err(Halt::Cancelled) => {
+                    // Cancelled before it had a slot: nothing ran.
+                    let queued = run.state == State::Queued;
                     run.state = State::Cancelled;
                     run.ended_ms = Some(now_millis());
                     let item = current_item(run);
@@ -1243,8 +1450,12 @@ impl Pipelines {
                         item,
                         step,
                         kind: "cancelled".into(),
-                        message: "Cancelled. The step in flight was stopped and every process it started was ended."
-                            .into(),
+                        message: if queued {
+                            "Cancelled while it was queued; nothing ran.".into()
+                        } else {
+                            "Cancelled. The step in flight was stopped and every process it started was ended."
+                                .into()
+                        },
                     });
                 }
             }
@@ -3855,7 +4066,10 @@ spec: {label?, instance? (default for tool/job/player steps), cwd? (absolute; ru
   env? {NAME: text}, vars? {...}, foreach? {items: [...], as?: "pid", with?: "out/${pid}/info.json"},
   onItemFail?: "stop"|"next", maxItemFailures? (3; 0 = no limit), stopOnRepeatedFailure? (true: two
   items in a row failing at one step the same way stop the batch), instanceWaitSeconds? (600),
-  taskList? (true), steps: [...]}
+  taskList? (true), priority? ("high"|"normal"|"low"; submit's own priority wins), steps: [...]}
+Queue: a set number run at once (a person sets it, and maybe a cap on low ones; list shows "running N
+  of M"); the rest wait, high before normal before low, first come first served within one. A running
+  pipeline is never stopped for another; a resumed one queues again with its priority.
 
 Every step: id?, expect?, attempts? (1; 2 with a repair), repair? [steps run between attempts],
   optional?, retryOn? [text or /regex/ marking passing trouble], retryDelaySeconds? (40), retryMax? (12),
@@ -3881,8 +4095,9 @@ Placeholders: ${pid} ${item.x} ${vars.x} ${index} ${steps.<id>.result.x} ${steps
   ${lease.token} ${pipeline.id} ${pipeline.directory}; "$${" is a literal "${". They are filled in
   in args and in expect alike; inside a /regex/ gate a value is escaped and matches itself.
 A busy server is retried by itself; an emergency stop, a lease wait or a missing game pauses.
-ops: submit {spec, dryRun?} (a dry run lists every problem) | status {id, wait? (<=120 s), detail?} |
-  list {limit?, includeArchived?} | cancel {id} | pause {id} | archive / unarchive {id or ids}
+ops: submit {spec, dryRun?, priority?} (a dry run lists every problem) | status {id, wait? (<=120 s),
+  detail?} | list {limit?, includeArchived?} | cancel {id} | pause {id} | reprioritize {id, priority}
+  (a queued one moves in line; a running one goes on) | archive / unarchive {id or ids}
   (stopped pipelines only; list leaves archived ones out; resuming one brings it back) |
   resume {id, rerun?, skip?, from?, spec?}.
 resume, by what stopped it:
@@ -4470,5 +4685,208 @@ mod end_to_end {
         arguments.insert("id".into(), json!(id));
         let answer = Arc::clone(&reloaded).tool(&arguments, "test").await;
         assert!(text_of(&answer).contains("rerun: true"), "{answer}");
+    }
+
+    impl Bench {
+        /// A pipeline that holds its slot until cancelled.
+        fn long(&self) -> Value {
+            json!({"steps": [{"id": "long", "run": self.shell("ping -n 120 127.0.0.1 > nul", "sleep 120")}]})
+        }
+
+        async fn until(&self, id: &str, state: State) -> Run {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let run = self.pipelines.get(id).unwrap();
+                if run.state == state {
+                    return run;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{id} never became {}: {}",
+                    state.name(),
+                    run.summary(now_millis())
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        fn one_at_a_time(&self) {
+            self.pipelines
+                .set_limits(Some(1), Some(None), Authority::Human)
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_high_priority_pipeline_takes_the_next_free_slot_before_earlier_normal_ones() {
+        let bench = bench("priority");
+        bench.one_at_a_time();
+        let holder = bench.submit(bench.long()).await.unwrap();
+        bench.until(&holder, State::Running).await;
+        let normal = bench
+            .submit(json!({"steps": [{"id": "n", "note": "normal"}]}))
+            .await
+            .unwrap();
+        let high = bench
+            .submit(json!({"priority": "high", "steps": [{"id": "h", "note": "high"}]}))
+            .await
+            .unwrap();
+        assert_eq!(bench.pipelines.get(&normal).unwrap().state, State::Queued);
+        assert_eq!(bench.pipelines.queue_position(&high), Some(1));
+        assert_eq!(bench.pipelines.queue_position(&normal), Some(2));
+        let listed = bench.op("list", "", json!({})).await;
+        assert_eq!(listed["structuredContent"]["slots"], "running 1 of 1", "{listed}");
+        // The running one is never stopped for the high one: it waits for the slot.
+        assert_eq!(bench.pipelines.get(&holder).unwrap().state, State::Running);
+        bench.op("cancel", &holder, json!({})).await;
+        let high = bench.settle(&high).await;
+        let normal = bench.settle(&normal).await;
+        assert_eq!(high.state, State::Done);
+        assert_eq!(normal.state, State::Done);
+        assert!(high.ended_ms.unwrap() <= normal.started_ms.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_pipeline_cancelled_while_queued_never_runs_and_frees_its_place() {
+        let bench = bench("cancel-queued");
+        bench.one_at_a_time();
+        let holder = bench.submit(bench.long()).await.unwrap();
+        bench.until(&holder, State::Running).await;
+        let waiting = bench
+            .submit(json!({"steps": [{"id": "never", "note": "ran"}]}))
+            .await
+            .unwrap();
+        let answer = bench.op("cancel", &waiting, json!({})).await;
+        assert!(answer.get("isError").is_none(), "{answer}");
+        let run = bench.settle(&waiting).await;
+        assert_eq!(run.state, State::Cancelled);
+        assert!(run.started_ms.is_none());
+        assert!(run.items[0].step("never").is_none());
+        assert!(run.stop.as_ref().unwrap().message.contains("while it was queued"));
+        assert_eq!(bench.pipelines.queue_position(&waiting), None);
+        assert_eq!(bench.pipelines.slots()["queued"], 0);
+        bench.op("cancel", &holder, json!({})).await;
+        bench.settle(&holder).await;
+        assert_eq!(bench.pipelines.slots()["running"], 0);
+    }
+
+    #[tokio::test]
+    async fn raising_the_cap_starts_a_queued_pipeline_at_once_and_lowering_it_stops_none() {
+        let bench = bench("raise");
+        bench.one_at_a_time();
+        let first = bench.submit(bench.long()).await.unwrap();
+        bench.until(&first, State::Running).await;
+        let second = bench.submit(bench.long()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(bench.pipelines.get(&second).unwrap().state, State::Queued);
+        bench
+            .pipelines
+            .set_limits(Some(2), None, Authority::Human)
+            .unwrap();
+        bench.until(&second, State::Running).await;
+        bench.one_at_a_time();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(bench.pipelines.get(&first).unwrap().state, State::Running);
+        assert_eq!(bench.pipelines.get(&second).unwrap().state, State::Running);
+        assert_eq!(bench.pipelines.slots()["line"], "running 2 of 1");
+        bench.op("cancel", &first, json!({})).await;
+        bench.op("cancel", &second, json!({})).await;
+        bench.settle(&first).await;
+        bench.settle(&second).await;
+    }
+
+    #[tokio::test]
+    async fn a_resumed_pipeline_queues_again_with_its_priority_and_can_be_reprioritized() {
+        let bench = bench("resume-queue");
+        let failing = bench
+            .submit(json!({"priority": "low", "steps": [
+                {"id": "fails", "run": bench.shell("exit /b 1", "exit 1")},
+            ]}))
+            .await
+            .unwrap();
+        assert_eq!(bench.settle(&failing).await.state, State::Failed);
+        bench.one_at_a_time();
+        let holder = bench.submit(bench.long()).await.unwrap();
+        bench.until(&holder, State::Running).await;
+        bench.op("resume", &failing, json!({})).await;
+        let run = bench.pipelines.get(&failing).unwrap();
+        assert_eq!(run.state, State::Queued);
+        assert_eq!(run.priority, Priority::Low);
+        assert!(run.summary(now_millis()).contains("QUEUED, low priority"));
+        let normal = bench
+            .submit(json!({"steps": [{"id": "n", "note": "normal"}]}))
+            .await
+            .unwrap();
+        assert_eq!(bench.pipelines.queue_position(&normal), Some(1));
+        let answer = bench
+            .op("reprioritize", &failing, json!({"priority": "high"}))
+            .await;
+        assert_eq!(answer["structuredContent"]["queuePosition"], 1, "{answer}");
+        assert_eq!(bench.pipelines.get(&failing).unwrap().priority, Priority::High);
+        let refused = bench
+            .op("reprioritize", &failing, json!({"priority": "soon"}))
+            .await;
+        assert_eq!(refused["isError"], true);
+        bench.op("cancel", &failing, json!({})).await;
+        bench.op("cancel", &normal, json!({})).await;
+        bench.op("cancel", &holder, json!({})).await;
+        bench.settle(&holder).await;
+    }
+
+    #[tokio::test]
+    async fn the_low_cap_keeps_a_second_low_pipeline_waiting_while_a_normal_one_starts() {
+        let bench = bench("low-cap");
+        bench
+            .pipelines
+            .set_limits(Some(4), Some(Some(1)), Authority::Human)
+            .unwrap();
+        let sweep = bench
+            .submit({
+                let mut spec = bench.long();
+                spec["priority"] = json!("low");
+                spec
+            })
+            .await
+            .unwrap();
+        bench.until(&sweep, State::Running).await;
+        let mut arguments = Map::new();
+        arguments.insert("op".into(), json!("submit"));
+        arguments.insert("priority".into(), json!("low"));
+        let mut spec = bench.long();
+        spec["cwd"] = json!(bench.work.display().to_string());
+        arguments.insert("spec".into(), spec);
+        let answer = Arc::clone(&bench.pipelines).tool(&arguments, "test").await;
+        let second = answer["structuredContent"]["id"].as_str().unwrap().to_string();
+        let build = bench
+            .submit(json!({"steps": [{"id": "n", "note": "build"}]}))
+            .await
+            .unwrap();
+        assert_eq!(bench.settle(&build).await.state, State::Done);
+        assert_eq!(bench.pipelines.get(&second).unwrap().state, State::Queued);
+        assert_eq!(bench.pipelines.slots()["line"], "running 1 of 4 (low: 1 of 1)");
+        bench.op("cancel", &second, json!({})).await;
+        bench.op("cancel", &sweep, json!({})).await;
+        bench.settle(&sweep).await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_cannot_change_how_many_pipelines_run() {
+        let bench = bench("settings-human");
+        assert!(
+            bench
+                .pipelines
+                .set_limits(Some(9), None, Authority::Model)
+                .is_err()
+        );
+        assert_eq!(bench.pipelines.limits(), Limits::default());
+        let answer = bench.op("config", "", json!({"maxRunning": 9})).await;
+        assert_eq!(answer["isError"], true);
+        // A person's change is saved where `pipeline config` and a restart read it.
+        bench
+            .pipelines
+            .set_limits(Some(6), None, Authority::Human)
+            .unwrap();
+        let state = bench.pipelines.state_directory.clone().unwrap();
+        assert_eq!(Limits::load(&state).max_running, 6);
     }
 }

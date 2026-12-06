@@ -11,6 +11,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use mcmcp_orchestrator_core::control::Authority;
 use mcmcp_orchestrator_core::events::{Actor, EventLog, Filter, Level};
 use mcmcp_orchestrator_core::link::listener::{ApprovalOutcome, ApprovalRequest, LinkContext};
 use mcmcp_orchestrator_core::policy::{Class, Rule};
@@ -243,6 +244,22 @@ enum PipelineOp {
         /// Who is submitting, as the person watching knows you ("UIA Agent"). Shown in the app.
         #[arg(long)]
         by: Option<String>,
+        /// Where it waits in the queue: high, normal or low. Overrides the spec's own.
+        #[arg(long)]
+        priority: Option<String>,
+    },
+    /// Move a pipeline in the queue: high, normal or low. One already running goes on running.
+    Reprioritize { id: String, priority: String },
+    /// Show, or change, how many pipelines run at once. Saved in the state directory; a running
+    /// orchestrator picks a change up within a couple of seconds. A person's setting: no tool
+    /// changes it.
+    Config {
+        /// The most pipelines running at once (1 to 32; default 4).
+        #[arg(long)]
+        max_running: Option<usize>,
+        /// The most `low` pipelines running at once, within --max-running; 'none' removes the cap.
+        #[arg(long)]
+        max_running_low: Option<String>,
     },
     /// Block until the pipeline stops; print its summary; exit 0 done, 1 failed, 2 paused,
     /// 3 cancelled, 4 interrupted, 5 timed out waiting.
@@ -507,6 +524,17 @@ fn read_spec_file(file: &str) -> Result<serde_json::Value> {
 /// Runs `pipeline <op>`; the process's exit code.
 async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> {
     use serde_json::json;
+    // A person's setting, so not through the tool the app serves to agents: the file, as `policy`.
+    let op = match op {
+        PipelineOp::Config {
+            max_running,
+            max_running_low,
+        } => {
+            pipeline_config(max_running, max_running_low.as_deref(), json)?;
+            return Ok(0);
+        }
+        op => op,
+    };
     let call = connect_app(port).await?;
     let (arguments, then_wait) = match op {
         PipelineOp::Submit {
@@ -515,11 +543,15 @@ async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> 
             wait,
             timeout_minutes,
             by,
+            priority,
         } => {
             let spec = read_spec_file(&file)?;
             let mut arguments = json!({"op": "submit", "spec": spec, "dryRun": dry_run});
             if let Some(by) = by {
                 arguments["by"] = json!(by);
+            }
+            if let Some(priority) = priority {
+                arguments["priority"] = json!(priority);
             }
             (arguments, (wait && !dry_run).then_some(timeout_minutes))
         }
@@ -538,11 +570,18 @@ async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> 
                     if json {
                         println!("{}", serde_json::to_string(&value).unwrap_or_default());
                     } else {
+                        if let Some(slots) = value["slots"].as_str() {
+                            println!("{slots}");
+                        }
                         for run in value["pipelines"].as_array().into_iter().flatten() {
+                            let state = match run["queuePosition"].as_u64() {
+                                Some(position) => format!("queued #{position}"),
+                                None => run["state"].as_str().unwrap_or("").to_string(),
+                            };
                             println!(
                                 "{:<10} {:<11} {}",
                                 run["id"].as_str().unwrap_or(""),
-                                run["state"].as_str().unwrap_or(""),
+                                state,
                                 run["line"].as_str().unwrap_or("")
                             );
                         }
@@ -557,6 +596,11 @@ async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> 
         }
         PipelineOp::Cancel { id } => (json!({"op": "cancel", "id": id}), None),
         PipelineOp::Pause { id } => (json!({"op": "pause", "id": id}), None),
+        PipelineOp::Reprioritize { id, priority } => (
+            json!({"op": "reprioritize", "id": id, "priority": priority}),
+            None,
+        ),
+        PipelineOp::Config { .. } => unreachable!("answered above, without the app"),
         PipelineOp::Archive { ids } => (json!({"op": "archive", "ids": ids}), None),
         PipelineOp::Unarchive { ids } => (json!({"op": "unarchive", "ids": ids}), None),
         PipelineOp::Resume {
@@ -599,6 +643,45 @@ async fn pipeline_command(op: PipelineOp, port: u16, json: bool) -> Result<i32> 
             Ok(6)
         }
     }
+}
+
+/// `pipeline config`: prints how many pipelines run at once, after changing it if asked. Writes the
+/// settings file as a person ([`Authority::Human`]); the running orchestrator follows the file.
+fn pipeline_config(max_running: Option<usize>, max_running_low: Option<&str>, json: bool) -> Result<()> {
+    use mcmcp_orchestrator_core::pipeline::schedule::Limits;
+    let state = paths::ensure_state_directory()?;
+    let mut limits = Limits::load(&state);
+    let low = match max_running_low.map(str::trim) {
+        None => None,
+        Some(text) if ["none", "off", "unset"].contains(&text.to_ascii_lowercase().as_str()) => Some(None),
+        Some(text) => Some(Some(text.parse::<usize>().with_context(|| {
+            format!("--max-running-low is a number or 'none', not '{text}'")
+        })?)),
+    };
+    if max_running.is_some() || low.is_some() {
+        limits.set(max_running, low, Authority::Human)?;
+        limits.save(&state)?;
+        if !json {
+            println!(
+                "Saved to {}. A running orchestrator picks this up within a couple of seconds: a raise \
+                 starts queued pipelines then; a lowering stops none that run.",
+                Limits::path(&state).display()
+            );
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string(&limits)?);
+    } else {
+        println!("max running:     {}", limits.max_running);
+        println!(
+            "max running low: {}",
+            limits
+                .max_running_low
+                .map(|low| low.to_string())
+                .unwrap_or_else(|| "none".into())
+        );
+    }
+    Ok(())
 }
 
 /// Waits for a pipeline to stop, over as many two-minute status calls as it takes, reconnecting if
@@ -1160,6 +1243,7 @@ async fn serve(link_port: u16, trust_on_first_use: bool, no_stdio: bool, events_
             .with_thumbnails(paths::thumbnails_directory()?),
     );
     router.attach_pipelines();
+    tokio::spawn(router.pipelines().watch_settings());
     tokio::spawn(Arc::clone(&router).watch_tasks());
     tokio::spawn(mcmcp_orchestrator_core::storage::retention_loop(
         Arc::clone(&router),

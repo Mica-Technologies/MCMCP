@@ -62,6 +62,8 @@ pub struct Spec {
     pub instance_wait_seconds: u64,
     /// Placeholders a person can read in the summary: what each item is called.
     pub task_list: bool,
+    /// Where it waits in the queue; `None` is normal. Submit's own `priority` wins over it.
+    pub priority: Option<super::schedule::Priority>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +172,7 @@ const TOP_FIELDS: &[&str] = &[
     "steps",
     "instanceWaitSeconds",
     "taskList",
+    "priority",
 ];
 const STEP_FIELDS: &[&str] = &[
     "id",
@@ -312,10 +315,21 @@ pub fn parse_all(value: &Value) -> Result<Spec, Vec<String>> {
             true
         }
     };
+    let priority = match top.get("priority") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => super::schedule::Priority::parse(text)
+            .map_err(|problem| problems.push(problem))
+            .ok(),
+        Some(_) => {
+            problems.push("'priority' is high, normal or low.".into());
+            None
+        }
+    };
     if !problems.is_empty() {
         return Err(problems);
     }
     Ok(Spec {
+        priority,
         label,
         instance,
         cwd,

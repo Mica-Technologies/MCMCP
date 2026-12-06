@@ -21,6 +21,7 @@
 //! - [`record`] — what has happened, and the summary
 //! - [`process`] — local processes, in a Job Object so cancelling ends them all
 //! - [`images`] — copying screenshots out as JPEG
+//! - [`schedule`] — which queued pipeline starts next, and how many run at once
 //! - [`runner`] — the executor, and the store that keeps runs on disk
 
 pub mod expect;
@@ -30,6 +31,7 @@ pub mod images;
 pub mod process;
 pub mod record;
 pub mod runner;
+pub mod schedule;
 pub mod spec;
 pub mod template;
 
