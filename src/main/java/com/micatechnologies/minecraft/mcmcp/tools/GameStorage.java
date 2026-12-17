@@ -106,6 +106,8 @@ public final class GameStorage {
                             deleteIfOlder(file, at, cutoff, removed);
                         }
                     }
+                    // The points went without the index hearing of it (#256).
+                    UndoPoints.forget(folder);
                 }
                 break;
             case MARKS:

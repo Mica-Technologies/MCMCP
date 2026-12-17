@@ -403,7 +403,7 @@ public final class UndoPoints {
      * of a point it has not seen and nothing else.
      */
     static UndoIndex indexOf(File folder) {
-        String key = folder.getAbsolutePath();
+        String key = indexKey(folder);
         synchronized (INDEXES) {
             UndoIndex index = INDEXES.get(key);
             long now = System.nanoTime();
@@ -421,11 +421,26 @@ public final class UndoPoints {
         }
     }
 
-    /** Forgets a folder's index, so the next use reads the folder again. */
+    /**
+     * Forgets a folder's index, so the next use reads the folder again: for anything that deletes
+     * points without going through here, such as storage expiry. Left stale, the index would count
+     * bytes that are gone and prune real points to make room for them.
+     */
     static void forget(File folder) {
+        String key = indexKey(folder);
         synchronized (INDEXES) {
-            INDEXES.remove(folder.getAbsolutePath());
-            RECONCILED.remove(folder.getAbsolutePath());
+            INDEXES.remove(key);
+            RECONCILED.remove(key);
+        }
+    }
+
+    /** One key a folder however it was named: a world's folder is reached by relative and absolute paths. */
+    private static String indexKey(File folder) {
+        try {
+            return folder.getCanonicalPath();
+        }
+        catch (IOException e) {
+            return folder.getAbsolutePath();
         }
     }
 
