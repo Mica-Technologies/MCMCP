@@ -28,6 +28,13 @@ pub const PIECE_BYTES: u64 = 1024 * 1024;
 /// minutes through a player's game connection.
 pub const MAX_FETCH_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The game tool that takes a file in pieces (#260): the mirror of [`FETCH_TOOL`].
+pub const PUT_TOOL: &str = "game_put_file";
+
+/// Largest file sent to a game. A region file is a few MB and never near this; the cap is for a
+/// path given by mistake (a world backup, a disk image).
+pub const MAX_PUT_BYTES: u64 = 512 * 1024 * 1024;
+
 /// One file a result describes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Descriptor {
@@ -268,10 +275,160 @@ pub fn result_digest(structured: &Value, path: &str, bytes: u64, sha256: &str) -
     Value::Object(digest)
 }
 
+/// Whether a name is one a game inbox takes for a group or a file: `[A-Za-z0-9._-]{1,80}`, so it
+/// can never climb out of the inbox folder or name something else on the game's disk.
+pub fn valid_inbox_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 80
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// The arguments of one `game_put_file` piece: the bytes from `offset`, at most [`PIECE_BYTES`] of
+/// them, in base64, and the whole file's SHA-256 on the piece that completes it (the game checks the
+/// file against it before keeping it). Returns the arguments and how many bytes the piece carries.
+///
+/// A piece is 1 MiB, which base64 makes about 1.4 MB: well under the link's 4 MiB frame
+/// (`link::framing::MAX_FRAME_BYTES`), with room for the JSON around it, as a fetched piece is.
+pub fn put_piece(group: &str, name: &str, bytes: &[u8], offset: usize, sha256: &str) -> (Value, usize) {
+    use base64::Engine;
+    let offset = offset.min(bytes.len());
+    let end = (offset + PIECE_BYTES as usize).min(bytes.len());
+    let mut arguments = serde_json::json!({
+        "group": group,
+        "name": name,
+        "offset": offset,
+        "total": bytes.len(),
+        "data": base64::engine::general_purpose::STANDARD.encode(&bytes[offset..end]),
+    });
+    if end == bytes.len() {
+        arguments["sha256"] = Value::from(sha256);
+    }
+    (arguments, end - offset)
+}
+
+/// A local file the caller asked to send to a game: an absolute path to an existing file, outside
+/// the orchestrator's own state (approvals, trusted roots), and no larger than [`MAX_PUT_BYTES`].
+///
+/// Uploads only ever start from the calling agent's own arguments, never from a path a game names:
+/// a game asking for a file on this machine must not be able to read one.
+pub fn upload_source(path: &str, state_directory: Option<&Path>) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    let source = PathBuf::from(trimmed);
+    if trimmed.is_empty() || !source.is_absolute() {
+        return Err(format!(
+            "'{trimmed}' is not an absolute path. Give files as absolute paths on this machine, such as \
+             E:/maps/west/region/r.-21.-34.mca: the orchestrator does not share your working directory."
+        ));
+    }
+    if let Some(state) = state_directory
+        && lexically_inside(&source, state)
+    {
+        return Err(format!(
+            "{} is inside the orchestrator's own state folder, which is never sent anywhere",
+            shown(&source)
+        ));
+    }
+    match std::fs::metadata(&source) {
+        Ok(meta) if meta.is_file() => {
+            if meta.len() > MAX_PUT_BYTES {
+                return Err(format!(
+                    "{} is {} bytes, over the {MAX_PUT_BYTES} bytes the orchestrator sends",
+                    shown(&source),
+                    meta.len()
+                ));
+            }
+            Ok(source)
+        }
+        Ok(_) => Err(format!("{} is not a file", shown(&source))),
+        Err(error) => Err(format!("{}: {error}", shown(&source))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_file_goes_in_pieces_of_a_mebibyte_and_only_the_last_carries_the_hash() {
+        use base64::Engine;
+        let bytes: Vec<u8> = (0..(PIECE_BYTES as usize * 2 + 300))
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let sha = sha256_hex(&bytes);
+        let mut offset = 0;
+        let mut pieces = Vec::new();
+        while offset < bytes.len() {
+            let (arguments, length) = put_piece("regions-p1", "r.-1.2.mca", &bytes, offset, &sha);
+            pieces.push(arguments);
+            offset += length;
+        }
+        assert_eq!(pieces.len(), 3);
+        let offsets: Vec<u64> = pieces
+            .iter()
+            .map(|piece| piece["offset"].as_u64().unwrap())
+            .collect();
+        assert_eq!(offsets, vec![0, PIECE_BYTES, 2 * PIECE_BYTES]);
+        assert!(pieces[..2].iter().all(|piece| piece.get("sha256").is_none()));
+        assert_eq!(pieces[2]["sha256"], sha);
+        assert!(pieces.iter().all(|piece| piece["total"] == bytes.len()));
+        let joined: Vec<u8> = pieces
+            .iter()
+            .flat_map(|piece| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(piece["data"].as_str().unwrap())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(joined, bytes);
+        // Under one link frame once in JSON.
+        assert!(pieces[0].to_string().len() < crate::link::framing::MAX_FRAME_BYTES / 2);
+        // An empty file is one piece that completes it at once.
+        let (empty, length) = put_piece("g", "e.json", &[], 0, &sha256_hex(&[]));
+        assert_eq!((length, empty["total"].as_u64()), (0, Some(0)));
+        assert!(empty.get("sha256").is_some());
+    }
+
+    #[test]
+    fn an_upload_takes_only_an_absolute_path_to_a_file_outside_the_orchestrators_state() {
+        assert!(
+            upload_source("maps/r.0.0.mca", None)
+                .unwrap_err()
+                .contains("absolute")
+        );
+        let folder = std::env::temp_dir().join(format!("mcmcp-upload-source-{}", std::process::id()));
+        let file = folder.join("r.0.0.mca");
+        write_atomically(&file, b"region").unwrap();
+        assert_eq!(
+            upload_source(&shown(&file), None).unwrap(),
+            PathBuf::from(shown(&file))
+        );
+        assert!(
+            upload_source(&shown(&folder), None)
+                .unwrap_err()
+                .contains("not a file")
+        );
+        assert!(upload_source(&shown(&folder.join("missing.mca")), None).is_err());
+        assert!(
+            upload_source(&shown(&file), Some(&folder))
+                .unwrap_err()
+                .contains("state folder")
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_inbox_name_cannot_climb_out_of_the_inbox() {
+        assert!(valid_inbox_name("r.-21.-34.mca"));
+        assert!(valid_inbox_name("regions-p1a2b"));
+        for bad in ["", "..", ".", "a/b", "a\\b", "C:", &"x".repeat(81)] {
+            assert!(!valid_inbox_name(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn a_picture_or_a_named_file_is_not_data_to_write_out_as_json() {

@@ -23,6 +23,8 @@
 //! - [`images`] — copying screenshots out as JPEG
 //! - [`schedule`] — which queued pipeline starts next, and how many run at once
 //! - [`runner`] — the executor, and the store that keeps runs on disk
+//! - [`regions`] — region files into and out of a server (#260): `mcmcp_regions`, and the step it
+//!   submits
 
 pub mod expect;
 #[cfg(test)]
@@ -30,6 +32,9 @@ mod game_tests;
 pub mod images;
 pub mod process;
 pub mod record;
+#[cfg(test)]
+mod region_tests;
+pub mod regions;
 pub mod runner;
 pub mod schedule;
 pub mod spec;

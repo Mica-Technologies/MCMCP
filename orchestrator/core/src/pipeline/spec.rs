@@ -133,6 +133,12 @@ pub enum Kind {
     Note {
         text: String,
     },
+    /// Region files into or out of a server (#260): `{op: "import" | "export", ...}`, run as one
+    /// step that keeps its own place region by region. See [`super::regions`].
+    Regions {
+        args: Value,
+        instance: Option<String>,
+    },
 }
 
 impl Kind {
@@ -144,6 +150,7 @@ impl Kind {
             Kind::Player { .. } => "player",
             Kind::Sleep { .. } => "sleep",
             Kind::Note { .. } => "note",
+            Kind::Regions { .. } => "regions",
         }
     }
 }
@@ -193,6 +200,7 @@ const STEP_FIELDS: &[&str] = &[
     "steps",
     "sleep",
     "note",
+    "regions",
     "expect",
     "attempts",
     "repair",
@@ -463,7 +471,7 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
     parsing.assigned.insert(id.clone());
     let named = |message: String| format!("Step '{id}': {message}");
     unknown_fields(&format!("step '{id}'"), map, STEP_FIELDS)?;
-    let kinds: Vec<&str> = ["tool", "job", "run", "player", "sleep", "note"]
+    let kinds: Vec<&str> = ["tool", "job", "run", "player", "sleep", "note", "regions"]
         .into_iter()
         .filter(|key| map.contains_key(*key))
         .collect();
@@ -471,7 +479,7 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
         [one] => *one,
         [] => {
             return Err(named(
-                "says nothing to do: give one of 'tool', 'job', 'run', 'player', 'sleep' or 'note'.".into(),
+                "says nothing to do: give one of 'tool', 'job', 'run', 'player', 'sleep', 'note' or 'regions'.".into(),
             ));
         }
         many => {
@@ -624,6 +632,20 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
                 purpose: string(player, "purpose").map_err(&named)?,
                 input_lock: string(player, "inputLock").map_err(&named)?,
                 steps,
+            }
+        }
+        "regions" => {
+            let Some(args) = map.get("regions").and_then(Value::as_object) else {
+                return Err(named(
+                    "'regions' is {op: \"import\" | \"export\", ...}, as mcmcp_regions takes it.".into(),
+                ));
+            };
+            if !matches!(args.get("op").and_then(Value::as_str), Some("import" | "export")) {
+                return Err(named("'regions.op' is import or export.".into()));
+            }
+            Kind::Regions {
+                args: Value::Object(args.clone()),
+                instance,
             }
         }
         "sleep" => Kind::Sleep {
@@ -806,7 +828,11 @@ fn default_id(map: &Map<String, Value>) -> Option<String> {
     } else if map.contains_key("sleep") {
         "sleep".into()
     } else {
-        return None;
+        map.get("regions")?
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("regions")
+            .to_string()
     };
     let cleaned: String = raw
         .chars()

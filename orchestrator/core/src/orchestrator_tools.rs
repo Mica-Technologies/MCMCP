@@ -24,6 +24,7 @@ pub const NAMES: &[&str] = &[
     "mcmcp_read_logs",
     "mcmcp_tasks",
     "mcmcp_pipeline",
+    "mcmcp_regions",
 ];
 
 /// The prompt the orchestrator offers, for the workflow it exists to support.
@@ -231,6 +232,48 @@ pub fn definitions() -> Vec<Value> {
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "list: how many, newest first. Default 20."},
                     "includeArchived": {"type": "boolean", "description": "list: include archived pipelines."},
                     "by": {"type": "string", "description": "submit: who you are, as the person watching knows you (e.g. 'UIA Agent'). Shown in the app."},
+                },
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false },
+        })),
+        own(json!({
+            "name": "mcmcp_regions",
+            "title": "Import or export Anvil region files",
+            "description": "Move whole chunks between region files (r.X.Z.mca) on this machine and a running \
+                server, as a background job: it streams each file to the game, keeps its place across restarts \
+                and wakes you once with one line of totals. import runs server_import_regions per file (a dry \
+                run unless dryRun is false) and comes back to chunks pending because a player is near until \
+                giveUpMinutes pass with no progress. export writes saveTo/region/*.mca and one registry.json \
+                and manifest.json. Paths are absolute. Jobs are pipelines and share their queue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["import", "export", "status", "list", "cancel", "resume"], "default": "list"},
+                    "instance": instance_property("import, export: the server. Kept for the whole job."),
+                    "id": {"type": "string", "description": "status, cancel, resume: the job's id."},
+                    "wait": {"type": "integer", "minimum": 0, "maximum": 120, "description": "status: wait this many seconds for it to stop."},
+                    "files": {"type": "array", "items": {"type": "string"}, "maxItems": 2000, "description": "import: region files."},
+                    "dir": {"type": "string", "description": "import: a folder of region files, instead of files."},
+                    "glob": {"type": "string", "description": "import, with dir: default r.*.mca."},
+                    "registry": {"type": "string", "description": "import: the source's registry.json, blocks.json or level.dat. Found beside the files or one folder up if left out."},
+                    "expect": {"type": "string", "description": "import: an export's manifest.json, to flag chunks changed live since."},
+                    "dryRun": {"type": "boolean", "description": "import: default true; false applies, with a backup for server_undo."},
+                    "giveUpMinutes": {"type": "number", "minimum": 0, "description": "import: stop retrying pending chunks after this long with no progress. Default 30."},
+                    "keepUploaded": {"type": "boolean", "description": "import: leave the files in the game's inbox."},
+                    "dimension": {"type": "integer"},
+                    "chunks": {"type": "object", "description": "{x, z, toX, toZ} in chunk coordinates."},
+                    "regions": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}, "maxItems": 2000, "description": "export: [[rx, rz], ...]."},
+                    "only": {"type": "object", "description": "import: {minX, maxX, minZ, maxZ} in blocks; nothing outside is touched."},
+                    "keep": {"type": "string", "enum": ["off", "skip", "refuse"]},
+                    "natural": {"type": "array", "items": {"type": "string"}},
+                    "nearPlayers": {"type": "string", "enum": ["wait", "replace"]},
+                    "waitSeconds": {"type": "integer", "minimum": 0},
+                    "light": {"description": "import: as server_import_regions takes it."},
+                    "onChanged": {"description": "import: as server_import_regions takes it."},
+                    "backup": {"description": "import: as server_import_regions takes it."},
+                    "verify": {"description": "import: as server_import_regions takes it."},
+                    "saveTo": {"type": "string", "description": "export: an absolute folder here."},
+                    "load": {"type": "boolean", "description": "export: load chunks that are not loaded."},
                 },
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false },

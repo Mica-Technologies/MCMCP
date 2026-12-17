@@ -861,6 +861,28 @@ impl Router {
             return Ok(Arc::clone(&self.pipelines).tool(&arguments, &submitted_by).await);
         }
 
+        if name == crate::pipeline::regions::TOOL {
+            // A region job's instance is resolved once, at submit, and kept: put it back.
+            if let Some(requested) = &requested_instance {
+                arguments.insert(INSTANCE_ARGUMENT.to_string(), json!(requested));
+            }
+            if let Some(refusal) = self.unknown_orchestrator_argument(name, &arguments) {
+                return Ok(refusal);
+            }
+            let submitted_by = caller
+                .and_then(|caller| {
+                    caller
+                        .to_meta()
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "agent".to_string());
+            return Ok(Arc::clone(&self.pipelines)
+                .regions_tool(&arguments, &submitted_by)
+                .await);
+        }
+
         if ORCHESTRATOR_TOOLS.contains(&name) {
             // Put `instance` back: it was taken off above for routing, but `mcmcp_read_logs`
             // declares it as its own argument, and stripping it silently read every game's log
@@ -1725,6 +1747,201 @@ impl Router {
             anyhow::bail!("the bytes read back do not match the file the tool described (it changed since)");
         }
         Ok(bytes)
+    }
+
+    /// The endpoint a call naming `requested` (or none: the focus) would go to, resolved now, so a
+    /// long job keeps acting on that endpoint when focus moves. With no instance named and a focused
+    /// endpoint that lacks `tool`, its one sibling in the same game that has it, as a routed call
+    /// would go there.
+    pub fn resolve_endpoint(&self, requested: Option<&str>, tool: &str) -> Result<String, String> {
+        let requested = requested.map(|requested| self.canonical_instance(requested));
+        let id = match self.registry.resolve(requested.as_deref()) {
+            FocusResolution::Resolved(id) => id,
+            FocusResolution::NoInstances => {
+                return Err("No Minecraft instance is connected to this orchestrator right now.".into());
+            }
+            FocusResolution::Ambiguous(ids) => {
+                return Err(format!(
+                    "More than one game is connected and none is focused: pass instance as one of {}.",
+                    ids.join(", ")
+                ));
+            }
+            FocusResolution::Unknown(name) => {
+                return Err(format!(
+                    "There is no connected instance called '{name}'. Connected: {}.",
+                    self.registry.ids().join(", ")
+                ));
+            }
+        };
+        let Some(instance) = self.registry.get(&id) else {
+            return Err(format!("instance '{id}' disconnected just now"));
+        };
+        if instance.catalogue().has_tool(tool) {
+            return Ok(id);
+        }
+        let owners: Vec<Arc<Instance>> = self
+            .registry
+            .all()
+            .into_iter()
+            .filter(|candidate| candidate.catalogue().has_tool(tool))
+            .collect();
+        if requested.is_none() {
+            let game = instance.info().approval_id;
+            let siblings: Vec<&Arc<Instance>> = owners
+                .iter()
+                .filter(|candidate| candidate.info().approval_id == game)
+                .collect();
+            if let [sibling] = siblings.as_slice() {
+                return Ok(sibling.id());
+            }
+        }
+        Err(format!(
+            "Instance '{id}' has no {tool}. {}",
+            if owners.is_empty() {
+                "No connected instance offers it (its MCMCP may be older than this orchestrator).".to_string()
+            } else {
+                format!(
+                    "It is available on: {}.",
+                    owners
+                        .iter()
+                        .map(|owner| owner.id())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        ))
+    }
+
+    /// Sends `bytes` to a game's inbox as `group/name` through its `game_put_file`, in pieces small
+    /// enough for any link frame, the file's SHA-256 on the last (#260).
+    ///
+    /// Like [`Router::fetch_file`], the pieces go straight to the instance rather than through
+    /// [`Router::handle_from`]: that records every call's arguments in the event log, and a 450 MB
+    /// import would put 600 MB of base64 there. The caller is still stamped in `_meta`, so the game
+    /// sees the upload and the import that reads it as one agent's; and one note per file goes in
+    /// the log. The call that uses the file (`server_import_regions`) is routed, gated and logged.
+    ///
+    /// A busy game is waited out on the same piece. Any other refusal starts the file again from its
+    /// first piece (offset 0 restarts it on the game's side), at most three times, and then the
+    /// game's own words come back as the error.
+    pub async fn put_file_to(
+        &self,
+        instance_id: &str,
+        caller: Option<&Caller>,
+        group: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> anyhow::Result<Value> {
+        use crate::files;
+        const TRIES: u32 = 3;
+        const BUSY_WAITS: u32 = 30;
+        let instance = self
+            .registry
+            .get(instance_id)
+            .ok_or_else(|| anyhow::anyhow!("instance '{instance_id}' is not connected"))?;
+        if !instance.catalogue().has_tool(files::PUT_TOOL) {
+            anyhow::bail!(
+                "instance '{instance_id}' has no {} (its MCMCP is older than this orchestrator), so files \
+                 cannot be sent to it",
+                files::PUT_TOOL
+            );
+        }
+        if !files::valid_inbox_name(group) || !files::valid_inbox_name(name) {
+            anyhow::bail!("'{group}/{name}' is not a name a game inbox takes ([A-Za-z0-9._-], up to 80)");
+        }
+        let sha256 = files::sha256_hex(bytes);
+        let meta = caller.map(|caller| json!({ crate::caller::META_KEY: caller.to_meta() }));
+        let mut last_error = String::new();
+        for _ in 0..TRIES {
+            let mut offset = 0usize;
+            let mut busy_waits = 0;
+            let outcome: Result<Value, String> = loop {
+                let (arguments, length) = files::put_piece(group, name, bytes, offset, &sha256);
+                let mut params = json!({ "name": files::PUT_TOOL, "arguments": arguments });
+                if let Some(meta) = &meta {
+                    params["_meta"] = meta.clone();
+                }
+                let answer = match instance.request("tools/call", Some(params)).await {
+                    Ok(answer) => answer,
+                    Err(error) => break Err(format!("{error:#}")),
+                };
+                if answer.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+                    if let Some(wait) = answer
+                        .pointer("/structuredContent/busy/retryAfterMs")
+                        .and_then(Value::as_u64)
+                        && busy_waits < BUSY_WAITS
+                    {
+                        busy_waits += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(wait.clamp(100, 10_000))).await;
+                        continue;
+                    }
+                    break Err(first_text(&answer)
+                        .unwrap_or("the game refused the file")
+                        .to_string());
+                }
+                offset += length;
+                if offset >= bytes.len() {
+                    let structured = answer.get("structuredContent").cloned().unwrap_or(Value::Null);
+                    if structured.get("complete").and_then(Value::as_bool) == Some(false) {
+                        break Err("the game did not report the file complete after its last piece".into());
+                    }
+                    break Ok(structured);
+                }
+            };
+            match outcome {
+                Ok(structured) => {
+                    self.record_event(Event::new(
+                        Actor::System,
+                        Level::Info,
+                        Some(instance_id.to_string()),
+                        EventKind::Note {
+                            message: format!(
+                                "sent {name} ({} bytes, SHA-256 {}) to {instance_id}'s inbox '{group}'",
+                                bytes.len(),
+                                &sha256[..12]
+                            ),
+                        },
+                    ));
+                    return Ok(structured);
+                }
+                Err(error) => last_error = error,
+            }
+        }
+        anyhow::bail!("sending {name} failed {TRIES} times from its start: {last_error}")
+    }
+
+    /// Removes a file, or with no name a whole group, from a game's inbox. What it removed, as the
+    /// game counts it.
+    pub async fn delete_uploaded(
+        &self,
+        instance_id: &str,
+        caller: Option<&Caller>,
+        group: &str,
+        name: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let instance = self
+            .registry
+            .get(instance_id)
+            .ok_or_else(|| anyhow::anyhow!("instance '{instance_id}' is not connected"))?;
+        let mut arguments = json!({ "group": group, "delete": true });
+        if let Some(name) = name {
+            arguments["name"] = json!(name);
+        }
+        let mut params = json!({ "name": crate::files::PUT_TOOL, "arguments": arguments });
+        if let Some(caller) = caller {
+            params["_meta"] = json!({ crate::caller::META_KEY: caller.to_meta() });
+        }
+        let answer = instance.request("tools/call", Some(params)).await?;
+        if answer.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+            anyhow::bail!(
+                "{}",
+                first_text(&answer).unwrap_or("the game refused to delete it")
+            );
+        }
+        Ok(answer
+            .pointer("/structuredContent/deleted")
+            .and_then(Value::as_u64)
+            .unwrap_or(0))
     }
 
     /// [`Router::fetch_file`] for an instance named by id, for the pipeline runner.

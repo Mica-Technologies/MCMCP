@@ -289,6 +289,72 @@ def check(orchestrator, link_timeout):
         raise Failure(f"the game never reported the task it was sent; /mcmcp link said: {said!r}")
     checked.append("a task list reached the game it names, over the link's activity frame")
 
+    # ---- region files, out and back in (#260) ----
+    # Guarded: it runs once the game offers the region tools. A job is a pipeline, so the run ends
+    # when its status stops; the files cross the link in pieces both ways.
+    region_tools = {"server_export_regions", "server_import_regions", "game_put_file", "game_fetch_file"}
+    if region_tools <= names:
+        checked.extend(check_region_round_trip(orchestrator, instance_id))
+    else:
+        checked.append(f"region round trip skipped: the game lacks {sorted(region_tools - names)}")
+
+    return checked
+
+
+def region_job(orchestrator, arguments, what):
+    """Starts a region job, waits for it to stop, and returns its final status."""
+    started = orchestrator.request("tools/call", {"name": "mcmcp_regions", "arguments": arguments})
+    if started.get("isError"):
+        raise Failure(f"{what} was not started: {started}")
+    job = started["structuredContent"]["id"]
+    deadline = time.time() + 600
+    while time.time() < deadline:
+        status = orchestrator.request(
+            "tools/call",
+            {"name": "mcmcp_regions", "arguments": {"op": "status", "id": job, "wait": 60}},
+            timeout=180.0,
+        )
+        state = (status.get("structuredContent") or {}).get("state")
+        if state not in ("queued", "running"):
+            if state != "done":
+                raise Failure(f"{what} ended {state}: {status}")
+            return status["structuredContent"]
+    raise Failure(f"{what} did not finish within 600 s")
+
+
+def check_region_round_trip(orchestrator, instance_id):
+    import tempfile
+
+    checked = []
+    out = tempfile.mkdtemp(prefix="mcmcp-e2e-regions-")
+    exported = region_job(orchestrator, {
+        "op": "export", "instance": instance_id, "regions": [[0, 0]], "load": True, "saveTo": out,
+    }, "the export")
+    region = os.path.join(out, "region", "r.0.0.mca")
+    for path in (region, os.path.join(out, "registry.json"), os.path.join(out, "manifest.json")):
+        if not os.path.isfile(path):
+            raise Failure(f"the export left no {path}: {exported}")
+    checked.append(f"region 0,0 exported here: {exported.get('line')}")
+
+    # The same chunks back in, as a dry run: nothing is unknown and nothing has changed.
+    dry = region_job(orchestrator, {
+        "op": "import", "instance": instance_id, "dir": os.path.join(out, "region"),
+    }, "the dry-run import")
+    chunks = (dry.get("totals") or {}).get("chunks") or {}
+    if not chunks:
+        raise Failure(f"the dry run reported no chunk counts: {dry}")
+    checked.append(f"the export imported back as a dry run: {chunks}")
+
+    applied = region_job(orchestrator, {
+        "op": "import", "instance": instance_id, "dir": os.path.join(out, "region"),
+        "dryRun": False, "nearPlayers": "replace", "giveUpMinutes": 1,
+    }, "the applied import")
+    verify = (applied.get("totals") or {}).get("verify") or {}
+    if verify.get("mismatched", 0) != 0:
+        raise Failure(f"the applied import's read-back found mismatches: {applied}")
+    checked.append(f"and applied: {(applied.get('totals') or {}).get('chunks')}")
+    import shutil
+    shutil.rmtree(out, ignore_errors=True)
     return checked
 
 

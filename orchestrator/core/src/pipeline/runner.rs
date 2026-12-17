@@ -65,7 +65,7 @@ const KEPT_RESULT_BYTES: usize = 16 * 1024;
 
 /// What stopped a step, and so the item and maybe the pipeline.
 #[derive(Debug)]
-enum Halt {
+pub(super) enum Halt {
     /// A gate failed or the step could not run: the pipeline's `failed`.
     Failed {
         step: String,
@@ -182,7 +182,7 @@ impl Pipelines {
         let _ = self.router.set(router);
     }
 
-    fn router(&self) -> Option<Arc<Router>> {
+    pub(super) fn router(&self) -> Option<Arc<Router>> {
         self.router.get().and_then(Weak::upgrade)
     }
 
@@ -1184,6 +1184,38 @@ impl Pipelines {
                             ));
                         }
                     }
+                    Kind::Regions {
+                        args,
+                        instance: step_instance,
+                    } => {
+                        let instance = step_instance.clone().or_else(|| spec.instance.clone());
+                        let op = args.get("op").and_then(Value::as_str).unwrap_or("");
+                        planned["regions"] = json!(op);
+                        let (main, file_tool) = if op == "import" {
+                            (super::regions::IMPORT_TOOL, crate::files::PUT_TOOL)
+                        } else {
+                            (super::regions::EXPORT_TOOL, crate::files::FETCH_TOOL)
+                        };
+                        for tool in [main, file_tool] {
+                            if !definitions.contains_key(tool) {
+                                check.problems.push(format!(
+                                    "step '{}': no connected game offers {tool}, which a regions {op} needs.",
+                                    step.id
+                                ));
+                            } else if index == 0
+                                && let Some(problem) = router.would_gate(tool, instance.as_deref())
+                            {
+                                check.problems.push(format!("step '{}': {problem}", step.id));
+                            }
+                        }
+                        // Placeholders are filled in when it runs; a plain one is checked now.
+                        if index == 0
+                            && !strings_of(step).iter().any(|text| text.contains("${"))
+                            && let Err(problem) = super::regions::check_args(args)
+                        {
+                            check.problems.push(format!("step '{}': {problem}", step.id));
+                        }
+                    }
                     Kind::Sleep { .. } | Kind::Note { .. } => {}
                 }
                 if check.problems.len() > problems_before + 20 {
@@ -1564,9 +1596,10 @@ impl Pipelines {
         let instances: Vec<String> = spec::walk(&spec.steps)
             .iter()
             .filter_map(|step| match &step.kind {
-                Kind::Tool { instance, .. } | Kind::Job { instance, .. } | Kind::Player { instance, .. } => {
-                    instance.clone()
-                }
+                Kind::Tool { instance, .. }
+                | Kind::Job { instance, .. }
+                | Kind::Player { instance, .. }
+                | Kind::Regions { instance, .. } => instance.clone(),
                 _ => None,
             })
             .chain(spec.instance.clone())
@@ -1661,25 +1694,25 @@ struct Check {
 }
 
 /// One run being executed: what every step needs to hand.
-struct Exec {
-    pipelines: Arc<Pipelines>,
-    router: Arc<Router>,
-    id: String,
-    spec: Spec,
-    caller: Arc<Caller>,
-    cancel: watch::Receiver<bool>,
-    pause: Arc<AtomicBool>,
-    directory: PathBuf,
+pub(super) struct Exec {
+    pub(super) pipelines: Arc<Pipelines>,
+    pub(super) router: Arc<Router>,
+    pub(super) id: String,
+    pub(super) spec: Spec,
+    pub(super) caller: Arc<Caller>,
+    pub(super) cancel: watch::Receiver<bool>,
+    pub(super) pause: Arc<AtomicBool>,
+    pub(super) directory: PathBuf,
     /// The request id of the tool call in flight, for a timeout to cancel.
     inflight: Mutex<Option<String>>,
 }
 
 /// The item being run and what its steps can see.
-struct ItemCtx {
-    index: usize,
-    key: String,
-    scope: Scope,
-    cwd: Option<PathBuf>,
+pub(super) struct ItemCtx {
+    pub(super) index: usize,
+    pub(super) key: String,
+    pub(super) scope: Scope,
+    pub(super) cwd: Option<PathBuf>,
     lease: Option<LeaseCtx>,
 }
 
@@ -1692,18 +1725,18 @@ struct LeaseCtx {
 }
 
 /// What one attempt of a step came to.
-struct Attempt {
-    passed: bool,
-    line: String,
-    result: Value,
-    files: Vec<String>,
-    log: Option<String>,
+pub(super) struct Attempt {
+    pub(super) passed: bool,
+    pub(super) line: String,
+    pub(super) result: Value,
+    pub(super) files: Vec<String>,
+    pub(super) log: Option<String>,
     /// Output a `retryOn` can match: a process's output, a tool's text.
-    output: String,
+    pub(super) output: String,
 }
 
 impl Attempt {
-    fn failed(line: impl Into<String>) -> Self {
+    pub(super) fn failed(line: impl Into<String>) -> Self {
         Self {
             passed: false,
             line: line.into(),
@@ -1716,15 +1749,15 @@ impl Attempt {
 }
 
 /// A tool's answer, taken apart.
-struct Called {
-    is_error: bool,
-    text: String,
-    structured: Option<Value>,
+pub(super) struct Called {
+    pub(super) is_error: bool,
+    pub(super) text: String,
+    pub(super) structured: Option<Value>,
 }
 
 impl Called {
     /// The structured result, else the JSON the text holds, else the text itself.
-    fn value(&self) -> Value {
+    pub(super) fn value(&self) -> Value {
         if let Some(structured) = &self.structured {
             return structured.clone();
         }
@@ -1739,11 +1772,11 @@ impl Called {
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 impl Exec {
-    fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         *self.cancel.borrow()
     }
 
-    fn activity(&self, text: impl Into<String>) {
+    pub(super) fn activity(&self, text: impl Into<String>) {
         let text = text.into();
         self.pipelines.update(&self.id, |run| run.activity = Some(text));
     }
@@ -1878,7 +1911,7 @@ impl Exec {
         });
     }
 
-    fn record(&self, ctx: &ItemCtx, id: &str, change: impl FnOnce(&mut record::StepRecord)) {
+    pub(super) fn record(&self, ctx: &ItemCtx, id: &str, change: impl FnOnce(&mut record::StepRecord)) {
         let index = ctx.index;
         self.pipelines.update(&self.id, |run| {
             if let Some(item) = run.items.get_mut(index) {
@@ -1887,7 +1920,7 @@ impl Exec {
         });
     }
 
-    fn record_of(&self, ctx: &ItemCtx, id: &str) -> Option<record::StepRecord> {
+    pub(super) fn record_of(&self, ctx: &ItemCtx, id: &str) -> Option<record::StepRecord> {
         self.pipelines
             .get(&self.id)?
             .items
@@ -2118,9 +2151,11 @@ impl Exec {
     async fn attempt_with_retries(&self, step: &Step, ctx: &mut ItemCtx) -> Result<Attempt, Halt> {
         let mut retries = 0u32;
         loop {
-            let attempt = if matches!(step.kind, Kind::Run { .. }) {
+            let attempt = if matches!(step.kind, Kind::Run { .. } | Kind::Regions { .. }) {
                 // A process keeps its own timer, which kills it and all it started and writes the
-                // log's footer; one here would only drop the future first.
+                // log's footer; one here would only drop the future first. A regions step runs for
+                // hours on a large job and keeps its own clock (giveUpMinutes); a timeout here would
+                // cut a region's import off half way.
                 self.attempt(step, ctx).await?
             } else {
                 match tokio::time::timeout(Duration::from_secs(step.timeout_seconds), self.attempt(step, ctx))
@@ -2161,7 +2196,7 @@ impl Exec {
         }
     }
 
-    async fn sleep(&self, duration: Duration) -> Result<(), Halt> {
+    pub(super) async fn sleep(&self, duration: Duration) -> Result<(), Halt> {
         let mut cancel = self.cancel.clone();
         tokio::select! {
             _ = tokio::time::sleep(duration) => Ok(()),
@@ -2338,6 +2373,14 @@ impl Exec {
                     .await
             }
             Kind::Run { argv, cwd, env } => self.run_process(step, ctx, argv, cwd.as_deref(), env).await,
+            Kind::Regions { args, instance } => {
+                let args = expand(args)?;
+                let instance = match instance.as_ref().or(self.spec.instance.as_ref()) {
+                    Some(instance) => Some(expand_text(instance)?),
+                    None => None,
+                };
+                self.run_regions(step, ctx, &args, instance.as_deref()).await
+            }
             Kind::Player { .. } => unreachable!("player blocks run in run_player"),
         }
     }
@@ -2387,7 +2430,7 @@ impl Exec {
     }
 
     /// One tool call through the router, as this pipeline. Waits out a busy server and a game that
-    /// is away; pauses the pipeline on an emergency stop.
+    /// is away; pauses the pipeline on an emergency stop. A cancel stops the call in flight.
     async fn call(
         &self,
         step: &Step,
@@ -2395,6 +2438,22 @@ impl Exec {
         arguments: Map<String, Value>,
         instance: Option<&str>,
         retry_busy: bool,
+    ) -> Result<Called, Halt> {
+        self.call_for(&step.id, tool, arguments, instance, retry_busy, true)
+            .await
+    }
+
+    /// [`Exec::call`], for the step `step_id`. With `cancellable` false a cancel never cuts the call
+    /// off: it is seen before the call and in the waits between tries, and the call in flight runs to
+    /// its end. What a regions step needs, which must not stop a region's import half way (#260).
+    pub(super) async fn call_for(
+        &self,
+        step_id: &str,
+        tool: &str,
+        arguments: Map<String, Value>,
+        instance: Option<&str>,
+        retry_busy: bool,
+        cancellable: bool,
     ) -> Result<Called, Halt> {
         let started = tokio::time::Instant::now();
         let mut away_since: Option<tokio::time::Instant> = None;
@@ -2420,17 +2479,22 @@ impl Exec {
             let router = Arc::clone(&self.router);
             let caller = Arc::clone(&self.caller);
             let handled = tokio::spawn(async move { router.handle_from(Some(&caller), message).await });
-            // Known to a step timeout, which drops this future and must still stop the call.
-            *self.inflight.lock().expect("inflight lock") = Some(request_id.clone());
-            let mut cancel = self.cancel.clone();
-            let response = tokio::select! {
-                response = handled => response,
-                _ = wait_cancel_ref(&mut cancel) => {
-                    self.cancel_request(&request_id, "the pipeline was cancelled").await;
-                    return Err(Halt::Cancelled);
-                }
+            let response = if cancellable {
+                // Known to a step timeout, which drops this future and must still stop the call.
+                *self.inflight.lock().expect("inflight lock") = Some(request_id.clone());
+                let mut cancel = self.cancel.clone();
+                let response = tokio::select! {
+                    response = handled => response,
+                    _ = wait_cancel_ref(&mut cancel) => {
+                        self.cancel_request(&request_id, "the pipeline was cancelled").await;
+                        return Err(Halt::Cancelled);
+                    }
+                };
+                *self.inflight.lock().expect("inflight lock") = None;
+                response
+            } else {
+                handled.await
             };
-            *self.inflight.lock().expect("inflight lock") = None;
             let called = match response {
                 Ok(Some(response)) => match response.get("result") {
                     Some(result) => Called {
@@ -2469,7 +2533,7 @@ impl Exec {
                 || text.contains("emergency-stopped")
             {
                 return Err(Halt::Pause {
-                    step: step.id.clone(),
+                    step: step_id.to_string(),
                     kind: "estop",
                     message: format!(
                         "MCMCP is emergency-stopped: {}. Once an operator lifts it, resume.",
@@ -2486,7 +2550,7 @@ impl Exec {
                 .and_then(Value::as_str);
             if addressing == Some("incomplete") && !self.router.tool_is_read_only(tool) {
                 return Err(Halt::Pause {
-                    step: step.id.clone(),
+                    step: step_id.to_string(),
                     kind: "incomplete",
                     message: format!(
                         "The link to {} dropped while {tool} ran, so whether it took effect is unknown. \
@@ -2501,7 +2565,7 @@ impl Exec {
                 let limit = Duration::from_secs(self.spec.instance_wait_seconds);
                 if since.elapsed() >= limit {
                     return Err(Halt::Pause {
-                        step: step.id.clone(),
+                        step: step_id.to_string(),
                         kind: "instance",
                         message: format!(
                             "{} for {} s: {}. Start it (or reconnect it), then resume.",
@@ -2515,7 +2579,7 @@ impl Exec {
                 }
                 self.activity(format!(
                     "{}: waiting for {} to connect",
-                    step.id,
+                    step_id,
                     instance.unwrap_or("the game")
                 ));
                 self.sleep(Duration::from_secs(5)).await?;
@@ -2542,7 +2606,7 @@ impl Exec {
                 let reason = busy.get("reason").and_then(Value::as_str).unwrap_or("busy");
                 self.activity(format!(
                     "{}: server busy ({reason}); retrying in {} s",
-                    step.id,
+                    step_id,
                     wait / 1000
                 ));
                 self.sleep(Duration::from_millis(wait)).await?;
@@ -3360,7 +3424,9 @@ fn safe_to_rerun(step: &Step, record: &record::StepRecord) -> bool {
             .result
             .get("jobs")
             .is_some_and(|jobs| jobs.as_array().is_some_and(|jobs| !jobs.is_empty())),
-        Kind::Sleep { .. } | Kind::Note { .. } | Kind::Player { .. } => true,
+        // A region imported again is reported unchanged, and an export written again is the same
+        // file: it keeps its place by region, and the one in flight is simply done again.
+        Kind::Sleep { .. } | Kind::Note { .. } | Kind::Player { .. } | Kind::Regions { .. } => true,
         Kind::Tool { tool, .. } => {
             tool.ends_with("_status")
                 || tool.starts_with("server_get_")
@@ -3627,6 +3693,10 @@ fn strings_of(step: &Step) -> Vec<String> {
         }
         Kind::Note { text } => out.push(text.clone()),
         Kind::Sleep { .. } => {}
+        Kind::Regions { args, instance } => {
+            gather(args, &mut out);
+            out.extend(instance.clone());
+        }
     }
     out.extend(step.when.clone());
     out.extend(step.unless.clone());
@@ -3677,7 +3747,10 @@ fn unknown_arguments(definition: &Value, args: &Value) -> Option<String> {
 /// A step's `expect` with its placeholders filled in for this item (#245): a gate on the chat line a
 /// step just sent names the item's pid, as its args do. Text gates are expanded as patterns, so a
 /// value inside a `/regex/` is escaped.
-fn expand_expect(expect: &Map<String, Value>, scope: &Scope) -> Result<Map<String, Value>, String> {
+pub(super) fn expand_expect(
+    expect: &Map<String, Value>,
+    scope: &Scope,
+) -> Result<Map<String, Value>, String> {
     let pattern = |value: &Value| -> Result<Value, String> {
         Ok(match value {
             Value::String(text) => Value::String(template::expand_pattern(text, scope)?),
@@ -3705,7 +3778,7 @@ fn expand_expect(expect: &Map<String, Value>, scope: &Scope) -> Result<Map<Strin
 }
 
 /// Applies a tool or job step's `expect`: paths into the result, `text`/`notText` on its text.
-fn gate(expect: &Map<String, Value>, value: &Value, text: &str, _: bool) -> Vec<String> {
+pub(super) fn gate(expect: &Map<String, Value>, value: &Value, text: &str, _: bool) -> Vec<String> {
     let mut failures = Vec::new();
     let mut paths = Map::new();
     for (key, matcher) in expect {
@@ -3738,7 +3811,7 @@ fn text_of(result: &Value) -> String {
 }
 
 /// The text without the orchestrator's "[Game · instance]" line and its notes.
-fn strip_banner(text: &str) -> &str {
+pub(super) fn strip_banner(text: &str) -> &str {
     let trimmed = text.trim_start();
     if trimmed.starts_with('[')
         && let Some(end) = trimmed.find('\n')
@@ -3935,7 +4008,7 @@ fn keep_small(value: Value) -> Value {
     }
 }
 
-fn add_totals(into: &mut Map<String, Value>, from: &Map<String, Value>) {
+pub(super) fn add_totals(into: &mut Map<String, Value>, from: &Map<String, Value>) {
     for (key, value) in from {
         let Some(n) = value.as_f64() else {
             continue;
@@ -4039,7 +4112,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn structured(value: Value) -> Value {
+pub(super) fn structured(value: Value) -> Value {
     let text = value
         .get("summary")
         .and_then(Value::as_str)
@@ -4051,7 +4124,7 @@ fn structured(value: Value) -> Value {
     })
 }
 
-fn error_result(message: &str) -> Value {
+pub(super) fn error_result(message: &str) -> Value {
     json!({
         "content": [{"type": "text", "text": message}],
         "isError": true,
@@ -4088,6 +4161,8 @@ And exactly one of:
      inputLock: "<client instance>" locks that client's keyboard and mouse for the block (bringPlayer
      needs it while the game window has focus) and always gives them back.
   {sleep: seconds}   {note: "text"}
+  {regions: {op: "import" | "export", ...mcmcp_regions' arguments}, instance?}  a region job as one step;
+     keeps its place region by region; result has the totals (chunks.replaced, verify.mismatched, ...)
 
 expect: {"path.in.result": value | {eq, ne, min, max, lt, gt, in, contains, matches, exists, len, minLen, maxLen}}
   tool/job: also text / notText. run: exit (0), stdout / notStdout, json {paths in the last JSON line}.

@@ -114,6 +114,13 @@ Each step does exactly one of these things:
 `sleep`, `note`
 :   `{sleep: seconds}` waits. `{note: "text"}` records a line in the summary, with placeholders filled in.
 
+`regions`
+:   A whole region import or export as one step: `{regions: {op: "import" | "export", ...}, instance?}`,
+    with the arguments `mcmcp_regions` takes. It keeps its place region by region, so a resume carries
+    on from the first region not done, and its result holds the totals (`chunks.replaced`,
+    `verify.mismatched`, ...) for a gate. `mcmcp_regions` submits exactly this; see
+    [Region files](regions.md).
+
 ### Gates
 
 `expect` maps paths in the result to what they must be:
@@ -226,7 +233,8 @@ re-runs only the part of a failed item you name.
 `foreach` items in the same order. It is checked as a submit is, and records are kept by step id.
 
 `cancel` stops it: the call in flight is cancelled, a script's whole process tree is killed, and a
-server job the step started is told to stop.
+server job the step started is told to stop. A `regions` step is the exception: its import in
+flight finishes, and the step stops before the next region.
 
 ## The queue: priority and how many run at once
 

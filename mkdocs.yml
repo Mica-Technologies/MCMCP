@@ -91,6 +91,7 @@ nav:
       - Client vs server endpoint: guide/endpoints.md
       - Running several instances: guide/orchestrator.md
       - Pipelines: guide/pipelines.md
+      - Region files: guide/regions.md
       - Watching game events: guide/events.md
       - Server companion: guide/companion.md
       - Jobs and the emergency stop: guide/jobs.md

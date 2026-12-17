@@ -116,9 +116,22 @@ pub struct StepRecord {
     pub tail: Vec<String>,
     #[serde(default)]
     pub optional: bool,
+    /// A regions step's place, region by region (#260): what a resume carries on from. Kept apart
+    /// from `result`, which is cut to its scalars when large and replaced at the end of each attempt.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub cursor: Value,
 }
 
 impl StepRecord {
+    /// The totals of a step that keeps a cursor (a regions step), one line, shown whole on the
+    /// summary's first line rather than cut with the other steps' lines. `line` stays what it is for
+    /// every step: how it ended, or why it failed.
+    pub fn totals_line(&self) -> Option<&str> {
+        self.cursor
+            .get("line")
+            .and_then(Value::as_str)
+            .filter(|line| !line.is_empty())
+    }
     pub fn new(id: &str) -> Self {
         Self {
             id: id.to_string(),
@@ -133,6 +146,7 @@ impl StepRecord {
             undo: Vec::new(),
             tail: Vec::new(),
             optional: false,
+            cursor: Value::Null,
         }
     }
 }
@@ -302,8 +316,16 @@ impl Run {
         } else {
             String::new()
         };
+        // A region job's totals ride on the first line: it is what wakes the agent (#260).
+        let totals = self
+            .items
+            .iter()
+            .flat_map(|item| item.steps.iter())
+            .find_map(StepRecord::totals_line)
+            .map(|line| format!(" · {line}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "pipeline {}{label}: {}{priority}{at}{elapsed}",
+            "pipeline {}{label}: {}{priority}{at}{elapsed}{totals}",
             self.id,
             self.state.name().to_uppercase()
         ));
@@ -500,7 +522,8 @@ fn item_line(item: &ItemRecord, keyed: bool) -> String {
     let mut failure = None;
     for step in &item.steps {
         let text = match step.status {
-            Status::Ok if step.line.is_empty() => step.id.clone(),
+            // Its totals are on the first line already.
+            Status::Ok if step.line.is_empty() || step.totals_line().is_some() => step.id.clone(),
             Status::Ok => format!("{} {}", step.id, first_chars(&step.line, 60)),
             Status::Failed if step.optional => format!("{} failed (optional)", step.id),
             Status::Failed | Status::Interrupted => {

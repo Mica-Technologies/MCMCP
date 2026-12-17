@@ -113,6 +113,7 @@ mcmcp_compare_instances    # what differs between the connected games
 mcmcp_read_logs            # every game's log, merged in time order and tagged
 mcmcp_tasks                # keep a task list for a job, which you see live in the app
 mcmcp_pipeline             # run a whole build recipe unattended (see Pipelines)
+mcmcp_regions              # import or export Anvil region files on a live server (see Region files)
 ```
 
 **Every result says which instance produced it**, in three places: a prefix on the text, a
@@ -508,6 +509,11 @@ the end. The **Pipelines** tab shows each run live, sorts the list, and archives
 the way. A set number run at once (4 unless you change it, in that tab or with
 `mcmcp-orchestrator pipeline config`); the rest queue by priority (`high`, `normal`, `low`). See
 [Pipelines](pipelines.md#the-queue-priority-and-how-many-run-at-once).
+
+`mcmcp_regions` moves whole chunks between region files on this machine and a running server, as
+a background job: the files go to the server in pieces through the game connection, so a remote
+server works too. A region job is a pipeline of one step, so it shows in the same tab and shares
+the same queue. See [Region files](regions.md).
 
 ## Pointing at things: marks
 
