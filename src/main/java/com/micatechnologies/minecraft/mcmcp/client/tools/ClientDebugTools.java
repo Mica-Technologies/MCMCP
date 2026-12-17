@@ -647,10 +647,30 @@ public final class ClientDebugTools {
         try {
             return capture.run();
         }
+        catch (com.micatechnologies.minecraft.mcmcp.protocol.JsonRpcException e) {
+            // A world starting or stopping holds the client thread for seconds and is over by itself
+            // (#259): a busy tool error that says so and when to look again, not a bare timeout.
+            String world = com.micatechnologies.minecraft.mcmcp.client.ClientBusy.worldChange(Minecraft.getMinecraft());
+            if (e.getCode() != com.micatechnologies.minecraft.mcmcp.protocol.JsonRpcException.REQUEST_TIMED_OUT
+                || world == null) {
+                throw e;
+            }
+            JsonObject busy = new JsonObject();
+            busy.addProperty("reason", "client_world_changing");
+            busy.addProperty("clientBusy", world);
+            busy.addProperty("retryAfterMs", WORLD_CHANGE_RETRY_MILLIS);
+            throw new com.micatechnologies.minecraft.mcmcp.mcp.ToolBusyException("The client is busy ("
+                + world + ") and drew no frame to capture. Nothing was captured. Wait for it, with client_wait "
+                + "waitFor 'worldLoaded' (or until the main menu is up when leaving), then take the screenshot "
+                + "again.", busy, !context.getBoolean("bringPlayer", false));
+        }
         finally {
             CAPTURE_LOCK.unlock();
         }
     }
+
+    /** How long a screenshot refused while a world starts or stops says to wait before retrying. */
+    private static final long WORLD_CHANGE_RETRY_MILLIS = 2000L;
 
     /**
      * Saves the last rendered frame as {@code screenshots/<fileName>}. Client thread only.

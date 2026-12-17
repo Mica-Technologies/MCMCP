@@ -250,6 +250,47 @@ public final class SyntheticMouse {
         public int wheelCancelled;
     }
 
+    /**
+     * How far a gesture has got, readable from any thread while it plays out (#259).
+     *
+     * <p>A click whose press starts a world load never finishes its frames on time: the client thread
+     * is inside the screen's handler for the press, in {@code launchIntegratedServer}, for seconds.
+     * Its caller needs to know that the press went in, which is a fact this class has, rather than
+     * guess from a timeout.
+     */
+    public static final class Progress {
+        private volatile boolean pressSent;
+        private volatile boolean releaseSent;
+        /** When the handlers of the event being delivered were entered; 0 while none is. */
+        private volatile long inHandlerSinceMillis;
+
+        /** Whether the press event has been handed to the screen's input route. */
+        public boolean pressSent() {
+            return pressSent;
+        }
+
+        /** Whether the release event has been handed to the screen's input route. */
+        public boolean releaseSent() {
+            return releaseSent;
+        }
+
+        /** Whether the client thread is inside the handlers of one of this gesture's events now. */
+        public boolean inHandler() {
+            return inHandlerSinceMillis != 0L;
+        }
+    }
+
+    /** The future a gesture completes, carrying its {@link Progress}. */
+    private static final class GestureFuture extends CompletableFuture<Outcome> {
+        final Progress progress = new Progress();
+    }
+
+    /** The progress of a gesture this class started, or null for any other future. Any thread. */
+    @Nullable
+    public static Progress progressOf(@Nullable CompletableFuture<Outcome> future) {
+        return future instanceof GestureFuture ? ((GestureFuture) future).progress : null;
+    }
+
     /** What one frame of a gesture does. */
     private enum Kind {
         /** The cursor is put at the point and a frame drawn, with no event. */
@@ -284,7 +325,7 @@ public final class SyntheticMouse {
         final int button;
         /** How long the cursor stays at the last point once done, for a hover; 0 for none. */
         final long parkMillis;
-        final CompletableFuture<Outcome> future = new CompletableFuture<>();
+        final GestureFuture future = new GestureFuture();
         final Outcome outcome = new Outcome();
         /** The step in force; the first is applied at once, the rest one per frame. */
         int index;
@@ -583,8 +624,16 @@ public final class SyntheticMouse {
         if (FIELD_MOUSE_HANDLED != null) {
             FIELD_MOUSE_HANDLED.setBoolean(screen, false);
         }
+        Progress progress = gesture.future.progress;
+        if (step.kind == Kind.PRESS) {
+            progress.pressSent = true;
+        }
+        else if (step.kind == Kind.RELEASE) {
+            progress.releaseSent = true;
+        }
         // MCMCP's own click, which must not read as a person at the mouse.
         ClientHumanInput.beginSynthetic();
+        progress.inHandlerSinceMillis = System.currentTimeMillis();
         try {
             if (MinecraftForge.EVENT_BUS.post(new GuiScreenEvent.MouseInputEvent.Pre(screen))) {
                 return "MouseInputEvent.Pre";
@@ -599,6 +648,7 @@ public final class SyntheticMouse {
             }
         }
         finally {
+            progress.inHandlerSinceMillis = 0L;
             ClientHumanInput.endSynthetic();
         }
         return null;

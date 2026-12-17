@@ -384,7 +384,10 @@ public final class ClientSequenceTools {
             if (e.getCode() == JsonRpcException.REQUEST_CANCELLED) {
                 throw e;
             }
-            result = ToolResult.error(e.getMessage());
+            // A busy refusal keeps its busy block (reason, retryAfterMs), as the dispatcher answers it.
+            result = e instanceof com.micatechnologies.minecraft.mcmcp.mcp.ToolBusyException
+                ? ((com.micatechnologies.minecraft.mcmcp.mcp.ToolBusyException) e).toResult()
+                : ToolResult.error(e.getMessage());
         }
         catch (Exception e) {
             String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
@@ -406,6 +409,10 @@ public final class ClientSequenceTools {
         boolean ok = !result.isError();
         if (result.isError()) {
             entry.addProperty("error", result.getText());
+            // A step the client was too busy for says so, with when to try again.
+            if (payload.has("busy")) {
+                entry.add("busy", payload.get("busy"));
+            }
         }
         else if (step.expect != null) {
             List<String> mismatches = JsonExpect.mismatches(step.expect, payload);

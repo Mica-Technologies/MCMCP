@@ -5,8 +5,11 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolContext;
 import com.micatechnologies.minecraft.mcmcp.McmcpConfig;
+import com.micatechnologies.minecraft.mcmcp.client.ClientBusy;
 import com.micatechnologies.minecraft.mcmcp.client.ClientCamera;
+import com.micatechnologies.minecraft.mcmcp.client.ClientConnections;
 import com.micatechnologies.minecraft.mcmcp.client.SyntheticMouse;
+import com.micatechnologies.minecraft.mcmcp.protocol.JsonRpcException;
 import com.micatechnologies.minecraft.mcmcp.json.Json;
 import com.micatechnologies.minecraft.mcmcp.json.JsonSchema;
 import com.micatechnologies.minecraft.mcmcp.mcp.McpRegistry;
@@ -32,13 +35,24 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiChat;
 import net.minecraft.client.gui.GuiControls;
+import net.minecraft.client.gui.GuiCustomizeSkin;
 import net.minecraft.client.gui.GuiIngameMenu;
+import net.minecraft.client.gui.GuiLanguage;
+import net.minecraft.client.gui.GuiMainMenu;
+import net.minecraft.client.gui.GuiMultiplayer;
 import net.minecraft.client.gui.GuiOptions;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.GuiScreenOptionsSounds;
+import net.minecraft.client.gui.GuiScreenResourcePacks;
+import net.minecraft.client.gui.GuiShareToLan;
 import net.minecraft.client.gui.GuiVideoSettings;
 import net.minecraft.client.gui.GuiTextField;
+import net.minecraft.client.gui.GuiWorldSelection;
 import net.minecraft.client.gui.ScaledResolution;
+import net.minecraft.client.gui.ScreenChatOptions;
+import net.minecraft.client.gui.achievement.GuiStats;
+import net.minecraft.client.gui.advancements.GuiScreenAdvancements;
+import net.minecraft.server.integrated.IntegratedServer;
 import net.minecraft.client.tutorial.TutorialSteps;
 import net.minecraftforge.fml.client.FMLClientHandler;
 import net.minecraftforge.fml.client.GuiModList;
@@ -250,6 +264,77 @@ public final class ClientGuiTools {
         long framesTimeoutMillis = CLICK_FRAMES_TIMEOUT_MILLIS;
         /** Whether an unchanged screen is worth a note: so for a click, not for a scroll or hover. */
         boolean expectChange = true;
+        /**
+         * Whether a click delivered before the client thread went busy is answered ok with
+         * {@code clientBusy} (#259), rather than failing on the follow-up that could not run. Clicks
+         * only: a scroll or drag reads the lists afterwards and has nothing to say without them.
+         */
+        boolean busyIsOk;
+        /**
+         * Set on the client thread just before a press or a {@code mouseClicked} is handed to the
+         * screen in the starting task itself, so a timeout of that task can tell a click whose handler
+         * is running (and holding the thread) from one that never started.
+         */
+        volatile boolean handedToScreen;
+        /** Set when the starting task timed out after handing the click to the screen. Worker only. */
+        @Nullable
+        String clientBusy;
+    }
+
+    /** Whether a JSON-RPC error from {@code onGameThread} is the client bridge's timeout. */
+    private static boolean isClientTimeout(JsonRpcException e) {
+        return e.getCode() == JsonRpcException.REQUEST_TIMED_OUT;
+    }
+
+    /**
+     * The reply for a click that was delivered, after which the client thread went busy before the
+     * screen could be read (#259): ok, with what is known about why. A sequence with stop_on_fail goes
+     * on to its next step, which is usually a client_wait for the world.
+     */
+    private static JsonObject busyAfterClick(PendingClick pending, boolean clickHandlerRunning) {
+        JsonObject result = new JsonObject();
+        result.addProperty("screenBefore", pending.screenBefore);
+        result.addProperty("clientBusy", pending.clientBusy != null ? pending.clientBusy
+            : ClientBusy.afterClick(ClientBusy.worldChange(Minecraft.getMinecraft()), clickHandlerRunning));
+        // Written by the starting task before it handed the click over, and not after, so it is
+        // read here with nothing still writing to it.
+        for (Map.Entry<String, JsonElement> entry : pending.json.entrySet()) {
+            result.add(entry.getKey(), entry.getValue());
+        }
+        return result;
+    }
+
+    /**
+     * The sentence after "Clicked ...": the screen now open, or that the client went busy before it
+     * could be read.
+     */
+    private static String afterClickText(JsonObject result) {
+        if (result.has("clientBusy")) {
+            return " The client thread went busy right after it (" + result.get("clientBusy").getAsString()
+                + "), so the screen after it was not read; wait with client_wait before the next step.";
+        }
+        return " Screen is now " + result.get("screenName").getAsString() + ".";
+    }
+
+    /**
+     * Runs a click's starting task. When that task itself hands the click to the screen ('press', or the
+     * {@code mouseClicked} fallback) and the screen's handler holds the client thread past the timeout,
+     * the click was delivered: the holder comes back with {@code clientBusy} set, and
+     * {@link #finishClick} answers it with {@link #busyAfterClick}.
+     */
+    private static PendingClick startOnGameThread(ToolContext context, PendingClick holder,
+                                                  Callable<PendingClick> start) {
+        try {
+            return context.onGameThread(start);
+        }
+        catch (JsonRpcException e) {
+            if (!holder.busyIsOk || !isClientTimeout(e) || !holder.handedToScreen) {
+                throw e;
+            }
+            holder.future = null;
+            holder.clientBusy = ClientBusy.afterClick(ClientBusy.worldChange(Minecraft.getMinecraft()), true);
+            return holder;
+        }
     }
 
     /**
@@ -286,8 +371,9 @@ public final class ClientGuiTools {
                 + "GuiScreen.mouseClicked on this Minecraft build; GUI clicking is unavailable.");
         }
         int[] gui = SyntheticMouse.toGui(screen, lwjglX, lwjglY);
-        mouseClicked.invoke(screen, gui[0], gui[1], button);
         pending.json.addProperty("via", "mouseClicked");
+        pending.handedToScreen = true;
+        mouseClicked.invoke(screen, gui[0], gui[1], button);
     }
 
     /**
@@ -296,22 +382,44 @@ public final class ClientGuiTools {
      */
     private static JsonObject finishClick(ToolContext context, final PendingClick pending)
         throws Exception {
+        if (pending.clientBusy != null) {
+            return busyAfterClick(pending, true);
+        }
         if (pending.future != null) {
+            // What the gesture has done so far, from SyntheticMouse itself: the only honest ground for
+            // calling a click delivered when its frames or the read after it cannot run (#259).
+            SyntheticMouse.Progress progress = SyntheticMouse.progressOf(pending.future);
             SyntheticMouse.Outcome outcome;
             try {
                 outcome = pending.future.get(pending.framesTimeoutMillis, TimeUnit.MILLISECONDS);
             }
             catch (TimeoutException noFrames) {
+                if (pending.busyIsOk && progress != null && progress.inHandler()) {
+                    // The client thread is inside the screen's own handler for this click's press or
+                    // release, and still there: the click went in and started something long, such as
+                    // a world load. A task queued now would only time out behind it.
+                    return busyAfterClick(pending, true);
+                }
                 // No frame drawn in time: finish what is left in one task, which is still right for
                 // most screens, rather than fail a click that may already be half delivered.
-                context.onGameThread(new Callable<Void>() {
-                    @Override
-                    public Void call() {
-                        SyntheticMouse.finishNow();
-                        return null;
+                try {
+                    context.onGameThread(new Callable<Void>() {
+                        @Override
+                        public Void call() {
+                            SyntheticMouse.finishNow();
+                            return null;
+                        }
+                    });
+                    outcome = pending.future.get(pending.framesTimeoutMillis, TimeUnit.MILLISECONDS);
+                }
+                catch (JsonRpcException | TimeoutException stillBusy) {
+                    boolean timedOut = !(stillBusy instanceof JsonRpcException)
+                        || isClientTimeout((JsonRpcException) stillBusy);
+                    if (pending.busyIsOk && timedOut && progress != null && progress.pressSent()) {
+                        return busyAfterClick(pending, progress.inHandler());
                     }
-                });
-                outcome = pending.future.get(pending.framesTimeoutMillis, TimeUnit.MILLISECONDS);
+                    throw stillBusy;
+                }
             }
             catch (ExecutionException failed) {
                 Throwable cause = failed.getCause();
@@ -337,7 +445,17 @@ public final class ClientGuiTools {
                 return json;
             }
         };
-        JsonObject result = context.onGameThread(describe);
+        JsonObject result;
+        try {
+            result = context.onGameThread(describe);
+        }
+        catch (JsonRpcException e) {
+            // The click has played out in full; only the look at the screen after it could not run.
+            if (pending.busyIsOk && isClientTimeout(e)) {
+                return busyAfterClick(pending, false);
+            }
+            throw e;
+        }
         // Some buttons only send a packet, and the screen changes when the server answers (#172):
         // Respawn closed GuiGameOver a tick or more after the click, and the reply had already said
         // nothing changed. Waited for here, ending the moment the screen changes.
@@ -348,7 +466,15 @@ public final class ClientGuiTools {
             && System.currentTimeMillis() - started < waitMillis) {
             context.getCancellation().throwIfCancelled();
             Thread.sleep(25L);
-            result = context.onGameThread(describe);
+            try {
+                result = context.onGameThread(describe);
+            }
+            catch (JsonRpcException e) {
+                if (pending.busyIsOk && isClientTimeout(e)) {
+                    return busyAfterClick(pending, false);
+                }
+                throw e;
+            }
         }
         if (waitMillis > 0) {
             result.addProperty("waitedMs", System.currentTimeMillis() - started);
@@ -866,7 +992,11 @@ public final class ClientGuiTools {
                         + "click. Call client_gui_widgets to see what is available.");
                 }
 
-                final PendingClick pending = context.onGameThread(new Callable<PendingClick>() {
+                // Made here, not in the task, so a task that times out after handing the click to
+                // the screen still leaves what it knew (#259).
+                final PendingClick started = new PendingClick();
+                started.busyIsOk = true;
+                final PendingClick pending = startOnGameThread(context, started, new Callable<PendingClick>() {
                     @Override
                     public PendingClick call() throws Exception {
                         Minecraft mc = Minecraft.getMinecraft();
@@ -896,15 +1026,20 @@ public final class ClientGuiTools {
                         int mouseY = target.y + target.height / 2;
 
                         String clickedLabel = target.displayString;
-                        PendingClick started = new PendingClick();
+                        // Written before the click is handed over: once it is, a handler that holds
+                        // the thread may leave the worker reading these while this task is still out.
+                        started.json.addProperty("clickedLabel", clickedLabel);
+                        started.json.addProperty("clickedAtX", mouseX);
+                        started.json.addProperty("clickedAtY", mouseY);
                         if (press) {
                             started.screenBefore = screen.getClass().getSimpleName();
+                            started.json.addProperty("via", "press");
+                            started.handedToScreen = true;
                             if (!pressButton(screen, target)) {
                                 throw new IllegalStateException("Button '" + clickedLabel + "' "
                                     + "refused the press: its own mousePressed said no, or a mod "
                                     + "cancelled it.");
                             }
-                            started.json.addProperty("via", "press");
                         }
                         else {
                             // Button positions are in the screen's own coordinates, so they convert
@@ -912,9 +1047,6 @@ public final class ClientGuiTools {
                             int[] point = SyntheticMouse.fromGui(screen, mouseX, mouseY);
                             startClick(started, screen, point[0], point[1], 0);
                         }
-                        started.json.addProperty("clickedLabel", clickedLabel);
-                        started.json.addProperty("clickedAtX", mouseX);
-                        started.json.addProperty("clickedAtY", mouseY);
                         return started;
                     }
                 });
@@ -923,7 +1055,7 @@ public final class ClientGuiTools {
                 JsonObject result = finishClick(context, pending);
 
                 return ToolResult.text("Clicked '" + result.get("clickedLabel").getAsString()
-                    + "'. Screen is now " + result.get("screenName").getAsString() + "."
+                    + "'." + afterClickText(result)
                     + cancelledNote(result))
                     .withStructured(result);
             })
@@ -1045,7 +1177,10 @@ public final class ClientGuiTools {
                 final boolean hover = context.getBoolean("hover", false);
                 final long holdMillis = context.getBoundedInt("holdMs", 5000, 0, MAX_HOVER_HOLD_MILLIS);
 
-                final PendingClick pending = context.onGameThread(new Callable<PendingClick>() {
+                // Made here, not in the task, for the reason client_gui_click's is (#259).
+                final PendingClick started = new PendingClick();
+                started.busyIsOk = !hover;
+                final PendingClick pending = startOnGameThread(context, started, new Callable<PendingClick>() {
                     @Override
                     public PendingClick call() throws Exception {
                         Minecraft mc = Minecraft.getMinecraft();
@@ -1062,7 +1197,6 @@ public final class ClientGuiTools {
                             : SyntheticMouse.fromPixel(x, y);
                         int[] gui = SyntheticMouse.toGui(screen, point[0], point[1]);
 
-                        PendingClick started = new PendingClick();
                         started.json.addProperty("handlesOwnMouseInput",
                             SyntheticMouse.overridesHandleMouseInput(screen));
                         started.json.addProperty("clickedGuiX", gui[0]);
@@ -1107,8 +1241,8 @@ public final class ClientGuiTools {
                 }
 
                 return ToolResult.text("Clicked at gui(" + result.get("clickedGuiX").getAsInt() + ", "
-                    + result.get("clickedGuiY").getAsInt() + "). Screen is now "
-                    + result.get("screenName").getAsString() + "." + cancelledNote(result))
+                    + result.get("clickedGuiY").getAsInt() + ")." + afterClickText(result)
+                    + cancelledNote(result))
                     .withStructured(result);
             })
             .build());
@@ -1951,19 +2085,104 @@ public final class ClientGuiTools {
         return config;
     }
 
+    /** GuiOptions' own id for its Video Settings button. */
+    private static final int OPTIONS_VIDEO_BUTTON_ID = 101;
+
+    /**
+     * The screen {@code screen} names, made as the button that opens it makes it, with {@code parent}
+     * as the screen to return to. Client thread. Not for 'video', which goes through the Options
+     * screen's own button ({@link #openVideoThroughOptions}).
+     */
+    private static GuiScreen makeScreen(Minecraft mc, String screen, @Nullable GuiScreen parent, String text,
+                                        @Nullable String modId) {
+        switch (screen) {
+            case "pause":
+                return new GuiIngameMenu();
+            case "chat":
+                return new GuiChat(text);
+            case "options":
+                return new GuiOptions(parent, mc.gameSettings);
+            case "sound":
+                return new GuiScreenOptionsSounds(parent, mc.gameSettings);
+            case "controls":
+                return new GuiControls(parent, mc.gameSettings);
+            case "mods":
+                return new GuiModList(parent);
+            case "mod_config":
+                return modConfigScreen(modId, parent);
+            case "main":
+                return new GuiMainMenu();
+            case "singleplayer":
+                return new GuiWorldSelection(parent);
+            case "multiplayer":
+                return new GuiMultiplayer(parent);
+            case "language":
+                // The Options screen saves before each of its sub-screens; so does this.
+                mc.gameSettings.saveOptions();
+                return new GuiLanguage(parent, mc.gameSettings, mc.getLanguageManager());
+            case "resource_packs":
+                mc.gameSettings.saveOptions();
+                return new GuiScreenResourcePacks(parent);
+            case "skin":
+                mc.gameSettings.saveOptions();
+                return new GuiCustomizeSkin(parent);
+            case "chat_options":
+                mc.gameSettings.saveOptions();
+                return new ScreenChatOptions(parent, mc.gameSettings);
+            case "advancements":
+                return new GuiScreenAdvancements(mc.player.connection.getAdvancementManager());
+            case "statistics":
+                return new GuiStats(parent, mc.player.getStatFileWriter());
+            case "lan":
+                return new GuiShareToLan(parent);
+            default:
+                throw new IllegalArgumentException("Unknown screen '" + screen + "'.");
+        }
+    }
+
+    /**
+     * Opens Video Settings the way a person does: the Options screen, then its Video Settings button
+     * pressed through {@link #pressButton}, so a mod that swaps the video screen in
+     * {@code GuiOptions.actionPerformed} or in Forge's button event (Celeritas does) is honoured
+     * (#259). Its Done then returns to Options. Falls back to vanilla's screen made directly, saying
+     * so, when the Options screen open is not vanilla's or has no such button. Client thread.
+     *
+     * @return how it was opened: "options button" or "direct"
+     */
+    private static String openVideoThroughOptions(Minecraft mc, @Nullable GuiScreen parent) throws Exception {
+        GuiOptions options = new GuiOptions(parent, mc.gameSettings);
+        mc.displayGuiScreen(options);
+        GuiScreen shown = mc.currentScreen;
+        if (shown instanceof GuiOptions) {
+            for (GuiButton button : buttonsOf(shown)) {
+                if (button.id == OPTIONS_VIDEO_BUTTON_ID && button.visible && button.enabled) {
+                    pressButton(shown, button);
+                    // Pressed, or taken by a mod in the button event: either way the screen open now
+                    // is what that button shows in this game.
+                    if (mc.currentScreen != shown) {
+                        return "options button";
+                    }
+                    break;
+                }
+            }
+        }
+        mc.displayGuiScreen(new GuiVideoSettings(parent, mc.gameSettings));
+        return "direct";
+    }
+
     private static void registerGuiOpen() {
         McpRegistry.registerTool(McpTool.named("client_gui_open")
             .title("Open a screen")
-            .description("Open a vanilla screen, which the other client_gui_* tools can then drive: "
-                + "'pause' (the Escape menu; pauses singleplayer), 'options', 'sound', 'controls', "
-                + "'video', or 'chat' (optionally prefilled with 'text'); 'mods' (the mod list), or "
-                + "'mod_config' with 'modId' for that mod's own Config screen, as its Config button "
-                + "opens it. The options screens return to the screen that was open, or to the game, "
-                + "on Done.\n\n"
+            .description("Open a screen as its own button would, for the other client_gui_* tools to "
+                + "drive; a mod that replaces it still does. In a world: 'pause', 'chat' (prefilled with "
+                + "'text'), 'advancements', 'statistics', 'lan'. Without one: 'main', 'singleplayer', "
+                + "'multiplayer'. Anywhere: 'options', 'sound', 'controls', 'video' (through the Options "
+                + "button, so a mod's video screen shows), 'language', 'resource_packs', 'skin', "
+                + "'chat_options', 'mods', 'mod_config' with 'modId'. Done returns to the screen that was "
+                + "open.\n\n"
                 + "To change a setting without clicking through a screen, use client_options.")
             .schema(JsonSchema.object()
-                .enumeration("screen", "Which screen to open.",
-                    "pause", "options", "sound", "controls", "video", "chat", "mods", "mod_config")
+                .enumeration("screen", "Which screen to open.", OpenableScreens.ALL.toArray(new String[0]))
                 .string("text", "chat: text to prefill the chat box with, e.g. '/'.")
                 .string("modId", "mod_config: the mod id, as game_list_mods reports it.")
                 .required("screen")
@@ -1976,10 +2195,8 @@ public final class ClientGuiTools {
                 }
                 final String screen = context.requireString("screen");
                 final String text = context.getString("text", "");
-                if (!Arrays.asList("pause", "options", "sound", "controls", "video", "chat", "mods",
-                    "mod_config").contains(screen)) {
-                    return ToolResult.error("Unknown screen '" + screen + "'; use pause, options, "
-                        + "sound, controls, video, chat, mods or mod_config.");
+                if (!OpenableScreens.isOpenable(screen)) {
+                    return ToolResult.error(OpenableScreens.unknownScreen(screen));
                 }
                 final String modId = context.getString("modId", null);
                 if ("mod_config".equals(screen) && modId == null) {
@@ -1988,44 +2205,46 @@ public final class ClientGuiTools {
 
                 JsonObject result = context.onGameThread(new Callable<JsonObject>() {
                     @Override
-                    public JsonObject call() {
+                    public JsonObject call() throws Exception {
                         Minecraft mc = Minecraft.getMinecraft();
+                        boolean inWorld = mc.world != null && mc.player != null;
+                        IntegratedServer server = mc.getIntegratedServer();
+                        String refusal = OpenableScreens.openRefusal(screen, inWorld,
+                            !inWorld && !ClientConnections.open(mc).isEmpty(),
+                            mc.isSingleplayer(), server != null && server.getPublic());
+                        if (refusal != null) {
+                            JsonObject refused = new JsonObject();
+                            refused.addProperty("refused", refusal);
+                            return refused;
+                        }
                         GuiScreen parent = mc.currentScreen;
-                        GuiScreen opened;
-                        if ("pause".equals(screen) || "chat".equals(screen)) {
-                            ClientStateTools.requireInWorld();
-                            opened = "pause".equals(screen) ? new GuiIngameMenu() : new GuiChat(text);
-                        }
-                        else if ("options".equals(screen)) {
-                            opened = new GuiOptions(parent, mc.gameSettings);
-                        }
-                        else if ("sound".equals(screen)) {
-                            opened = new GuiScreenOptionsSounds(parent, mc.gameSettings);
-                        }
-                        else if ("controls".equals(screen)) {
-                            opened = new GuiControls(parent, mc.gameSettings);
-                        }
-                        else if ("mods".equals(screen)) {
-                            opened = new GuiModList(parent);
-                        }
-                        else if ("mod_config".equals(screen)) {
-                            opened = modConfigScreen(modId, parent);
+                        String screenBefore = parent == null ? "none" : parent.getClass().getSimpleName();
+                        GuiScreen opened = null;
+                        String via = null;
+                        if ("video".equals(screen)) {
+                            via = openVideoThroughOptions(mc, parent);
                         }
                         else {
-                            opened = new GuiVideoSettings(parent, mc.gameSettings);
+                            opened = makeScreen(mc, screen, parent, text, modId);
+                            mc.displayGuiScreen(opened);
                         }
-                        String screenBefore = parent == null ? "none" : parent.getClass().getSimpleName();
-                        mc.displayGuiScreen(opened);
 
                         // GuiOpenEvent lets a mod replace or cancel the screen, so report what is
                         // actually open rather than what was asked for.
                         JsonObject json = describeScreen(mc.currentScreen);
-                        json.addProperty("opened", mc.currentScreen == opened);
+                        json.addProperty("opened", opened == null ? mc.currentScreen != null
+                            : mc.currentScreen == opened);
+                        if (via != null) {
+                            json.addProperty("via", via);
+                        }
                         json.addProperty("screenBefore", screenBefore);
                         json.addProperty("paused", mc.isGamePaused());
                         return json;
                     }
                 });
+                if (result.has("refused")) {
+                    return ToolResult.error(result.get("refused").getAsString());
+                }
                 return ToolResult.text(result.get("opened").getAsBoolean()
                     ? "Opened " + result.get("screenName").getAsString() + "."
                     : "Asked for '" + screen + "', but " + result.get("screenName").getAsString()

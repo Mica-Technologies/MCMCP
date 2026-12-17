@@ -124,6 +124,11 @@ public final class ClientStartupQuery {
         launching = value;
     }
 
+    /** Whether a world launch MCMCP started is running. Any thread. */
+    public static boolean isLaunching() {
+        return launching;
+    }
+
     /** Queues work for the client thread, to run when the prompt is next drawn or the next tick. */
     public static void submit(Runnable task) {
         register();

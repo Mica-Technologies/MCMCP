@@ -3,6 +3,8 @@ package com.micatechnologies.minecraft.mcmcp.client.tools;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.micatechnologies.minecraft.mcmcp.McmcpConfig;
+import com.micatechnologies.minecraft.mcmcp.client.ClientBusy;
+import com.micatechnologies.minecraft.mcmcp.client.ClientConnections;
 import com.micatechnologies.minecraft.mcmcp.client.ClientDeferredTasks;
 import com.micatechnologies.minecraft.mcmcp.client.ClientStartupQuery;
 import com.micatechnologies.minecraft.mcmcp.json.JsonSchema;
@@ -94,6 +96,8 @@ public final class ClientWorldTools {
         // Eager, so the event-bus subscription happens on the thread that sets tools up rather
         // than lazily from whichever MCP handler thread first leaves a world.
         ClientDeferredTasks.register();
+        // Eager too: a connection made before the first world tool runs must still be seen (#255).
+        ClientConnections.register();
         registerWorldList();
         registerWorldCreate();
         registerWorldLoad();
@@ -161,7 +165,8 @@ public final class ClientWorldTools {
     private static void registerWorldCreate() {
         McpRegistry.registerTool(McpTool.named("client_world_create")
             .title("Create a singleplayer world")
-            .description("Create a new singleplayer world and load into it.\n\n"
+            .description("Create a new singleplayer world and load into it. Any world or server is left "
+                + "first, as client_world_load leaves it.\n\n"
                 + "This writes a new save directory and is not undone by leaving the world. An "
                 + "existing save with the same name is never overwritten — the folder gets a suffix "
                 + "instead, and the reply says which folder was actually used.\n\n"
@@ -241,8 +246,9 @@ public final class ClientWorldTools {
                 // Read before the launch is scheduled: launchIntegratedServer holds the client thread
                 // for seconds, and a game-thread call queued behind it would time out.
                 final boolean pauses = pausesOnLostFocus(context);
-                // Also tears down any world already loaded, so this doubles as "leave and start
-                // fresh" without the caller having to sequence it.
+                final JsonObject leaving = leavingFirst(context);
+                // Also tears down any world already loaded, and closes every connection (#255), so
+                // this doubles as "leave and start fresh" without the caller having to sequence it.
                 launchFromTick(folderName, name, settings);
 
                 JsonObject result = new JsonObject();
@@ -255,6 +261,9 @@ public final class ClientWorldTools {
                 result.addProperty("hardcore", hardcore);
                 result.addProperty("cheats", allowCheats && !hardcore);
                 result.addProperty("loadingStarted", true);
+                if (leaving != null) {
+                    result.add("leftFirst", leaving);
+                }
                 if (pauses) {
                     result.addProperty("pausesOnLostFocus", true);
                 }
@@ -378,7 +387,8 @@ public final class ClientWorldTools {
             .title("Load a singleplayer world")
             .description("Load an existing singleplayer world by its folder name, as listed by "
                 + "client_world_list.\n\n"
-                + "Any world currently loaded is left first. Loading takes a few seconds and the "
+                + "Any world or server is left first, and every connection closed, a login in progress "
+                + "included ('leftFirst' says what). Loading takes a few seconds and the "
                 + "client shows a progress screen while it happens, so wait for a world to be present "
                 + "before acting — client_wait with waitFor 'worldLoaded' does exactly that.\n\n"
                 + "A world saved with different mods makes Forge stop the load and ask whether to "
@@ -442,6 +452,7 @@ public final class ClientWorldTools {
                 // Read before the launch is scheduled: launchIntegratedServer holds the client thread
                 // for seconds, and a game-thread call queued behind it would time out.
                 final boolean pauses = pausesOnLostFocus(context);
+                final JsonObject leaving = leavingFirst(context);
                 // Armed, or disarmed, before the launch is scheduled: the prompt can appear before
                 // anything else here runs again.
                 ClientStartupQuery.arm("report".equals(onModMismatch) ? null : onModMismatch);
@@ -454,6 +465,9 @@ public final class ClientWorldTools {
                 result.addProperty("displayName", displayName);
                 result.addProperty("loadingStarted", true);
                 result.addProperty("onModMismatch", onModMismatch);
+                if (leaving != null) {
+                    result.add("leftFirst", leaving);
+                }
                 if (pauses) {
                     result.addProperty("pausesOnLostFocus", true);
                 }
@@ -476,7 +490,8 @@ public final class ClientWorldTools {
             .description("Disconnect from the current world or server and return to the main menu.\n\n"
                 + "Singleplayer worlds are saved on the way out, the same as choosing 'Save and Quit "
                 + "to Title'. On a multiplayer server this is a normal disconnect, the counterpart of "
-                + "client_connect.")
+                + "client_connect. A login in progress, or a connection left open behind a world, is "
+                + "closed too ('closedConnections').")
             .schema(JsonSchema.noArguments())
             .clientOnly()
             .handler(context -> {
@@ -486,10 +501,13 @@ public final class ClientWorldTools {
                 }
 
                 JsonObject result = leaveLoadedWorld(context);
+                int closed = result.has("closedConnections") ? result.get("closedConnections").getAsInt() : 0;
 
-                return ToolResult.text(result.get("left").getAsBoolean()
+                return ToolResult.text((result.get("left").getAsBoolean()
                     ? "Left the world; back at the main menu."
-                    : "No world was loaded.")
+                    : closed > 0 ? "No world was loaded." : "No world was loaded, and no connection was open.")
+                    + (closed > 0 ? " Closed " + closed + " other connection(s): a login in progress, or one "
+                        + "left open behind a world." : ""))
                     .withStructured(result);
             })
             .build());
@@ -529,6 +547,13 @@ public final class ClientWorldTools {
         ClientDeferredTasks.runNextTick(new Runnable() {
             @Override
             public void run() {
+                // Left first, as Disconnect then Singleplayer would leave it (#255).
+                // launchIntegratedServer's own loadWorld(null) drops the server connection without
+                // closing it, and that connection then goes on running behind the new world.
+                Minecraft mc = Minecraft.getMinecraft();
+                if (mc.world != null || !ClientConnections.open(mc).isEmpty()) {
+                    leaveFromTick();
+                }
                 ClientStartupQuery.markLaunching(true);
                 try {
                     Minecraft.getMinecraft().launchIntegratedServer(folderName, displayName, settings);
@@ -536,6 +561,17 @@ public final class ClientWorldTools {
                 finally {
                     ClientStartupQuery.markLaunching(false);
                 }
+            }
+        });
+    }
+
+    /** {@link #whatIsLeft}, read on the client thread. */
+    @Nullable
+    private static JsonObject leavingFirst(ToolContext context) throws Exception {
+        return context.onGameThread(new Callable<JsonObject>() {
+            @Override
+            public JsonObject call() {
+                return whatIsLeft(Minecraft.getMinecraft());
             }
         });
     }
@@ -550,12 +586,69 @@ public final class ClientWorldTools {
         });
     }
 
+    /**
+     * What a world load or connect is about to leave, for its reply: {@code {"world": "singleplayer" |
+     * "multiplayer", "otherConnections": n}}, or null when there is nothing. Client thread.
+     */
+    @Nullable
+    private static JsonObject whatIsLeft(Minecraft mc) {
+        int others = ClientConnections.others(mc).size();
+        if (mc.world == null && others == 0) {
+            return null;
+        }
+        JsonObject json = new JsonObject();
+        if (mc.world != null) {
+            json.addProperty("world", mc.isSingleplayer() ? "singleplayer" : "multiplayer");
+        }
+        if (others > 0) {
+            json.addProperty("otherConnections", others);
+        }
+        return json;
+    }
+
+    /**
+     * Leaves the world, and closes every connection the client has open, as the pause menu's
+     * Disconnect button does and more (#255). Client tick only, never the scheduled-task drain: see
+     * {@link #leaveLoadedWorld} and {@link ClientDeferredTasks}.
+     *
+     * <ol>
+     *   <li>Every connection but the world's own is closed first, a login on screen included: a stray
+     *       one's packets are applied to {@code mc.world}, which after {@code loadWorld(null)} is null,
+     *       and that is the "Error executing task" NullPointerExceptions quitting wrote in #255.</li>
+     *   <li>The world is left: the quit sent, the integrated server waited for, {@code loadWorld(null)}.</li>
+     *   <li>Anything still open is closed.</li>
+     * </ol>
+     *
+     * {@code closeChannel} waits for Netty to close each channel, so all of them are closed when this
+     * returns.
+     *
+     * @return how many connections besides the world's own were closed
+     */
+    private static int leaveFromTick() {
+        Minecraft mc = Minecraft.getMinecraft();
+        ClientBusy.markLeaving(true);
+        try {
+            int closed = ClientConnections.closeAllBut(mc, ClientConnections.current(mc));
+            if (mc.world != null) {
+                leaveWorldFromTick(mc);
+            }
+            closed += ClientConnections.closeAllBut(mc, null);
+            return closed;
+        }
+        finally {
+            ClientBusy.markLeaving(false);
+        }
+    }
+
     static JsonObject leaveLoadedWorld(ToolContext context) throws Exception {
         JsonObject result = context.onGameThread(new Callable<JsonObject>() {
             @Override
             public JsonObject call() {
                 Minecraft mc = Minecraft.getMinecraft();
                 JsonObject json = new JsonObject();
+                // A login in progress, or a connection left running behind a world (#255), is left
+                // too, world or no world.
+                json.addProperty("connections", ClientConnections.open(mc).size());
                 if (mc.world == null) {
                     json.addProperty("left", false);
                     json.addProperty("note", "No world was loaded.");
@@ -568,7 +661,9 @@ public final class ClientWorldTools {
             }
         });
 
-        if (result.get("left").getAsBoolean()) {
+        boolean anyConnection = result.remove("connections").getAsInt() > 0;
+        if (result.get("left").getAsBoolean() || anyConnection) {
+            final int[] closed = new int[1];
             // The leave itself must NOT run from the scheduled-task queue. Minecraft drains
             // that queue while holding its lock, and leaving blocks the client thread until
             // Netty finishes closing the channel -- during which Netty fires
@@ -580,59 +675,69 @@ public final class ClientWorldTools {
             ClientDeferredTasks.runNextTick(new Runnable() {
                 @Override
                 public void run() {
+                    closed[0] = leaveFromTick();
                     Minecraft mc = Minecraft.getMinecraft();
                     if (mc.world == null) {
-                        return;
+                        mc.displayGuiScreen(new GuiMainMenu());
                     }
-                    // sendQuittingDisconnectingPacket is what tells an integrated server to
-                    // save and shut down. Skipping it and calling loadWorld(null) alone
-                    // leaves the server thread running and the save incomplete.
-                    mc.world.sendQuittingDisconnectingPacket();
-
-                    // Then wait for the integrated server to actually be down before
-                    // loadWorld(null). IntegratedServer.initiateShutdown, which loadWorld
-                    // calls, reads:
-                    //
-                    //     if (isServerRunning())
-                    //     Futures.getUnchecked(this.addScheduledTask(...));
-                    //
-                    // which races: if the server is still "running" when that check runs
-                    // but its thread exits before the task is picked up, the task never
-                    // executes and getUnchecked parks the client thread forever. Waiting
-                    // here makes isServerRunning() false by the time loadWorld looks, so
-                    // the guard skips the await entirely and the race cannot happen.
-                    //
-                    // The wait is bounded, and the server saves on its own thread without
-                    // needing this one, so blocking the tick briefly is safe.
-                    //
-                    // Not while the game is paused (a pause menu open). A paused integrated server
-                    // reads no packets, so it would never stop and this waited out all 120 s. The
-                    // race cannot happen then either: the server is not going to exit, and it still
-                    // runs loadWorld's scheduled task while paused, as vanilla's "Save and Quit to
-                    // Title" relies on.
-                    IntegratedServer server = mc.getIntegratedServer();
-                    if (server != null) {
-                        long deadline = System.currentTimeMillis()
-                            + (mc.isGamePaused() ? PAUSED_SERVER_STOP_WAIT_MILLIS : SERVER_STOP_WAIT_MILLIS);
-                        while (server.isServerRunning()
-                            && System.currentTimeMillis() < deadline) {
-                            try {
-                                Thread.sleep(SERVER_STOP_POLL_MILLIS);
-                            }
-                            catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                break;
-                            }
-                        }
-                    }
-
-                    mc.loadWorld(null);
-                    mc.displayGuiScreen(new GuiMainMenu());
                 }
             }).get(WORLD_LEAVE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+            if (closed[0] > 0) {
+                result.addProperty("closedConnections", closed[0]);
+            }
         }
 
         return result;
+    }
+
+    /**
+     * The world half of {@link #leaveFromTick}: what "Save and Quit to Title" and Disconnect do, with
+     * the wait for the integrated server explained below. Client tick only.
+     */
+    private static void leaveWorldFromTick(Minecraft mc) {
+        // sendQuittingDisconnectingPacket is what tells an integrated server to
+        // save and shut down. Skipping it and calling loadWorld(null) alone
+        // leaves the server thread running and the save incomplete.
+        mc.world.sendQuittingDisconnectingPacket();
+
+        // Then wait for the integrated server to actually be down before
+        // loadWorld(null). IntegratedServer.initiateShutdown, which loadWorld
+        // calls, reads:
+        //
+        //     if (isServerRunning())
+        //     Futures.getUnchecked(this.addScheduledTask(...));
+        //
+        // which races: if the server is still "running" when that check runs
+        // but its thread exits before the task is picked up, the task never
+        // executes and getUnchecked parks the client thread forever. Waiting
+        // here makes isServerRunning() false by the time loadWorld looks, so
+        // the guard skips the await entirely and the race cannot happen.
+        //
+        // The wait is bounded, and the server saves on its own thread without
+        // needing this one, so blocking the tick briefly is safe.
+        //
+        // Not while the game is paused (a pause menu open). A paused integrated server
+        // reads no packets, so it would never stop and this waited out all 120 s. The
+        // race cannot happen then either: the server is not going to exit, and it still
+        // runs loadWorld's scheduled task while paused, as vanilla's "Save and Quit to
+        // Title" relies on.
+        IntegratedServer server = mc.getIntegratedServer();
+        if (server != null) {
+            long deadline = System.currentTimeMillis()
+                + (mc.isGamePaused() ? PAUSED_SERVER_STOP_WAIT_MILLIS : SERVER_STOP_WAIT_MILLIS);
+            while (server.isServerRunning()
+                && System.currentTimeMillis() < deadline) {
+                try {
+                    Thread.sleep(SERVER_STOP_POLL_MILLIS);
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+
+        mc.loadWorld(null);
     }
 
     // ------------------------------------------------------------------
@@ -812,7 +917,9 @@ public final class ClientWorldTools {
     private static JsonObject connectAndWait(ToolContext context, final String name, final String address,
         final boolean lan, final int radius, int timeoutSeconds) throws Exception {
         long start = System.currentTimeMillis();
-        leaveLoadedWorld(context);
+        // The world, a login still in progress and any connection left running behind it (#255): the
+        // new connection is the only one open afterwards.
+        JsonObject left = leaveLoadedWorld(context);
         // From the client tick, as the multiplayer screen's Join button runs it.
         ClientDeferredTasks.runNextTick(new Runnable() {
             @Override
@@ -840,6 +947,9 @@ public final class ClientWorldTools {
         }
         state.addProperty("server", address);
         state.addProperty("elapsedMillis", System.currentTimeMillis() - start);
+        if (left.has("closedConnections")) {
+            state.add("closedConnections", left.get("closedConnections"));
+        }
         return state;
     }
 

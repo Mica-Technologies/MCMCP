@@ -108,7 +108,11 @@ public class ClientThreadBridge implements GameThreadBridge {
         catch (TimeoutException e) {
             // Says whether the thread is merely busy or has stopped altogether. Without that, a model
             // facing a hung client retries every call until each one times out the same way.
+            // And, when the game shows it, that a world is starting or stopping (#259): that holds the
+            // thread for seconds and is over by itself, which is worth more than "timed out".
+            String world = ClientBusy.worldChange(mc);
             throw new TimeoutException("Client thread did not run the task within " + timeoutMillis + " ms."
+                + (world == null ? "" : " The client is busy: " + world + "; wait for it (client_wait) and retry.")
                 + StallDetector.CLIENT_THREAD.describeIfStalled(System.nanoTime()));
         }
     }

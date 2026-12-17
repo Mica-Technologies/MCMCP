@@ -426,7 +426,9 @@ public final class ClientStateTools {
             .title("Connection info")
             .description("Report what the client is connected to: singleplayer or a remote server, the "
                 + "server address, latency, and the player list. Check this before acting — actions on "
-                + "a shared server affect other people and are rarely reversible.")
+                + "a shared server affect other people and are rarely reversible. 'otherConnections' "
+                + "lists any other open connection (a login in progress, or one left running behind "
+                + "the world); client_world_leave closes them.")
             .schema(JsonSchema.noArguments())
             .clientOnly()
             .readOnly()
@@ -456,6 +458,14 @@ public final class ClientStateTools {
                             }
                             json.addProperty("onlinePlayers", players.size());
                             json.add("players", players);
+                        }
+                        // Any connection besides the one the player plays on: a login in progress, or
+                        // one left running behind a world, whose packets still reach it (#255).
+                        java.util.List<net.minecraft.network.NetworkManager> others =
+                            com.micatechnologies.minecraft.mcmcp.client.ClientConnections.others(mc);
+                        if (!others.isEmpty()) {
+                            json.add("otherConnections",
+                                com.micatechnologies.minecraft.mcmcp.client.ClientConnections.describe(others));
                         }
                         return json;
                     }
