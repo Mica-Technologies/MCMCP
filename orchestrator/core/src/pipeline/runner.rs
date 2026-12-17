@@ -4283,8 +4283,9 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(kb.join("builds").join("crun.py"), "").unwrap();
         std::fs::write(other.join("evil.py"), "").unwrap();
+        // By its real path, which is what the check compares: see `bench`.
         let roots = crate::trust::TrustedRoots {
-            roots: vec![kb.display().to_string()],
+            roots: vec![std::fs::canonicalize(&kb).unwrap().display().to_string()],
         };
         let inside = kb.join("builds");
         let ok = |argv: &[&str]| {
@@ -4374,7 +4375,10 @@ mod end_to_end {
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&state).unwrap();
         let mut roots = crate::trust::TrustedRoots::default();
-        roots.add(&work.display().to_string());
+        // The real path, as the check itself resolves a step's folder: a temp folder is reached through
+        // a link on macOS (/var) and an 8.3 short name on a Windows runner (RUNNER~1), and a root is
+        // matched as written.
+        roots.add(&std::fs::canonicalize(&work).unwrap().display().to_string());
         roots.save(&crate::trust::trusted_roots_path(&state)).unwrap();
         let pipelines = Arc::new(Pipelines::load(state.join("pipelines"), &state).unwrap());
         let router = Arc::new(

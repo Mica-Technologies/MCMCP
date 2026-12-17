@@ -489,21 +489,21 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
             )));
         }
     };
-    let instance = string(map, "instance").map_err(&named)?;
+    let instance = string(map, "instance").map_err(named)?;
     let kind = match kind {
         "tool" => {
-            let tool = string(map, "tool").map_err(&named)?.unwrap_or_default();
+            let tool = string(map, "tool").map_err(named)?.unwrap_or_default();
             if tool.is_empty() {
                 return Err(named("'tool' is the tool's name.".into()));
             }
             if tool.starts_with("mcmcp_pipeline") {
                 return Err(named("a pipeline cannot start or control pipelines.".into()));
             }
-            let copy = match string(map, "copyTo").map_err(&named)? {
+            let copy = match string(map, "copyTo").map_err(named)? {
                 None => None,
                 Some(directory) => {
                     let format = string(map, "format")
-                        .map_err(&named)?
+                        .map_err(named)?
                         .unwrap_or_else(|| "png".into());
                     let format = match format.to_ascii_lowercase().as_str() {
                         "png" => "png".to_string(),
@@ -528,28 +528,28 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
             };
             Kind::Tool {
                 tool,
-                args: object_or_empty(map, "args").map_err(&named)?,
+                args: object_or_empty(map, "args").map_err(named)?,
                 instance,
                 copy,
             }
         }
         "job" => {
-            let kind = string(map, "job").map_err(&named)?.unwrap_or_default();
+            let kind = string(map, "job").map_err(named)?.unwrap_or_default();
             if kind.is_empty() {
                 return Err(named(
                     "'job' is the job's kind, as server_job_submit takes it.".into(),
                 ));
             }
-            let ops_file = string(map, "opsFile").map_err(&named)?;
+            let ops_file = string(map, "opsFile").map_err(named)?;
             if ops_file.is_some() && kind != "apply_ops" {
                 return Err(named("'opsFile' is for an apply_ops job.".into()));
             }
             Kind::Job {
                 kind,
-                args: object_or_empty(map, "args").map_err(&named)?,
+                args: object_or_empty(map, "args").map_err(named)?,
                 instance,
                 ops_file,
-                label: string(map, "jobLabel").map_err(&named)?,
+                label: string(map, "jobLabel").map_err(named)?,
             }
         }
         "run" => {
@@ -577,8 +577,8 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
             }
             Kind::Run {
                 argv,
-                cwd: string(map, "cwd").map_err(&named)?,
-                env: string_map(map, "env").map_err(&named)?,
+                cwd: string(map, "cwd").map_err(named)?,
+                env: string_map(map, "env").map_err(named)?,
             }
         }
         "player" => {
@@ -590,7 +590,7 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
                 ));
             };
             unknown_fields(&format!("step '{id}' player"), player, PLAYER_FIELDS)?;
-            let name = string(player, "name").map_err(&named)?.unwrap_or_default();
+            let name = string(player, "name").map_err(named)?.unwrap_or_default();
             if name.is_empty() {
                 return Err(named("'player.name' is the player to lease.".into()));
             }
@@ -617,7 +617,7 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
             };
             Kind::Player {
                 player: name,
-                instance: string(player, "instance").map_err(&named)?.or(instance),
+                instance: string(player, "instance").map_err(named)?.or(instance),
                 slots,
                 wait_minutes: player
                     .get("waitMinutes")
@@ -629,8 +629,8 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
                     .and_then(Value::as_u64)
                     .unwrap_or(300)
                     .clamp(30, 3600),
-                purpose: string(player, "purpose").map_err(&named)?,
-                input_lock: string(player, "inputLock").map_err(&named)?,
+                purpose: string(player, "purpose").map_err(named)?,
+                input_lock: string(player, "inputLock").map_err(named)?,
                 steps,
             }
         }
@@ -656,7 +656,7 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
                 .min(86_400),
         },
         _ => Kind::Note {
-            text: string(map, "note").map_err(&named)?.unwrap_or_default(),
+            text: string(map, "note").map_err(named)?.unwrap_or_default(),
         },
     };
     let mut expect = match map.get("expect") {
@@ -706,7 +706,7 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
         match (path.as_str(), &kind) {
             ("stdout" | "notStdout", Kind::Run { .. })
             | ("text" | "notText", Kind::Tool { .. } | Kind::Job { .. }) => {
-                expect::validate_text(path, matcher).map_err(&named)?
+                expect::validate_text(path, matcher).map_err(named)?
             }
             ("exit", Kind::Run { .. }) if !matcher.is_i64() => {
                 return Err(named(
@@ -720,10 +720,10 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
                     ));
                 };
                 for (inner, matcher) in json {
-                    expect::validate(inner, matcher).map_err(&named)?;
+                    expect::validate(inner, matcher).map_err(named)?;
                 }
             }
-            _ => expect::validate(path, matcher).map_err(&named)?,
+            _ => expect::validate(path, matcher).map_err(named)?,
         }
     }
     let repair = match map.get("repair") {
@@ -761,7 +761,7 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
         }
     };
     for pattern in &retry_on {
-        expect::validate_text("retryOn", &Value::String(pattern.clone())).map_err(&named)?;
+        expect::validate_text("retryOn", &Value::String(pattern.clone())).map_err(named)?;
     }
     let default_timeout = match &kind {
         Kind::Run { .. } => DEFAULT_RUN_SECONDS,
@@ -789,8 +789,8 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
             .and_then(Value::as_u64)
             .unwrap_or(default_timeout)
             .clamp(1, MAX_RUN_SECONDS),
-        when: string(map, "when").map_err(&named)?,
-        unless: string(map, "unless").map_err(&named)?,
+        when: string(map, "when").map_err(named)?,
+        unless: string(map, "unless").map_err(named)?,
         idempotent: map.get("idempotent").and_then(Value::as_bool).unwrap_or(false),
         wait_seconds,
         id,
