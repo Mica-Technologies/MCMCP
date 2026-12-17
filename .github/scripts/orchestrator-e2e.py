@@ -322,7 +322,50 @@ def region_job(orchestrator, arguments, what):
     raise Failure(f"{what} did not finish within 600 s")
 
 
+SERVER_CONFIG = os.path.join("run", "server", "config", "mcmcp.cfg")
+
+
+def tool(orchestrator, instance_id, name, arguments, what):
+    arguments = dict(arguments, instance=instance_id)
+    result = orchestrator.request("tools/call", {"name": name, "arguments": arguments})
+    if result.get("isError"):
+        raise Failure(f"{what} was refused: {result}")
+    return result
+
+
+def allow_world_edits(orchestrator, instance_id):
+    """Turns permissions.allowWorldEdits on for the applied import, as the smoke test does for its
+    writes: a server's own config has it off, which is what a fresh CI server starts with. Returns
+    the config text to put back, or None where it was on already."""
+    with open(SERVER_CONFIG, "rb") as handle:
+        before = handle.read()
+    off = b"B:allowWorldEdits=false"
+    if off not in before:
+        return None
+    with open(SERVER_CONFIG, "wb") as handle:
+        handle.write(before.replace(off, b"B:allowWorldEdits=true"))
+    # A cold runner's first ticks can leave the server paused, and a paused server refuses the reload.
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        health = tool(orchestrator, instance_id, "game_health", {}, "game_health")
+        if '"refusesWrites":false' in json.dumps(health, separators=(",", ":")).replace("\\", ""):
+            break
+        time.sleep(1)
+    tool(orchestrator, instance_id, "server_run_command", {"command": "mcmcp reload"}, "the config reload")
+    return before
+
+
 def check_region_round_trip(orchestrator, instance_id):
+    config_before = allow_world_edits(orchestrator, instance_id)
+    try:
+        return region_round_trip(orchestrator, instance_id)
+    finally:
+        if config_before is not None:
+            with open(SERVER_CONFIG, "wb") as handle:
+                handle.write(config_before)
+
+
+def region_round_trip(orchestrator, instance_id):
     import tempfile
 
     checked = []
