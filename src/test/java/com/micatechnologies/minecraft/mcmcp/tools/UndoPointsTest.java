@@ -156,6 +156,76 @@ class UndoPointsTest {
         assertNull(new UndoPoints.Pruned().note(64, 50, true), "nothing deleted, nothing said");
     }
 
+    @Test
+    void connectionsOfOneClientKeepACeilingBetweenThemOnTopOfEachOnesOwnRing() throws IOException {
+        File folder = Files.createTempDirectory("mcmcp-undo-test").toFile();
+        // A script that connects afresh for each of six runs, two points a run (#256): every run is a
+        // new owner, so the per-owner ring of 50 never fills. Another client's points are not counted.
+        for (int run = 0; run < 6; run++) {
+            named(folder, "u" + (10 + run * 2), "orchestrator:c" + run, "road-painter");
+            named(folder, "u" + (11 + run * 2), "orchestrator:c" + run, "road-painter");
+        }
+        named(folder, "u1", "orchestrator:c90", "claude-code");
+        UndoPoints.Pruned pruned = UndoPoints.prune(folder, new UndoIndex.Limits(50, 4, 0, 0));
+        assertEquals(8, pruned.byCeiling);
+        assertEquals(0, pruned.byCount);
+        String[] left = folder.list((directory, name) -> name.endsWith(".json"));
+        Arrays.sort(left);
+        assertArrayEquals(new String[] {"u1.json", "u18.json", "u19.json", "u20.json", "u21.json"}, left);
+        deleteFolder(folder);
+    }
+
+    @Test
+    void pointsFromBeforeClientNamesWereRecordedCountUnderTheNameInTheirLabel() throws IOException {
+        File folder = Files.createTempDirectory("mcmcp-undo-test").toFile();
+        for (int i = 1; i <= 5; i++) {
+            Files.write(new File(folder, "u" + i + ".json").toPath(), ("{\"id\":\"u" + i
+                + "\",\"owner\":\"orchestrator:c" + i + "\",\"by\":\"road-painter (c" + i + ")\"}")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        UndoPoints.prune(folder, new UndoIndex.Limits(50, 2, 0, 0));
+        String[] left = folder.list();
+        Arrays.sort(left);
+        assertArrayEquals(new String[] {"u4.json", "u5.json"}, left);
+        deleteFolder(folder);
+    }
+
+    @Test
+    void theIndexIsReadOnceAndForgetsAFolderThatWasEmptiedBehindIt() throws IOException {
+        File folder = Files.createTempDirectory("mcmcp-undo-test").toFile();
+        owned(folder, "u1", "orchestrator:c1");
+        owned(folder, "u2", "orchestrator:c1");
+        UndoPoints.forget(folder);
+        UndoIndex index = UndoPoints.indexOf(folder);
+        assertEquals(2, index.size());
+        // A point written behind the index is not looked for again until the next check.
+        owned(folder, "u3", "orchestrator:c1");
+        assertEquals(2, UndoPoints.indexOf(folder).size());
+        UndoPoints.forget(folder);
+        assertEquals(3, UndoPoints.indexOf(folder).size());
+        deleteFolder(folder);
+        UndoPoints.forget(folder);
+        assertEquals(0, UndoPoints.indexOf(folder).size());
+    }
+
+    @Test
+    void oneListingIsFoundWithoutReadingTheOthers() throws IOException {
+        File folder = Files.createTempDirectory("mcmcp-undo-test").toFile();
+        owned(folder, "u7", "orchestrator:c1");
+        // A listing nobody can parse beside it: finding u7 must not depend on it.
+        Files.write(new File(folder, "u8.json").toPath(), new byte[] {'{'});
+        assertEquals("orchestrator:c1", UndoPoints.find(folder, "u7").get("owner").getAsString());
+        assertNull(UndoPoints.find(folder, "u9"));
+        assertNull(UndoPoints.find(folder, "../u7"));
+        deleteFolder(folder);
+    }
+
+    /** An undo point made by {@code owner}, a connection of the client {@code name}. */
+    private static void named(File folder, String id, String owner, String name) throws IOException {
+        Files.write(new File(folder, id + ".json").toPath(), ("{\"id\":\"" + id + "\",\"owner\":\"" + owner
+            + "\",\"ownerName\":\"" + name + "\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     /** An undo point made by {@code owner}. */
     private static void owned(File folder, String id, String owner) throws IOException {
         Files.write(new File(folder, id + ".json").toPath(),

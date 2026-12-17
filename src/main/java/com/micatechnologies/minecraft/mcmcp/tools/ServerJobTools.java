@@ -203,7 +203,7 @@ public final class ServerJobTools {
             catch (com.micatechnologies.minecraft.mcmcp.building.BuildProgram.SpecException e) {
                 return ToolResult.error(e.getMessage() + " Nothing was submitted.");
             }
-            for (String key : new String[] {"dimension", "dryRun", "saveTarget", "replaceTarget", "load",
+            for (String key : new String[] {"dimension", "dryRun", "saveTarget", "replaceTarget", "load", "undo",
                 "neighbourUpdates"}) {
                 if (args.has(key)) {
                     replay.add(key, args.get(key));

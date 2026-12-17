@@ -83,6 +83,7 @@ public final class ServerApplyOps {
                 .bool("stopOnRefusal", "Write nothing if any line fails to parse or names an unknown block.")
                 .bool("pairTwoPart", "Write two-part blocks (doors, beds, tall furniture) whole, deriving a "
                     + "missing second half. Default true; false writes every cell exactly as given.")
+                .bool(ServerUndoTools.SKIP_ARGUMENT, ServerUndoTools.SKIP_DESCRIPTION)
                 .bool("load", "Load the chunks the ops reach for this call, and release them afterwards.")
                 .bool("holdPhysics", "Hold sand, gravel and fluids in and next to the write still until the call "
                     + "ends, then report what would still move (physics) and let it. Default false.")

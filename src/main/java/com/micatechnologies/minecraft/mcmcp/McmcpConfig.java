@@ -110,6 +110,8 @@ public class McmcpConfig {
     private static boolean undoSingleBlockWrites = false;
     private static int maxUndoPoints = 50;
     private static int maxUndoMegabytes = 64;
+    private static int maxUndoPointsPerClient = 500;
+    private static int maxUndoPointsTotal = 0;
     private static boolean allowLogAccess = true;
     private static boolean allowChat = true;
     private static boolean allowProcessControl = true;
@@ -361,6 +363,14 @@ public class McmcpConfig {
             "The most room, in megabytes, a world's undo points may take. The oldest go first; the "
                 + "newest is always kept. A count alone does not bound the folder, because one large "
                 + "fill over tile entities can outweigh hundreds of small writes. 0 for no size limit.");
+        maxUndoPointsPerClient = configuration.getInt("maxUndoPointsPerClient", CATEGORY_UNDO, 500, 0, 1000000,
+            "The most undo points all the connections of one client program keep in a world between them,\n"
+                + "on top of maxUndoPoints for each connection. A script that connects afresh for every run is\n"
+                + "a new writer each time, and without this each run's points stayed for good: one world\n"
+                + "reached 8,900. The oldest go first. 0 for no ceiling.");
+        maxUndoPointsTotal = configuration.getInt("maxUndoPointsTotal", CATEGORY_UNDO, 0, 0, 1000000,
+            "The most undo points a world keeps, whoever made them. The oldest go first. 0 for no ceiling,\n"
+                + "which is the default: maxUndoMegabytes already bounds the folder's size.");
 
         // Request journal
         journalEnabled = configuration.getBoolean("enabled", CATEGORY_JOURNAL, defaults.journal(),
@@ -888,6 +898,14 @@ public class McmcpConfig {
     /** The most megabytes a world's undo points may take, or 0 for no limit. Read live. */
     public static int getMaxUndoMegabytes() {
         return maxUndoMegabytes;
+    }
+
+    public static int getMaxUndoPointsPerClient() {
+        return maxUndoPointsPerClient;
+    }
+
+    public static int getMaxUndoPointsTotal() {
+        return maxUndoPointsTotal;
     }
 
     public static boolean isShowActivityBanner() {

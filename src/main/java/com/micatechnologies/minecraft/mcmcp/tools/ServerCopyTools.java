@@ -93,6 +93,7 @@ public final class ServerCopyTools {
                 .bool("tileEntities", "Copy tile-entity data. Default true.")
                 .enumeration("expect", "'air': write nothing if a destination cell that would change holds a "
                     + "block. Default 'any'.", "any", "air")
+                .bool(ServerUndoTools.SKIP_ARGUMENT, ServerUndoTools.SKIP_DESCRIPTION)
                 .bool("dryRun", "Read, turn and diff; write nothing.")
                 .bool("neighbourUpdates", "Notify neighbouring blocks. Default false: the copy is already "
                     + "complete."))

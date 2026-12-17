@@ -406,6 +406,23 @@ newest is always kept. A count alone does not bound the folder: one large fill o
 can outweigh hundreds of small writes, and an agent building around the clock makes many large
 writes. What is kept is always an unbroken run of the newest points. `0` turns the size limit off.
 
+### `maxUndoPointsPerClient`
+
+Default `500`, range 0–1000000 · read live
+
+The most undo points all the connections of one client program keep in a world between them, on
+top of `maxUndoPoints` for each connection. A script that connects afresh for every run is a new
+writer each time, so without this each run's points stayed for good; one world reached 8,900
+points. The oldest go first. Points made before client names were recorded count under the name in
+their `by` label. `0` turns the ceiling off.
+
+### `maxUndoPointsTotal`
+
+Default `0`, range 0–1000000 · read live
+
+The most undo points a world keeps, whoever made them. The oldest go first. `0`, the default, is
+no ceiling: `maxUndoMegabytes` already bounds the folder's size.
+
 ## `companion`
 
 The server half of the [server companion](../guide/companion.md): players' own MCMCP reaching
@@ -920,6 +937,8 @@ undo {
     B:enableUndoPoints=true
     I:maxUndoMegabytes=64
     I:maxUndoPoints=50
+    I:maxUndoPointsPerClient=500
+    I:maxUndoPointsTotal=0
     B:recordSingleBlockWrites=false
 }
 

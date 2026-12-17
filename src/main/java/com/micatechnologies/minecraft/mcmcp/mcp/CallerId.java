@@ -24,17 +24,20 @@ public final class CallerId {
 
     private final String id;
     private final String label;
+    /** The client program's name, the same for every connection it makes. */
+    private final String name;
     /** The orchestrator's stamp this came from, to pass on to the server over the companion; or null. */
     @Nullable
     private final JsonObject stamp;
 
-    private CallerId(String id, String label) {
-        this(id, label, null);
+    private CallerId(String id, String label, String name) {
+        this(id, label, name, null);
     }
 
-    private CallerId(String id, String label, @Nullable JsonObject stamp) {
+    private CallerId(String id, String label, String name, @Nullable JsonObject stamp) {
         this.id = id;
         this.label = label;
+        this.name = name;
         this.stamp = stamp;
     }
 
@@ -52,7 +55,7 @@ public final class CallerId {
             return base;
         }
         String name = agent.trim().length() > 40 ? agent.trim().substring(0, 40) : agent.trim();
-        return new CallerId(base.id + "/agent:" + name, name + " via " + base.label, base.stamp);
+        return new CallerId(base.id + "/agent:" + name, name + " via " + base.label, base.name, base.stamp);
     }
 
     private static CallerId connectionOf(McpSession session, @Nullable JsonObject params) {
@@ -61,8 +64,8 @@ public final class CallerId {
         if (session.isOrchestratorLink() && stamped != null && Json.getString(stamped, "id", null) != null) {
             String connection = Json.getString(stamped, "id", "");
             String name = Json.getString(stamped, "name", null);
-            return new CallerId("orchestrator:" + connection,
-                (name == null || name.isEmpty() ? "agent" : name) + " (" + connection + ")", stamped);
+            String known = name == null || name.isEmpty() ? "agent" : name;
+            return new CallerId("orchestrator:" + connection, known + " (" + connection + ")", known, stamped);
         }
         if (!session.isOrchestratorLink() && session.getPrincipal().isCompanion() && stamped != null
             && Json.getString(stamped, "id", null) != null) {
@@ -72,15 +75,16 @@ public final class CallerId {
             // player's, and the player's cap still counts all their agents together.
             String connection = Json.getString(stamped, "id", "");
             String name = Json.getString(stamped, "name", null);
-            return new CallerId("agent:" + connection,
-                (name == null || name.isEmpty() ? "agent" : name) + " (" + connection + ")");
+            String known = name == null || name.isEmpty() ? "agent" : name;
+            return new CallerId("agent:" + connection, known + " (" + connection + ")", known);
         }
         if (session.isOrchestratorLink()) {
             // An orchestrator too old to stamp callers: all its agents are one caller, as before.
-            return new CallerId("orchestrator", "an agent through the orchestrator");
+            return new CallerId("orchestrator", "an agent through the orchestrator", "orchestrator");
         }
         String shortId = session.getId().length() > 8 ? session.getId().substring(0, 8) : session.getId();
-        return new CallerId("session:" + session.getId(), session.describeClient() + " (session " + shortId + ")");
+        return new CallerId("session:" + session.getId(), session.describeClient() + " (session " + shortId + ")",
+            session.describeClient());
     }
 
     /**
@@ -101,6 +105,14 @@ public final class CallerId {
     /** Stable for the life of the agent's connection; compare these, never labels. */
     public String id() {
         return id;
+    }
+
+    /**
+     * The client program's name, without its connection: what stays the same when a script connects
+     * again for its next run (#256). Many agents can share one, so it separates nothing.
+     */
+    public String name() {
+        return name;
     }
 
     /** For people and models to read: the client's name and its connection. */

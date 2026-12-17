@@ -216,8 +216,12 @@ public final class UndoPoints {
     public static Pruned save(File folder, JsonObject meta, NBTTagCompound record,
                             @Nullable BufferedImage beforeImage, @Nullable BufferedImage afterImage)
         throws IOException {
-        if (!folder.isDirectory() && !folder.mkdirs()) {
-            throw new IOException("could not create " + folder);
+        if (!folder.isDirectory()) {
+            if (!folder.mkdirs()) {
+                throw new IOException("could not create " + folder);
+            }
+            // A new folder holds nothing, whatever an index of an earlier world at this path says.
+            forget(folder);
         }
         String id = meta.get("id").getAsString();
         try (OutputStream out = new FileOutputStream(new File(folder, id + ".dat"))) {
@@ -236,7 +240,13 @@ public final class UndoPoints {
         // The listing file last: an undo point is listed only once everything it names exists.
         Files.write(new File(folder, id + ".json").toPath(),
             Json.write(meta).getBytes(StandardCharsets.UTF_8));
-        return prune(folder, McmcpConfig.getMaxUndoPoints(), McmcpConfig.getMaxUndoMegabytes() * 1024L * 1024L);
+        UndoIndex index = indexOf(folder);
+        index.put(new UndoIndex.Entry(Long.parseLong(id.substring(1)), Json.getString(meta, OWNER, ""),
+            UndoIndex.clientOf(Json.getString(meta, OWNER_NAME, null), Json.getString(meta, OWNER, ""),
+                Json.getString(meta, "by", null)), size(folder, id)));
+        return prune(folder, index, new UndoIndex.Limits(McmcpConfig.getMaxUndoPoints(),
+            McmcpConfig.getMaxUndoPointsPerClient(), McmcpConfig.getMaxUndoPointsTotal(),
+            McmcpConfig.getMaxUndoMegabytes() * 1024L * 1024L));
     }
 
     /**
@@ -249,12 +259,14 @@ public final class UndoPoints {
         int bySize;
         /** Points deleted past their writer's {@code undo.maxUndoPoints}. */
         int byCount;
+        /** Points deleted past {@code undo.maxUndoPointsPerClient} or {@code undo.maxUndoPointsTotal}. */
+        int byCeiling;
         /** The newest point's size, and whether it alone is over the size limit. */
         long newestBytes;
         boolean newestOverLimit;
 
         public int dropped() {
-            return bySize + byCount;
+            return bySize + byCount + byCeiling;
         }
 
         /**
@@ -278,6 +290,10 @@ public final class UndoPoints {
             if (job && byCount > 0) {
                 note.append(byCount).append(" older undo point(s) were deleted past undo.maxUndoPoints (")
                     .append(keep).append(" per writer), oldest first. ");
+            }
+            if (job && byCeiling > 0) {
+                note.append(byCeiling).append(" older undo point(s) were deleted past undo.maxUndoPointsPerClient "
+                    + "or undo.maxUndoPointsTotal, oldest first. ");
             }
             if (note.length() == 0) {
                 return null;
@@ -324,12 +340,20 @@ public final class UndoPoints {
         if (!isId(id)) {
             return null;
         }
-        for (JsonObject point : list(folder)) {
-            if (id.equals(Json.getString(point, "id", ""))) {
-                return point;
-            }
+        // The one file, not the folder: with thousands of points, listing them all to find one took
+        // seconds (#256).
+        File file = new File(folder, id + ".json");
+        if (!file.isFile()) {
+            return null;
         }
-        return null;
+        try {
+            JsonElement json = Json.parse(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+            return json != null && json.isJsonObject() ? json.getAsJsonObject() : null;
+        }
+        catch (IOException | RuntimeException e) {
+            Mcmcp.LOGGER.warn("MCMCP could not read undo point " + file, e);
+            return null;
+        }
     }
 
     public static NBTTagCompound read(File folder, String id) throws IOException {
@@ -362,6 +386,74 @@ public final class UndoPoints {
     /** The listing field naming who made a point: a companion player, or the agent that called. */
     public static final String OWNER = "owner";
 
+    /** The listing field naming the client program that made a point, which the per-client ceiling counts by. */
+    public static final String OWNER_NAME = "ownerName";
+
+    /** How often a folder's index is checked against the names on disk. */
+    private static final long RECONCILE_NANOS = 10L * 60L * 1_000_000_000L;
+
+    /** One index a folder, by its absolute path: a singleplayer client opens many worlds in one run. */
+    private static final Map<String, UndoIndex> INDEXES = new HashMap<>();
+    private static final Map<String, Long> RECONCILED = new HashMap<>();
+
+    /**
+     * The folder's index, read from disk the first time and checked against the folder's file names
+     * every ten minutes after: a person may delete points by hand, and a world deleted and made again
+     * under the same name has a new, empty folder. The check lists names only; it reads the listing
+     * of a point it has not seen and nothing else.
+     */
+    static UndoIndex indexOf(File folder) {
+        String key = folder.getAbsolutePath();
+        synchronized (INDEXES) {
+            UndoIndex index = INDEXES.get(key);
+            long now = System.nanoTime();
+            Long last = RECONCILED.get(key);
+            if (index == null) {
+                index = new UndoIndex();
+                INDEXES.put(key, index);
+                last = null;
+            }
+            if (last == null || now - last > RECONCILE_NANOS) {
+                reconcile(folder, index);
+                RECONCILED.put(key, now);
+            }
+            return index;
+        }
+    }
+
+    /** Forgets a folder's index, so the next use reads the folder again. */
+    static void forget(File folder) {
+        synchronized (INDEXES) {
+            INDEXES.remove(folder.getAbsolutePath());
+            RECONCILED.remove(folder.getAbsolutePath());
+        }
+    }
+
+    private static void reconcile(File folder, UndoIndex index) {
+        String[] names = folder.list();
+        java.util.Set<Long> onDisk = new java.util.HashSet<>();
+        if (names != null) {
+            for (String name : names) {
+                String id = stripSuffix(name, ".json");
+                if (isId(id)) {
+                    onDisk.add(Long.parseLong(id.substring(1)));
+                }
+            }
+        }
+        for (Long known : index.numbers()) {
+            if (!onDisk.contains(known)) {
+                index.remove(known);
+            }
+        }
+        for (Long number : onDisk) {
+            if (!index.contains(number)) {
+                String id = "u" + number;
+                String[] who = whoMade(folder, id);
+                index.put(new UndoIndex.Entry(number, who[0], who[1], size(folder, id)));
+            }
+        }
+    }
+
     /**
      * Keeps each owner's newest {@code keep} points, and of all those only as many of the newest as
      * fit in {@code maxBytes} (0 for no size limit). The newest point is kept whatever its size:
@@ -374,62 +466,49 @@ public final class UndoPoints {
      * <p>The size limit is global, and is what bounds a world's folder. A count alone does not: one
      * 32,768-block fill over tile entities can outweigh hundreds of small writes, and an agent
      * building around the clock makes nothing but large writes.
+     *
+     * <p>This form reads the folder afresh, for a caller that has changed it behind the index's back.
+     * A write goes through {@link #save}, which keeps the index and reads nothing.
      */
     static Pruned prune(File folder, int keep, long maxBytes) {
+        return prune(folder, new UndoIndex.Limits(keep, 0, 0, maxBytes));
+    }
+
+    /** As above, with the per-client and whole-world ceilings (#256). */
+    static Pruned prune(File folder, UndoIndex.Limits limits) {
+        forget(folder);
+        return prune(folder, indexOf(folder), limits);
+    }
+
+    private static Pruned prune(File folder, UndoIndex index, UndoIndex.Limits limits) {
+        UndoIndex.Plan plan = index.prune(limits);
+        for (Long number : plan.delete) {
+            delete(folder, "u" + number);
+        }
         Pruned pruned = new Pruned();
-        File[] listings = folder.listFiles((directory, name) -> isId(stripSuffix(name, ".json")));
-        if (listings == null) {
-            return pruned;
-        }
-        List<String> ids = new ArrayList<>();
-        for (File listing : listings) {
-            ids.add(stripSuffix(listing.getName(), ".json"));
-        }
-        // Newest first. Numerically, not as text: u9 is older than u10.
-        Collections.sort(ids, (a, b) -> Long.compare(Long.parseLong(b.substring(1)),
-            Long.parseLong(a.substring(1))));
-        // Once one point does not fit, every older one goes too, small or not: what is kept is always
-        // an unbroken run of the newest writes, never a history with holes in it.
-        // Per owner the same holds: an owner's points past its newest 'keep' are its oldest.
-        long total = 0;
-        boolean full = false;
-        Map<String, Integer> kept = new HashMap<>();
-        for (int i = 0; i < ids.size(); i++) {
-            String id = ids.get(i);
-            long bytes = size(folder, id);
-            String owner = ownerOf(folder, id);
-            int ownerKept = kept.getOrDefault(owner, 0);
-            if (i == 0) {
-                pruned.newestBytes = bytes;
-                pruned.newestOverLimit = maxBytes > 0 && bytes > maxBytes;
-            }
-            full = full || i > 0 && maxBytes > 0 && total + bytes > maxBytes;
-            if (full || ownerKept >= keep) {
-                delete(folder, id);
-                if (full) {
-                    pruned.bySize++;
-                }
-                else {
-                    pruned.byCount++;
-                }
-            }
-            else {
-                total += bytes;
-                kept.put(owner, ownerKept + 1);
-            }
-        }
+        pruned.bySize = plan.bySize;
+        pruned.byCount = plan.byOwner;
+        pruned.byCeiling = plan.byClient + plan.byTotal;
+        pruned.newestBytes = plan.newestBytes;
+        pruned.newestOverLimit = plan.newestOverLimit;
         return pruned;
     }
 
-    /** Who made a point, from its listing; empty when it does not say or cannot be read. */
-    private static String ownerOf(File folder, String id) {
+    /** {owner, client name} of a point, from its listing; empty strings when it cannot be read. */
+    private static String[] whoMade(File folder, String id) {
         try {
             JsonElement json = Json.parse(new String(Files.readAllBytes(new File(folder, id + ".json").toPath()),
                 StandardCharsets.UTF_8));
-            return json != null && json.isJsonObject() ? Json.getString(json.getAsJsonObject(), OWNER, "") : "";
+            if (json == null || !json.isJsonObject()) {
+                return new String[] {"", ""};
+            }
+            JsonObject point = json.getAsJsonObject();
+            String owner = Json.getString(point, OWNER, "");
+            return new String[] {owner, UndoIndex.clientOf(Json.getString(point, OWNER_NAME, null), owner,
+                Json.getString(point, "by", null))};
         }
         catch (IOException | RuntimeException e) {
-            return "";
+            return new String[] {"", ""};
         }
     }
 

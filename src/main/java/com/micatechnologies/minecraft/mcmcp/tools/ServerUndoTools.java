@@ -107,6 +107,12 @@ public final class ServerUndoTools {
                 json.addProperty("matched", matched);
             }
             json.addProperty("keptPerWriter", McmcpConfig.getMaxUndoPoints());
+            if (McmcpConfig.getMaxUndoPointsPerClient() > 0) {
+                json.addProperty("keptPerClient", McmcpConfig.getMaxUndoPointsPerClient());
+            }
+            if (McmcpConfig.getMaxUndoPointsTotal() > 0) {
+                json.addProperty("keptInWorld", McmcpConfig.getMaxUndoPointsTotal());
+            }
             json.add("points", array);
             return ToolResult.structured(json);
         }
@@ -279,6 +285,13 @@ public final class ServerUndoTools {
     // Shared with the write tools
     // ------------------------------------------------------------------
 
+    /** The argument a bulk write takes to leave no undo point. */
+    static final String SKIP_ARGUMENT = "undo";
+
+    /** The schema text of {@link #SKIP_ARGUMENT}. */
+    static final String SKIP_DESCRIPTION = "false leaves no undo point, for a writer that keeps its own "
+        + "restore records. Default true. Ignored for a player's calls on a server, which always leave one.";
+
     /**
      * A recorder for a write about to happen, or null when this write leaves no undo point:
      * {@code undo.enableUndoPoints} off, or a single-block write without
@@ -295,6 +308,11 @@ public final class ServerUndoTools {
             return new UndoPoints.Recorder();
         }
         if (!McmcpConfig.isUndoPointsEnabled()) {
+            return null;
+        }
+        // A writer that keeps its own restore records can leave the point out (#254). Not a companion
+        // player's, above: on a shared server the point is also the record of who wrote.
+        if (context.has(SKIP_ARGUMENT) && !context.getBoolean(SKIP_ARGUMENT, true)) {
             return null;
         }
         if (singleBlock && !McmcpConfig.isUndoSingleBlockWrites()) {
@@ -363,6 +381,10 @@ public final class ServerUndoTools {
             // Who made the write, on a server where several players' agents may be building. Each
             // owner keeps its own undo.maxUndoPoints, so one busy agent cannot evict another (#95).
             meta.addProperty(UndoPoints.OWNER, ownerOf(context));
+            // The client program, which a script keeps from one run's connection to the next: the
+            // per-client ceiling counts by it, so short-lived connections do not each keep a ring (#256).
+            meta.addProperty(UndoPoints.OWNER_NAME, context.getPrincipal().isCompanion()
+                ? "player:" + context.getPrincipal().getPlayerId() : context.getCaller().name());
             meta.addProperty("by", context.getPrincipal().isCompanion() ? context.getPrincipal().getPlayerName()
                 : context.getCaller().label());
             BufferedImage afterImage = beforeImage == null ? null : drawImage(context, dimension, area, true);

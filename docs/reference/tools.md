@@ -2421,9 +2421,18 @@ is on. The record is made as each block changes, for only the blocks that change
 extra pass over the region. It is kept in the world's `mcmcp-undo` folder, with a top-down map of
 the area before and after. Each point names its writer in `by`: the companion player, or the agent
 connection that called. Each writer keeps its newest `undo.maxUndoPoints` points, so several agents
-building at once do not push each other's history out. All of them together stay within
+building at once do not push each other's history out. All the connections of one client program
+together keep at most `undo.maxUndoPointsPerClient` (500 by default), so a script that connects
+afresh for each run does not leave a ring behind every time. All of them together stay within
 `undo.maxUndoMegabytes` (64 MB by default), the oldest removed first, so an agent that builds around
 the clock does not grow the save without limit.
+
+What to delete is decided from an index kept in memory, so a write's cost does not grow with the
+number of points in the world.
+
+`server_set_blocks`, `server_apply_ops` and `server_copy_structure` take `undo: false` to leave no
+undo point, for a writer that keeps its own restore records; a job passes it to each part. It is
+ignored for a player's calls through the companion, which always leave a point.
 
 The newest point is always kept, but one over `undo.maxUndoMegabytes` on its own lasts only until
 the next write. A write whose point is that large says so in `undoWarning`, with its size, the limit,

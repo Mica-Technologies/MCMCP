@@ -532,6 +532,7 @@ public final class ServerBuildTools {
                 .string("replaceOnly", "Only write where the existing block matches this namespaced "
                     + "id. Use 'minecraft:air' to build without destroying anything already there.")
                 .integer("dimension", "Dimension id. Defaults to 0.")
+                .bool(ServerUndoTools.SKIP_ARGUMENT, ServerUndoTools.SKIP_DESCRIPTION)
                 .bool("load", "Load the chunks this write touches that are not loaded, and release them "
                     + "afterwards. Default false: cells in unloaded chunks are not written, and are counted "
                     + "as 'unloaded'. A write never generates terrain.")
