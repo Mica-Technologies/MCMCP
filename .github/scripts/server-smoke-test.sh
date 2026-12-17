@@ -679,6 +679,11 @@ with open(names["registry.json"]["path"], "rb") as handle:
     upload("smoke-bad", "registry.json", handle.read())
 broken = call("server_import_regions", {"source": {"inbox": "smoke-bad"}, "region": region, "chunks": box})
 assert broken.get("isError") and "header" in json.dumps(broken), broken
+# 10. Take the pillar away again. The restore brought it back, and it stands 3 blocks in from a chunk
+# corner: with the spawn near that corner it is inside the boxes the later steps build and read.
+ok(call("server_set_blocks", {"mode": "fill", "block": "minecraft:air", "x": gx, "y": gy, "z": gz,
+                              "toX": gx, "toY": gy + 2, "toZ": gz, "undo": False}), "tidy")
+assert "gold_block" not in block_at(gx, gy + 1, gz)
 print("    exported 4 chunks, uploaded %d files, imported %d chunk(s) verified, undid backup %s"
       % (len(names), applied["chunks"]["replaced"], backup))
 ' "$SPAWN_X" "$SPAWN_Y" "$SPAWN_Z" || mcp_failure "region export, upload, import or undo did not work as it should"
