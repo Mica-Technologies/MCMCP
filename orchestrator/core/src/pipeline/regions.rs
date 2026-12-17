@@ -1630,14 +1630,22 @@ impl Exec {
                         ));
                     }
                 };
-                let target = if name == "registry.json" || name == "manifest.json" {
+                // A part goes to the run's own folder, a place this code chose, so the check that keeps
+                // a caller's saveTo out of the state folder does not apply to it.
+                let is_part = name == "registry.json" || name == "manifest.json";
+                let target = if is_part {
                     parts.join(format!("{rx}.{rz}.{name}"))
                 } else if name.ends_with(".mca") {
                     plan.save_to.join("region").join(&name)
                 } else {
                     plan.save_to.join(&name)
                 };
-                if let Err(problem) = files::check_target(&target, &name, state).and_then(|()| {
+                let checked = if is_part {
+                    Ok(())
+                } else {
+                    files::check_target(&target, &name, state)
+                };
+                if let Err(problem) = checked.and_then(|()| {
                     files::write_atomically(&target, &bytes).map_err(|error| error.to_string())
                 }) {
                     return Ok(attempt_with(
