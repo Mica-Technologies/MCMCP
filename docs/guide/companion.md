@@ -80,9 +80,11 @@ A player needs **both**:
 | `mcmcp.companion.load` | `server_keep_loaded`, `server_release_loaded`, and `load: true` on reads and writes | operators |
 | `mcmcp.companion.profile` | `game_cpu_sample` (the server thread), `server_profile_ticking`, `server_profile_sections`, `server_census`. Their own node because a profile costs the server tick time while it runs | operators |
 | `mcmcp.companion.logs` | `game_read_log` on the server's `logs/` files, with network addresses masked. Its own node because the log holds every player's chat and commands | operators |
-| `mcmcp.companion.regions` | Whole chunks: `server_import_regions`, `server_export_regions`, `server_regen_chunks`, and `game_put_file` to send them files. Restoring a region backup through `server_undo` needs it too (as well as `write`). Its own node because one call replaces up to a region file's 1,024 chunks; a `dir` source on the server's disk is refused through the companion, so an import reads only what the same player uploaded | **nobody** |
+| `mcmcp.companion.regions` | Whole chunks: `server_import_regions`, `server_export_regions`, `server_regen_chunks`, and `game_put_file` to send them files. Restoring a region backup through `server_undo` needs it too (as well as `write`). Its own node because one call replaces up to a region file's 1,024 chunks; a `dir` source on the server's disk is refused through the companion, so an import reads only what the same player uploaded | **nobody**, until the permission is granted or the player is named by `/mcmcp companion regions allow <player>` |
 | `mcmcp.companion.others` | naming a player other than yourself in those tools | operators |
 | `mcmcp.companion.command.console` | `server_run_command` with the console's authority | **nobody** |
+
+A server with no permission mod can grant `regions` by hand: `/mcmcp companion regions allow <player>` adds the player to `companion.regionPlayers` in the config (`revoke` removes them), and takes effect at once for a connected player. They must already be on the allowlist. Like `allow` and `revoke`, it is refused when it comes through a tool call. A permission mod granting `mcmcp.companion.regions` works as well; holding either is enough.
 
 Anything not in the table is never served through the companion: `server_stop`, `server_save_world`,
 `server_broadcast`, `game_heap_histogram` (which can pause the server for a full collection),

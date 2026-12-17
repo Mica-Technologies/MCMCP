@@ -142,6 +142,19 @@ class CompanionPolicyTest {
     }
 
     @Test
+    void aRegionPlayerWithoutAPermissionModHoldsRegionsOnlyWhenAllowlisted() {
+        String regionsNode = CompanionPolicy.NODE_PREFIX + Principal.CLASS_REGIONS;
+        // The server composes its predicate this way: the permission node, or being on regionPlayers.
+        Set<String> listed = CompanionPolicy.grants(true, true, node -> node.equals(regionsNode));
+        assertEquals(java.util.Collections.singleton(Principal.CLASS_REGIONS), listed,
+            "a player on regionPlayers holds regions and nothing else");
+        assertTrue(CompanionPolicy.grants(true, false, node -> node.equals(regionsNode)).isEmpty(),
+            "being on regionPlayers without being allowlisted grants nothing");
+        assertTrue(CompanionPolicy.grants(false, true, node -> node.equals(regionsNode)).isEmpty(),
+            "a disabled companion grants no regions access either");
+    }
+
+    @Test
     void aCallerSeesAndRunsOnlyTheClassesTheyHold() {
         McpSession reader = session("read");
         assertTrue(policy.lists(reader, tool("server_get_blocks")));

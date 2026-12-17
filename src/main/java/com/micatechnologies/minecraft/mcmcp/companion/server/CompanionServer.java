@@ -272,8 +272,13 @@ public final class CompanionServer {
     static Set<String> grantsFor(EntityPlayerMP player) {
         boolean allowlisted = CompanionAccess.isAllowlisted(player.getUniqueID(), player.getName(),
             McmcpConfig.getCompanionAllowedPlayers());
+        // The regions class is also held by a player named in companion.regionPlayers, for a server with
+        // no permission mod to grant the node. The allowlist is still needed first.
+        boolean regionPlayer = allowlisted && CompanionAccess.isAllowlisted(player.getUniqueID(), player.getName(),
+            McmcpConfig.getCompanionRegionPlayers());
+        String regionsNode = CompanionPolicy.NODE_PREFIX + Principal.CLASS_REGIONS;
         return CompanionPolicy.grants(McmcpConfig.isCompanionEnabled(), allowlisted,
-            node -> PermissionAPI.hasPermission(player, node));
+            node -> PermissionAPI.hasPermission(player, node) || (regionPlayer && regionsNode.equals(node)));
     }
 
     /**
@@ -353,7 +358,19 @@ public final class CompanionServer {
      * match by name.
      */
     static void resolveAllowlist(MinecraftServer server) {
-        List<String> entries = McmcpConfig.getCompanionAllowedPlayers();
+        List<String> allowed = resolveNames(server, McmcpConfig.getCompanionAllowedPlayers(), "allowlist");
+        if (allowed != null) {
+            McmcpConfig.setCompanionAllowedPlayers(allowed);
+        }
+        List<String> regions = resolveNames(server, McmcpConfig.getCompanionRegionPlayers(), "regions list");
+        if (regions != null) {
+            McmcpConfig.setCompanionRegionPlayers(regions);
+        }
+    }
+
+    /** {@code entries} with names turned into UUIDs where the profile cache knows them, or null when none were. */
+    @Nullable
+    private static List<String> resolveNames(MinecraftServer server, List<String> entries, String listName) {
         List<String> resolved = new ArrayList<>(entries.size());
         boolean changed = false;
         for (String entry : entries) {
@@ -366,15 +383,13 @@ public final class CompanionServer {
             if (profile != null && profile.getId() != null) {
                 resolved.add(profile.getId().toString());
                 changed = true;
-                Mcmcp.LOGGER.info("MCMCP companion: allowlist entry '" + value + "' is " + profile.getId());
+                Mcmcp.LOGGER.info("MCMCP companion: " + listName + " entry '" + value + "' is " + profile.getId());
             }
             else {
                 resolved.add(value);
             }
         }
-        if (changed) {
-            McmcpConfig.setCompanionAllowedPlayers(resolved);
-        }
+        return changed ? resolved : null;
     }
 
     static boolean looksLikeUuid(String value) {
@@ -406,6 +421,7 @@ public final class CompanionServer {
         JsonObject json = new JsonObject();
         json.addProperty("enabled", McmcpConfig.isCompanionEnabled());
         json.addProperty("allowedPlayers", McmcpConfig.getCompanionAllowedPlayers().size());
+        json.addProperty("regionPlayers", McmcpConfig.getCompanionRegionPlayers().size());
         JsonArray peers = new JsonArray();
         for (CompanionPeer peer : PEERS.values()) {
             if (!peer.isHelloReceived()) {

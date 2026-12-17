@@ -44,7 +44,7 @@ public class CommandMcmcp extends CommandBase {
             "estop", "jobs", "kill", "notices", "lease");
 
     private static final List<String> COMPANION_SUBCOMMANDS =
-        Arrays.asList("status", "list", "allow", "revoke", "on", "off");
+        Arrays.asList("status", "list", "allow", "revoke", "regions", "on", "off");
 
     @Override
     public String getName() {
@@ -87,6 +87,12 @@ public class CommandMcmcp extends CommandBase {
         }
         if (args.length == 3 && "companion".equalsIgnoreCase(args[0])
             && ("allow".equalsIgnoreCase(args[1]) || "revoke".equalsIgnoreCase(args[1]))) {
+            return getListOfStringsMatchingLastWord(args, server.getOnlinePlayerNames());
+        }
+        if (args.length == 3 && "companion".equalsIgnoreCase(args[0]) && "regions".equalsIgnoreCase(args[1])) {
+            return getListOfStringsMatchingLastWord(args, "allow", "revoke");
+        }
+        if (args.length == 4 && "companion".equalsIgnoreCase(args[0]) && "regions".equalsIgnoreCase(args[1])) {
             return getListOfStringsMatchingLastWord(args, server.getOnlinePlayerNames());
         }
         return new ArrayList<>();
@@ -193,7 +199,7 @@ public class CommandMcmcp extends CommandBase {
     }
 
     /**
-     * {@code /mcmcp companion status|list|allow <player>|revoke <player>|on|off}.
+     * {@code /mcmcp companion status|list|allow <player>|revoke <player>|regions allow|revoke <player>|on|off}.
      *
      * <p>Changing who may use the companion is refused when the command arrives through an MCMCP tool
      * call. An agent with command access, running as an operator, could otherwise widen its own reach or
@@ -203,7 +209,9 @@ public class CommandMcmcp extends CommandBase {
     private void handleCompanion(MinecraftServer server, ICommandSender sender, String[] args)
         throws CommandException {
         String sub = args.length < 2 ? "status" : args[1].toLowerCase(java.util.Locale.ROOT);
-        boolean changes = "allow".equals(sub) || "revoke".equals(sub) || "on".equals(sub) || "off".equals(sub);
+        // "regions" with no allow|revoke after it is refused too: it is a change, or a mistyped one.
+        boolean changes = "allow".equals(sub) || "revoke".equals(sub) || "on".equals(sub) || "off".equals(sub)
+            || "regions".equals(sub);
         if (changes && fromToolCall(sender)) {
             // Thrown, so the tool call that ran it is reported as failed.
             throw new CommandException("Changing who may use the MCMCP companion is for a person at "
@@ -226,6 +234,38 @@ public class CommandMcmcp extends CommandBase {
                     reply(sender, TextFormatting.GRAY, "  " + player.get("player").getAsString() + ": "
                         + player.get("classes") + ", " + player.get("sessions").getAsInt() + " session(s), "
                         + player.get("runningCalls").getAsInt() + " running");
+                }
+                List<String> regionHolders = McmcpConfig.getCompanionRegionPlayers();
+                reply(sender, TextFormatting.WHITE, "  Whole-chunk (regions) via this list (" + regionHolders.size()
+                    + "): " + (regionHolders.isEmpty() ? "nobody" : describeAllowed(server, regionHolders))
+                    + " (a permission mod may grant it as well; a connected player's classes are listed above)");
+                break;
+            }
+            case "regions": {
+                String action = args.length < 3 ? "" : args[2].toLowerCase(java.util.Locale.ROOT);
+                if (args.length < 4 || !("allow".equals(action) || "revoke".equals(action))) {
+                    throw new WrongUsageException("/mcmcp companion regions <allow|revoke> <player>");
+                }
+                String id = resolvePlayer(server, args[3]);
+                List<String> holders = new ArrayList<>(McmcpConfig.getCompanionRegionPlayers());
+                boolean present = holders.removeIf(entry -> entry.trim().equalsIgnoreCase(id)
+                    || entry.trim().equalsIgnoreCase(args[3]));
+                if ("allow".equals(action)) {
+                    holders.add(id);
+                }
+                McmcpConfig.setCompanionRegionPlayers(holders);
+                CompanionServer.accessChanged();
+                if ("allow".equals(action)) {
+                    reply(sender, TextFormatting.GREEN, args[3] + " may replace, export and regenerate whole chunks "
+                        + "through the MCMCP companion"
+                        + (McmcpConfig.getCompanionAllowedPlayers().isEmpty() ? ", once they are allowed too "
+                        + "(/mcmcp companion allow " + args[3] + ")." : "."));
+                }
+                else {
+                    reply(sender, present ? TextFormatting.GREEN : TextFormatting.GRAY, present
+                        ? args[3] + " may no longer replace, export or regenerate whole chunks through the MCMCP "
+                        + "companion (unless a permission mod grants it)."
+                        : args[3] + " was not on the companion regions list.");
                 }
                 break;
             }
@@ -261,7 +301,7 @@ public class CommandMcmcp extends CommandBase {
                 reply(sender, TextFormatting.GREEN, "MCMCP companion turned " + sub + ".");
                 break;
             default:
-                throw new WrongUsageException("/mcmcp companion <status|list|allow|revoke|on|off>");
+                throw new WrongUsageException("/mcmcp companion <status|list|allow|revoke|regions|on|off>");
         }
     }
 

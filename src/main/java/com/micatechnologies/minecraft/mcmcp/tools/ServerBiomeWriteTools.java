@@ -668,59 +668,23 @@ public final class ServerBiomeWriteTools {
             keys[n++] = key;
         }
         final Set<String> players = new HashSet<>();
-        final int[] counts = new int[2];
+        final int[] counts = new int[1];
+        final int[] entities = new int[1];
         for (int from = 0; from < keys.length; from += RESEND_SLICE) {
             final int start = from;
             final int end = Math.min(keys.length, from + RESEND_SLICE);
             context.onGameThreadFollowUp(() -> {
                 WorldServer world = ServerWorldTools.requireWorld(dimension);
-                PlayerChunkMap map = world.getPlayerChunkMap();
-                EntityTracker tracker = world.getEntityTracker();
                 for (int i = start; i < end; i++) {
                     int cx = ChunkKeys.x(keys[i]);
                     int cz = ChunkKeys.z(keys[i]);
                     Chunk chunk = world.getChunkProvider().getLoadedChunk(cx, cz);
-                    PlayerChunkMapEntry entry = chunk == null ? null : map.getEntry(cx, cz);
-                    if (entry == null || !entry.isSentToPlayers()) {
+                    if (chunk == null) {
                         continue;
                     }
-                    List<EntityPlayerMP> watching = entry.getWatchingPlayers();
-                    if (watching.isEmpty()) {
-                        continue;
-                    }
-                    // Biomes travel only in a whole-chunk packet.
-                    SPacketChunkData packet = new SPacketChunkData(chunk, 65535);
-                    for (EntityPlayerMP player : watching) {
-                        if (player.connection != null) {
-                            player.connection.sendPacket(packet);
-                            players.add(player.getName());
-                        }
-                    }
-                    counts[0]++;
-                    // The client puts a new chunk in place of its old one, and an entity that does not move
-                    // is never added to the new one's lists, where it is drawn from: an item frame went
-                    // unseen. Sent again, each is added afresh. Players are left alone: untracking one
-                    // takes every entity off its own client.
-                    List<Entity> standing = new ArrayList<>();
-                    for (ClassInheritanceMultiMap<Entity> list : chunk.getEntityLists()) {
-                        for (Entity entity : list) {
-                            if (!(entity instanceof EntityPlayer)) {
-                                standing.add(entity);
-                            }
-                        }
-                    }
-                    for (Entity entity : standing) {
-                        if (tracker.getTrackingPlayers(entity).isEmpty()) {
-                            continue;
-                        }
-                        try {
-                            tracker.untrack(entity);
-                            tracker.track(entity);
-                            counts[1]++;
-                        }
-                        catch (RuntimeException e) {
-                            Mcmcp.LOGGER.debug("MCMCP could not send an entity again after a biome write", e);
-                        }
+                    // The entities standing in it are sent afresh a moment later: see ChunkResend.
+                    if (ChunkResend.send(world, chunk, players, entities) > 0) {
+                        counts[0]++;
                     }
                 }
                 return null;
@@ -730,8 +694,8 @@ public final class ServerBiomeWriteTools {
         json.addProperty("chunks", keys.length);
         json.addProperty("resent", counts[0]);
         json.addProperty("players", players.size());
-        if (counts[1] > 0) {
-            json.addProperty("entitiesResent", counts[1]);
+        if (entities[0] > 0) {
+            json.addProperty("entitiesResent", entities[0]);
         }
         return json;
     }

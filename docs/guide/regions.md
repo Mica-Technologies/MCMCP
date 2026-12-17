@@ -8,7 +8,7 @@ shutting the server down.
 
 `mcmcp_regions` puts them in while the server runs. It sends each file from this machine to the
 server through the game connection, so a remote server reached through the
-[server companion](companion.md) works too, and needs no shared folder. `server_import_regions`
+[server companion](companion.md) works too (the player needs the `regions` class: `/mcmcp companion regions allow <player>`), and needs no shared folder. `server_import_regions`
 then writes that file's chunks into the world, one region file a call. The job runs in the
 background, keeps its place across orchestrator restarts, and wakes the agent once at the end with
 one line of totals.

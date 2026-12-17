@@ -445,6 +445,17 @@ UUID when the server starts. An empty list means nobody. A player must also hold
 `mcmcp.companion.<class>` permission node for each kind of call. Being an operator is not enough on
 its own. `/mcmcp companion allow|revoke` edits this list for you.
 
+### `regionPlayers`
+
+`string list` · default empty
+
+Players who may replace, export and regenerate whole chunks through the companion
+(`server_import_regions`, `server_export_regions`, `server_regen_chunks`, `game_put_file`), one UUID
+per line. A name is accepted too, and is turned into a UUID when the server starts. An empty list
+means nobody. A player must also be on `allowedPlayers`. A permission mod granting
+`mcmcp.companion.regions` works as well. `/mcmcp companion regions allow|revoke` edits this list for
+you.
+
 ### `maxMessageMB`
 
 `integer` 1–256 · default `16`

@@ -1784,6 +1784,9 @@ public final class ServerRegionImportTools {
         args.addProperty("mode", "apply");
         args.addProperty("keep", "off");
         args.addProperty("dimension", manifest.dimension);
+        if (context.has("nearPlayers")) {
+            args.add("nearPlayers", context.getArguments().get("nearPlayers"));
+        }
         if (context.has("waitSeconds")) {
             args.add("waitSeconds", context.getArguments().get("waitSeconds"));
         }

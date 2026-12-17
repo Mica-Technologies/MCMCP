@@ -64,6 +64,10 @@ public final class ServerUndoTools {
                 .integer("toZ", "list: see x.")
                 .bool("load", "restore: load the point's chunks that are not loaded, and release them "
                     + "afterwards. Without it, a point whose area is not loaded is refused.")
+                .enumeration("nearPlayers", "restore of a region backup ('r...' id): 'wait' (default) leaves a "
+                    + "chunk with a player near as pending; 'replace' restores it under them.", "wait", "replace")
+                .integer("waitSeconds", "restore of a region backup: how long to wait for players to leave "
+                    + "before reporting chunks as pending. Default 60.", 0, 600)
                 .build())
             .serverOnly()
             .destructive()

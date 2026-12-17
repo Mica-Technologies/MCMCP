@@ -757,43 +757,6 @@ final class RegionChunks {
      * never added to the new one's lists, so it went unseen). Game thread. Returns the players sent to.
      */
     static int resend(WorldServer world, Chunk chunk) {
-        PlayerChunkMapEntry entry = world.getPlayerChunkMap().getEntry(chunk.x, chunk.z);
-        if (entry == null || !entry.isSentToPlayers()) {
-            return 0;
-        }
-        List<EntityPlayerMP> watching = entry.getWatchingPlayers();
-        if (watching.isEmpty()) {
-            return 0;
-        }
-        SPacketChunkData packet = new SPacketChunkData(chunk, 65535);
-        int sent = 0;
-        for (EntityPlayerMP player : watching) {
-            if (player.connection != null) {
-                player.connection.sendPacket(packet);
-                sent++;
-            }
-        }
-        EntityTracker tracker = world.getEntityTracker();
-        List<Entity> standing = new ArrayList<>();
-        for (ClassInheritanceMultiMap<Entity> list : chunk.getEntityLists()) {
-            for (Entity entity : list) {
-                if (!(entity instanceof EntityPlayer)) {
-                    standing.add(entity);
-                }
-            }
-        }
-        for (Entity entity : standing) {
-            if (tracker.getTrackingPlayers(entity).isEmpty()) {
-                continue;
-            }
-            try {
-                tracker.untrack(entity);
-                tracker.track(entity);
-            }
-            catch (RuntimeException e) {
-                Mcmcp.LOGGER.debug("MCMCP could not send an entity again after a chunk import", e);
-            }
-        }
-        return sent;
+        return ChunkResend.send(world, chunk, null, null);
     }
 }

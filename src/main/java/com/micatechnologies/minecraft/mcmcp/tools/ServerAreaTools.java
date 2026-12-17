@@ -1139,6 +1139,7 @@ public final class ServerAreaTools {
         PlayerChunkMapEntry entry = world.getPlayerChunkMap().getEntry(chunk.x, chunk.z);
         if (entry != null && entry.isSentToPlayers()) {
             entry.sendPacket(new SPacketChunkData(chunk, 65535));
+            ChunkResend.resendEntitiesLater(world, chunk);
         }
     }
 }

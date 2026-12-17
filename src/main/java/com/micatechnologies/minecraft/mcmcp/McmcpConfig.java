@@ -132,6 +132,7 @@ public class McmcpConfig {
     // Server companion
     private static boolean companionEnabled = false;
     private static List<String> companionAllowedPlayers = Collections.emptyList();
+    private static List<String> companionRegionPlayers = Collections.emptyList();
     private static int companionMaxMessageMb = 16;
     private static int companionMaxOpenMessages = 8;
     private static int companionSendBudgetKbPerTick = 512;
@@ -405,6 +406,13 @@ public class McmcpConfig {
             "Players who may use the companion, by UUID (a name is accepted and resolved to a UUID when "
                 + "the server starts). Empty means nobody. Being an operator is not enough on its own: a "
                 + "player must be listed here as well. Read at once."));
+        companionRegionPlayers = Arrays.asList(configuration.getStringList("regionPlayers",
+            CATEGORY_COMPANION, new String[0],
+            "Players who may replace, export and regenerate whole chunks through the companion "
+                + "(server_import_regions, server_export_regions, server_regen_chunks, game_put_file), by UUID "
+                + "(a name is accepted and resolved to a UUID when the server starts). Empty means nobody. "
+                + "They must also be on allowedPlayers. A permission mod granting mcmcp.companion.regions "
+                + "works as well. Read at once."));
         companionMaxMessageMb = configuration.getInt("maxMessageMB", CATEGORY_COMPANION, 16, 1, 256,
             "Largest single message a player's client may send, after decompression. A client that "
                 + "sends more loses its companion session; it is not kicked.");
@@ -1014,6 +1022,21 @@ public class McmcpConfig {
         companionAllowedPlayers = new ArrayList<>(players);
         if (configuration != null) {
             configuration.get(CATEGORY_COMPANION, "allowedPlayers", new String[0])
+                .set(players.toArray(new String[0]));
+            configuration.save();
+        }
+    }
+
+    /** The players who hold the regions class without a permission mod: UUIDs, and names not yet resolved. */
+    public static List<String> getCompanionRegionPlayers() {
+        return companionRegionPlayers;
+    }
+
+    /** Replaces the regions list and saves it. Backs {@code /mcmcp companion regions allow|revoke}. */
+    public static synchronized void setCompanionRegionPlayers(List<String> players) {
+        companionRegionPlayers = new ArrayList<>(players);
+        if (configuration != null) {
+            configuration.get(CATEGORY_COMPANION, "regionPlayers", new String[0])
                 .set(players.toArray(new String[0]));
             configuration.save();
         }

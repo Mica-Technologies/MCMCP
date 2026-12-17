@@ -140,7 +140,7 @@ MCMCP config reloaded. Network settings take effect on '/mcmcp restart'.
 ## `/mcmcp companion`
 
 ```
-/mcmcp companion [status|list|allow <player>|revoke <player>|on|off]
+/mcmcp companion [status|list|allow <player>|revoke <player>|regions allow|revoke <player>|on|off]
 ```
 
 The [server companion](../guide/companion.md).
@@ -150,9 +150,10 @@ The [server companion](../guide/companion.md).
 | `status`, `list` (default) | On or off, the allowlist (with names where the server knows them), and each connected player's grants, sessions and running calls |
 | `allow <player>` | Adds the player, by UUID when the server knows them, and saves the config. Takes effect at once: their client gets the server's tools without rejoining. |
 | `revoke <player>` | Removes them. Anything they had running is stopped and their client stops offering the server's tools. |
+| `regions allow <player>`, `regions revoke <player>` | Adds or removes the player on `companion.regionPlayers`, which gives them the `regions` class (whole-chunk import, export and regenerate) without a permission mod. They must also be allowed. Takes effect at once. `status` lists who is on it. |
 | `on`, `off` | Turns the companion on or off for everyone, at once, and saves the config. |
 
-`allow`, `revoke`, `on` and `off` need operator level 3. They are **refused when they arrive through an
+`allow`, `revoke`, `regions`, `on` and `off` need operator level 3. They are **refused when they arrive through an
 MCMCP tool call**, for example `server_run_command`. An agent with command access, running as an
 operator, could otherwise widen its own reach or give access to someone else. These are for a person
 at the console or in the game.
