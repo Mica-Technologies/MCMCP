@@ -91,7 +91,7 @@ public final class ServerWireTools {
                 .integer("y", "Y of one corner. Default 0.")
                 .integer("z", "Z of one corner. Required unless whole.")
                 .integer("toX", "X of the opposite corner. Default x.")
-                .integer("toY", "Y of the opposite corner. Default the world's top (255).")
+                .integer("toY", "Y of the opposite corner. Default the world's top (255 in a vanilla world).")
                 .integer("toZ", "Z of the opposite corner. Default z.")
                 .integer("dimension", "Dimension id. Default 0.")
                 .bool("whole", "Read the whole dimension; the box is ignored.")

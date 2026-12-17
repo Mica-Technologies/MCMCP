@@ -598,6 +598,12 @@ def upload(group, name, data):
 def block_at(x, y, z):
     return json.dumps(ok(call("server_get_block", {"x": x, "y": y, "z": z}), "read back"))
 
+# 0. Clear where the pillar goes: a world an earlier run was stopped in still has it, and an export
+# that already holds the gold makes the keep check below see nothing to refuse.
+gx, gy, gz = cx * 16 + 3, sy + 50, cz * 16 + 3
+ok(call("server_set_blocks", {"mode": "fill", "block": "minecraft:air", "x": gx, "y": gy, "z": gz,
+                              "toX": gx, "toY": gy + 2, "toZ": gz, "undo": False}), "clear")
+
 # 1. Export.
 exported = ok(call("server_export_regions", {"chunks": box, "name": "smoke-export"}), "export")
 assert exported["chunks"]["exported"] == 4, exported
@@ -617,7 +623,6 @@ for name, described in names.items():
     upload("smoke-regions", name, data)
 
 # 3. Build in the box: a gold pillar the export does not have.
-gx, gy, gz = cx * 16 + 3, sy + 50, cz * 16 + 3
 ok(call("server_set_blocks", {"mode": "fill", "block": "minecraft:gold_block", "x": gx, "y": gy, "z": gz,
                               "toX": gx, "toY": gy + 2, "toZ": gz}), "build")
 assert "gold_block" in block_at(gx, gy + 1, gz)

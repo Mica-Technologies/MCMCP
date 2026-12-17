@@ -77,7 +77,7 @@ public final class ServerPlanTools {
                 .integer("toZ", "Z of the opposite corner.")
                 .string("target", "Instead of a box: a build target or pattern whose bounds are drawn.")
                 .string("diffTarget", "A build target or pattern; columns where the world differs are painted red.")
-                .integer("y_max", "Ignore everything above this height. Default the world's top (255), or the target's top.")
+                .integer("y_max", "Ignore everything above this height. Default the world's top (255 in a vanilla world), or the target's top.")
                 .integer("y_min", "With diffTarget: ignore differences below this height. Default the world's bottom (0).")
                 .integer("scale", "Blocks per pixel, 1-16. Default: the smallest that fits.", 1, MAX_SCALE)
                 .integer("grid", "Blocks between grid lines; 0 for none. Default: about eight lines.", 0, 4096)

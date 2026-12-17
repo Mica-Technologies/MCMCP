@@ -190,7 +190,7 @@ public final class ServerWorldTools {
                 .integer("y", "Centre Y, or in box mode one corner's Y (default the world's bottom, 0).")
                 .integer("z", "Centre Z, or in box mode one corner's Z.")
                 .integer("toX", "Box mode: the opposite corner's X.")
-                .integer("toY", "Box mode: the opposite corner's Y. Defaults to the world's top (255), or y if y is given.")
+                .integer("toY", "Box mode: the opposite corner's Y. Defaults to the world's top (255 in a vanilla world), or y if y is given.")
                 .integer("toZ", "Box mode: the opposite corner's Z.")
                 .integer("radius", "Cube mode: search radius in blocks. Cost grows with the cube of this value.",
                     1, 128)

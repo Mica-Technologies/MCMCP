@@ -80,7 +80,7 @@ public final class ClientMapTools {
                 .integer("toZ", "Z of the opposite corner, for a box instead of a radius.")
                 .integer("scale", "Blocks per pixel, 1-16. Defaults to the smallest that fits "
                     + "max_dimension.", 1, MAX_SCALE)
-                .integer("y_max", "Ignore everything above this height. Default the world's top (255).")
+                .integer("y_max", "Ignore everything above this height. Default the world's top (255 in a vanilla world).")
                 .stringArray("highlight", "Block patterns to paint magenta, as in client_get_blocks.")
                 .integer("grid", "Blocks between grid lines, labelled with their coordinate. Default "
                     + "chosen for about eight lines; 0 for none.", 0, 4096)

@@ -953,7 +953,11 @@ public final class ChunkLoadGovernor {
                 force(world, place);
                 request.columnReady(chunk);
             }
-            else if (!provider.isChunkGeneratedAt(cx, cz)) {
+            // Not asked in a cubic world: Cubic Chunks answers "not there" for a column, and for a cube,
+            // whose region file it has not opened yet, so after a restart every saved column read as
+            // never generated (seen live). There the load itself decides: it reads the save, opening the
+            // file, and gives null for a column that is not in it, without generating.
+            else if (!cubic && !provider.isChunkGeneratedAt(cx, cz)) {
                 ungenerated(outcome, chunk);
                 request.columnMissing(chunk);
             }

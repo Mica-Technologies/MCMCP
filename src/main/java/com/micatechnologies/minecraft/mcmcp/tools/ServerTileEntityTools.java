@@ -70,7 +70,7 @@ public final class ServerTileEntityTools {
                 .integer("y", "Y of one corner. Defaults to 0.")
                 .integer("z", "Z of one corner.")
                 .integer("toX", "X of the opposite corner. Defaults to x.")
-                .integer("toY", "Y of the opposite corner. Defaults to the world's top (255).")
+                .integer("toY", "Y of the opposite corner. Defaults to the world's top (255 in a vanilla world).")
                 .integer("toZ", "Z of the opposite corner. Defaults to z.")
                 .integer("dimension", "Dimension id. Defaults to 0.")
                 .array("blocks", "Only these blocks: ids, namespaces ending in ':', or patterns with '*' anywhere.",

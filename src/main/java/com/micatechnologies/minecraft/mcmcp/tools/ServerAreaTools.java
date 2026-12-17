@@ -152,7 +152,7 @@ public final class ServerAreaTools {
             .integer("y", "Y of one corner. Defaults to the world's bottom (0).")
             .integer("z", "Z of one corner.")
             .integer("toX", "X of the opposite corner. Defaults to x.")
-            .integer("toY", "Y of the opposite corner. Defaults to the world's top (255), or y if y is given.")
+            .integer("toY", "Y of the opposite corner. Defaults to the world's top (255 in a vanilla world), or y if y is given.")
             .integer("toZ", "Z of the opposite corner. Defaults to z.")
             .integer("dimension", "Dimension id. Defaults to 0.")
             .bool("load", "Load the box's unloaded chunks for this call, and release them afterwards.");

@@ -359,6 +359,12 @@ round-robin and the budget, eight to one load (`CubeRequest.CUBES_PER_LOAD`).
 - **Bounded per call, not by the caps.** `chunks.maxCubesPerCall` is checked in `admit` before
   anything is held, and a tiled read shrinks its pieces to stay within it.
 - A world that is not cubic never builds a cube queue, and its replies carry no `cubes` block.
+- **In a cubic world the governor does not ask whether a column was generated; it loads and sees.**
+  `isChunkGeneratedAt` there answered false for columns that were in the save after a restart, so
+  every saved cube read as never generated. `loadChunk` reads the save and returns null for a
+  column that is not in it, without generating, so the load itself is the answer. Tools that only
+  word a refusal (`server_use_item_on_block`, `server_pregen_chunks`' `existing` count) still ask,
+  and can call a saved column ungenerated in a cubic world.
 
 ### Hold caps: one model
 
