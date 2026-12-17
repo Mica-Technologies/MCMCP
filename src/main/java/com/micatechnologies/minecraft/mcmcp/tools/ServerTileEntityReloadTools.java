@@ -97,7 +97,9 @@ public final class ServerTileEntityReloadTools {
         final boolean dryRun = context.getBoolean("dryRun", false);
         final BlockPatterns blocks = BlockPatterns.of(Json.getStringList(context.getArguments(), "blocks"));
 
-        return ServerChunkTools.withChunks(context, dimension, ChunkKeys.box(minX, minZ, maxX, maxZ), outcome -> {
+        // In a cubic world, load: true loads the box's cubes: a tile entity is kept in its cube (#252).
+        return ServerChunkTools.withChunks(context, dimension, ChunkKeys.box(minX, minZ, maxX, maxZ),
+            context.getBoolean("load", false), false, ServerChunkTools.cubesOfBox(context, minY, maxY), outcome -> {
             // Collected first: re-adding changes the loaded list being walked. And in a task of its
             // own (#219): the reloads that follow are up to 4096 tile entities saved, re-created and
             // resent, and with the walk they were one task on the server thread. Positions and block ids

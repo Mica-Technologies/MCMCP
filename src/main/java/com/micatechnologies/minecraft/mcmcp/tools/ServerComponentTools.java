@@ -248,7 +248,7 @@ public final class ServerComponentTools {
         final com.micatechnologies.minecraft.mcmcp.building.StairDesign.Plan plan;
         try {
             input = com.micatechnologies.minecraft.mcmcp.building.StairDesign.Input.fromJson(cfg);
-            input.height = WorldHeight.server(context.getInt("dimension", 0)).writable();
+            input.height = WorldHeight.server(context.getInt("dimension", 0));
             plan = com.micatechnologies.minecraft.mcmcp.building.StairDesign.plan(input);
         }
         catch (com.micatechnologies.minecraft.mcmcp.building.StairDesign.DesignException e) {
@@ -272,11 +272,11 @@ public final class ServerComponentTools {
         final int[] ring = {input.box[0], input.box[1], input.box[2], input.box[3]};
         final int ringFrom = input.floors.get(0) - 1;
         // The cell over each door, where the plan cuts a 3-high opening.
-        final Set<Long> headers = new java.util.HashSet<>();
+        final Set<com.micatechnologies.minecraft.mcmcp.regions.CellKey> headers = new java.util.HashSet<>();
         if (doorHeight == 2) {
             for (Map.Entry<Integer, List<int[]>> floor : input.doors.entrySet()) {
                 for (int[] door : floor.getValue()) {
-                    headers.add(new BlockPos(door[0], floor.getKey() + 2, door[1]).toLong());
+                    headers.add(com.micatechnologies.minecraft.mcmcp.regions.CellKey.of(door[0], floor.getKey() + 2, door[1]));
                 }
             }
         }
@@ -305,10 +305,18 @@ public final class ServerComponentTools {
         }
         final Set<com.micatechnologies.minecraft.mcmcp.building.Pos> torchCells = new java.util.HashSet<>(torchesIn.values());
         Set<Long> chunks = new LinkedHashSet<>();
+        // In a cubic world, load: true loads the cubes of the cells and the cell above and below each (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder stairCubes =
+            ServerChunkTools.cubeBuilder(context);
         for (Map.Entry<com.micatechnologies.minecraft.mcmcp.building.Pos, String> cell : cells) {
             chunks.add(ChunkKeys.ofBlock(cell.getKey().x, cell.getKey().z));
+            if (stairCubes != null) {
+                com.micatechnologies.minecraft.mcmcp.building.Pos p = cell.getKey();
+                stairCubes.box(p.x, p.y - 1, p.z, p.x, p.y + 1, p.z);
+            }
         }
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+            ServerChunkTools.built(stairCubes), outcome -> {
             final List<String> ops = new ArrayList<>();
             // Torches go in after everything else: one written before the wall it hangs on drops off (#161).
             final List<String> torches = new ArrayList<>();
@@ -354,7 +362,7 @@ public final class ServerComponentTools {
                             }
                         }
                         boolean wantsAir = block.equals("minecraft:air") || block.startsWith("minecraft:air:");
-                        if (wantsAir && headers.contains(new BlockPos(p.x, p.y, p.z).toLong())) {
+                        if (wantsAir && headers.contains(com.micatechnologies.minecraft.mcmcp.regions.CellKey.of(p.x, p.y, p.z))) {
                             // A 2-high door's header: whatever wall is there stays, a hole gets the wall.
                             if (live != null && !world.isAirBlock(pos)) {
                                 headersKept[0]++;
@@ -671,10 +679,17 @@ public final class ServerComponentTools {
             }
         }
         final Set<Long> chunks = new LinkedHashSet<>();
+        // In a cubic world, load: true loads the cubes round each opening: its floor to above its head (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder doorCubes =
+            ServerChunkTools.cubeBuilder(context);
         for (DoorPlan.Opening opening : openings) {
             chunks.addAll(ChunkKeys.box(opening.x - 1, opening.z - 1, opening.x + 2, opening.z + 2));
+            if (doorCubes != null) {
+                doorCubes.box(opening.x - 1, opening.y - 1, opening.z - 1, opening.x + 2, opening.y + 3, opening.z + 2);
+            }
         }
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+            ServerChunkTools.built(doorCubes), outcome -> {
             final List<String> ops = new ArrayList<>();
             final int[] counts = new int[3];  // pairs, singles, headers
             context.onGameThread(() -> {
@@ -834,10 +849,20 @@ public final class ServerComponentTools {
         if (box != null) {
             chunks.addAll(ChunkKeys.box(box[0] - 1, box[2] - 1, box[3] + 1, box[5] + 1));
         }
+        // In a cubic world, load: true loads the cubes round the guard line, a block below to two above (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder railCubes =
+            ServerChunkTools.cubeBuilder(context);
+        if (box != null && railCubes != null) {
+            railCubes.box(box[0] - 1, box[1] - 1, box[2] - 1, box[3] + 1, box[4] + 2, box[5] + 1);
+        }
         for (int[] c : listed) {
             chunks.addAll(ChunkKeys.box(c[0] - 1, c[2] - 1, c[0] + 1, c[2] + 1));
+            if (railCubes != null) {
+                railCubes.box(c[0] - 1, c[1] - 1, c[2] - 1, c[0] + 1, c[1] + 2, c[2] + 1);
+            }
         }
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+            ServerChunkTools.built(railCubes), outcome -> {
             final List<String> ops = new ArrayList<>();
             final Map<Integer, Integer> byEdges = new TreeMap<>();
             final JsonArray skipped = new JsonArray();

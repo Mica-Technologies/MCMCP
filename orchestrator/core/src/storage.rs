@@ -30,7 +30,15 @@ pub const REPORTS: &str = "reports";
 pub const ARCHIVED_TASKS: &str = "archived_tasks";
 
 /// The game kinds, as `game_storage` names them. Stored in [`Retention`] as `game.<kind>`.
-pub const GAME_KINDS: &[&str] = &["dumps", "screenshots", "undo", "marks"];
+pub const GAME_KINDS: &[&str] = &[
+    "dumps",
+    "screenshots",
+    "undo",
+    "marks",
+    "regionUndo",
+    "inbox",
+    "exports",
+];
 
 /// Ages, in days, past which each kind is removed. Absent means never.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

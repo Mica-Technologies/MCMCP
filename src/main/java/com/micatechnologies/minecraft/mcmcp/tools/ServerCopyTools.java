@@ -12,8 +12,10 @@ import com.micatechnologies.minecraft.mcmcp.mcp.McpRegistry;
 import com.micatechnologies.minecraft.mcmcp.mcp.McpTool;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolContext;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolResult;
+import com.micatechnologies.minecraft.mcmcp.regions.CellKey;
 import com.micatechnologies.minecraft.mcmcp.regions.CellOverlay;
 import com.micatechnologies.minecraft.mcmcp.regions.QuarterTurns;
+import com.micatechnologies.minecraft.mcmcp.regions.SectionKey;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -151,7 +153,7 @@ public final class ServerCopyTools {
             context.requireInt("z"), context.requireInt("toX"), context.requireInt("toY"), context.requireInt("toZ"),
             turns, to[0], to[1], to[2]);
         final int[] destination = box.destination();
-        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0)).writable();
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0));
         if (!height.contains(box.minY) || !height.contains(box.maxY) || !height.contains(destination[1])
             || !height.contains(destination[4])) {
             return ToolResult.error("y must be " + height.describe() + ", for the source box and for the copy "
@@ -176,11 +178,19 @@ public final class ServerCopyTools {
         }
         final Set<Long> chunks = new LinkedHashSet<>(ChunkKeys.box(box.minX, box.minZ, box.maxX, box.maxZ));
         chunks.addAll(ChunkKeys.box(destination[0], destination[2], destination[3], destination[5]));
+        // In a cubic world, load: true loads the cubes of the source box and of the copy's (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder copyCubes =
+            ServerChunkTools.cubeBuilder(context);
+        if (copyCubes != null) {
+            copyCubes.box(box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
+            copyCubes.box(destination[0], destination[1], destination[2], destination[3], destination[4], destination[5]);
+        }
 
-        return ServerBulkTools.withChargedChunks(context, dimension, chunks, dryRun ? 0L : box.cells(), outcome -> {
+        return ServerBulkTools.withChargedChunks(context, dimension, chunks, ServerChunkTools.built(copyCubes),
+            dryRun ? 0L : box.cells(), outcome -> {
             final CellOverlay overlay = new CellOverlay();
             final ServerApplyOps.StatePalette palette = new ServerApplyOps.StatePalette();
-            final Map<Long, NBTTagCompound> tags = new LinkedHashMap<>();
+            final Map<CellKey, NBTTagCompound> tags = new LinkedHashMap<>();
             final Survey survey = new Survey();
             survey.nbt.height = WorldHeight.server(context.getInt("dimension", 0));
             read(context, dimension, box, skipAir, withTileEntities, overlay, palette, tags, survey);
@@ -212,7 +222,7 @@ public final class ServerCopyTools {
             boolean undoSaved = false;
             try {
             TwoPartBlocks.Writer pairs = ServerApplyOps.write(context, dimension, overlay, palette,
-                Collections.<Long>emptySet(), flags, dryRun, tally, recorder, null);
+                Collections.<CellKey>emptySet(), flags, dryRun, tally, recorder, null);
             final int[] hooks = {0, 0};
             if (!dryRun) {
                 placeTileEntities(context, dimension, tags, StateRotation.rotation(turns), tally, hooks, recorder);
@@ -300,6 +310,7 @@ public final class ServerCopyTools {
                 json.addProperty("entitiesNotCopied", entities);
             }
             json.add("chunks", ServerChunkTools.describeChunks(context, dimension, chunks, outcome, true));
+            ServerChunkTools.noteUngenerated(json);
             undoSaved = true;
             if (recorder != null) {
                 ServerUndoTools.finish(context, recorder, "server_copy_structure", dimension, area, beforeImage, json,
@@ -323,7 +334,7 @@ public final class ServerCopyTools {
      */
     private static void read(ToolContext context, int dimension, QuarterTurns.Box box, boolean skipAir,
                              boolean withTileEntities, CellOverlay overlay, ServerApplyOps.StatePalette palette,
-                             Map<Long, NBTTagCompound> tags, Survey survey) {
+                             Map<CellKey, NBTTagCompound> tags, Survey survey) {
         final long total = box.cells();
         final long[] cursor = {0L};
         final int sizeX = box.sizeX();
@@ -386,7 +397,7 @@ public final class ServerCopyTools {
                     try {
                         NBTTagCompound tag = tileEntity.writeToNBT(new NBTTagCompound());
                         NbtPositions.move(tag, box, survey.nbt);
-                        tags.put(new BlockPos(at[0], at[1], at[2]).toLong(), tag);
+                        tags.put(CellKey.of(at[0], at[1], at[2]), tag);
                         survey.tileEntities++;
                     }
                     catch (RuntimeException e) {
@@ -405,7 +416,7 @@ public final class ServerCopyTools {
                                        ServerApplyOps.StatePalette palette) {
         final long[] count = {0L};
         final JsonArray sample = new JsonArray();
-        final List<Long> sections = overlay.sectionsBottomUp();
+        final List<SectionKey> sections = overlay.sectionsBottomUp();
         final int[] cursor = {0};
         while (cursor[0] < sections.size()) {
             context.onGameThread(() -> {
@@ -448,13 +459,13 @@ public final class ServerCopyTools {
      * <p>Set, not merged: the destination's tile entity is to hold what the source's did, with nothing
      * left over from a block that stood there before.
      */
-    private static void placeTileEntities(ToolContext context, int dimension, Map<Long, NBTTagCompound> tags,
+    private static void placeTileEntities(ToolContext context, int dimension, Map<CellKey, NBTTagCompound> tags,
                                           Rotation rotation, ServerApplyOps.Tally tally, int[] hooks,
                                           @Nullable UndoPoints.Recorder recorder) {
         if (tags.isEmpty()) {
             return;
         }
-        final List<Map.Entry<Long, NBTTagCompound>> entries = new ArrayList<>(tags.entrySet());
+        final List<Map.Entry<CellKey, NBTTagCompound>> entries = new ArrayList<>(tags.entrySet());
         final int[] cursor = {0};
         while (cursor[0] < entries.size()) {
             // An ordinary step, not a follow-up: it writes, so it takes its turn and an emergency stop
@@ -463,8 +474,9 @@ public final class ServerCopyTools {
                 WorldServer world = ServerWorldTools.requireWorld(dimension);
                 long started = System.nanoTime();
                 while (cursor[0] < entries.size() && System.nanoTime() - started < SLICE_NANOS) {
-                    Map.Entry<Long, NBTTagCompound> entry = entries.get(cursor[0]++);
-                    BlockPos pos = BlockPos.fromLong(entry.getKey());
+                    Map.Entry<CellKey, NBTTagCompound> entry = entries.get(cursor[0]++);
+                    CellKey cell = entry.getKey();
+                    BlockPos pos = new BlockPos(cell.x, cell.y, cell.z);
                     TileEntity tileEntity = world.isBlockLoaded(pos) ? world.getTileEntity(pos) : null;
                     if (tileEntity == null) {
                         tally.nbtNoTileEntity++;

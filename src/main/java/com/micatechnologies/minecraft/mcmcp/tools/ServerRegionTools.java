@@ -108,7 +108,9 @@ public final class ServerRegionTools {
         final long[] read = {0L};
         // Progress by the clock, not by the hop: a hop is 25 ms, and one report each floods the link (#220).
         final long[] lastReport = {System.nanoTime()};
-        return ServerChunkTools.walk(context, dimension, minX, minZ, maxX, maxZ, 0, tile -> {
+        // In a cubic world, load: true loads the saved cubes of the box's own y (#252).
+        return ServerChunkTools.walk(context, dimension, minX, minZ, maxX, maxZ, 0, false,
+            com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.blocks(minY, maxY), tile -> {
             final int tileWidth = tile.maxX - tile.minX + 1;
             final int tileDepth = tile.maxZ - tile.minZ + 1;
             // One strip is the unit: a row of the piece, or a piece of one long row. A task reads strips

@@ -247,14 +247,24 @@ final class NbtPositions {
     private static final long MAX_HORIZONTAL = 30_000_000L;
 
 
-    /** The packed position moved, or null when {@code value} does not unpack to a cell of the box. */
+    /**
+     * The packed position moved, or null when {@code value} does not unpack to a cell of the box, or
+     * when the cell it moves to cannot be packed back: a mod's packed long keeps 12 bits of y, so a
+     * destination in a Cubic Chunks world past y -2,048 to 2,047 would come out naming another cell
+     * 4,096 blocks away (#253). Such a value is left as it was, like any long that is not a cell here.
+     */
     private static Long packed(long value, QuarterTurns.Box box) {
         BlockPos pos = BlockPos.fromLong(value);
         if (pos.toLong() != value || !box.contains(pos.getX(), pos.getY(), pos.getZ())) {
             return null;
         }
         int[] to = box.map(pos.getX(), pos.getY(), pos.getZ());
-        return new BlockPos(to[0], to[1], to[2]).toLong();
+        long moved = new BlockPos(to[0], to[1], to[2]).toLong();
+        BlockPos back = BlockPos.fromLong(moved);
+        if (back.getX() != to[0] || back.getY() != to[1] || back.getZ() != to[2]) {
+            return null;
+        }
+        return moved;
     }
 
     private static boolean inInts(long x, long y, long z) {

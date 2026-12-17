@@ -41,6 +41,7 @@ public final class CommonTools {
         registerSetLogLevel();
         RegistryDumpTools.register();
         FileResults.register();
+        InboxTools.register();
         PerformanceTools.register();
         GameEventTools.register();
 
@@ -58,6 +59,8 @@ public final class CommonTools {
         ServerItemUseBatch.register();
         ServerAreaTools.register();
         ServerPregenTools.register();
+        ServerRegionImportTools.register();
+        ServerRegionExportTools.register();
         ServerApplyOps.register();
         ServerTargetTools.register();
         ServerSpaceTools.register();
@@ -72,6 +75,7 @@ public final class CommonTools {
         ServerCameraChunkTools.register();
         ServerCopyTools.register();
         ServerBiomeTools.register();
+        ServerBiomeWriteTools.register();
         ServerPlayerLeaseTools.register();
         ServerJobTools.register();
         ServerTestTools.register();

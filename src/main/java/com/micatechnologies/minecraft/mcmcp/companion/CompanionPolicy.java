@@ -46,7 +46,7 @@ public final class CompanionPolicy implements CallFilter {
     public static final Set<String> ALL_CLASSES = Collections.unmodifiableSet(new LinkedHashSet<>(
         java.util.Arrays.asList(Principal.CLASS_READ, Principal.CLASS_WRITE, Principal.CLASS_COMMAND,
             Principal.CLASS_LOAD, Principal.CLASS_USE, Principal.CLASS_PROFILE, Principal.CLASS_LOGS,
-            Principal.CLASS_OTHERS,
+            Principal.CLASS_REGIONS, Principal.CLASS_OTHERS,
             Principal.CLASS_CONSOLE)));
 
     /** Tool name to the class that unlocks it. Anything absent is never served. */
@@ -69,7 +69,8 @@ public final class CompanionPolicy implements CallFilter {
         for (String write : new String[] {"server_set_block", "server_set_blocks", "server_undo", "server_relight", "server_apply_ops",
             "server_teleport_player", "server_remove_entities", "server_chisel_block", "server_set_entity_nbt",
             "server_target", "server_repair", "server_place_doors", "server_place_railing",
-            "server_build", "server_build_stair", "server_reload_tile_entities", "server_copy_structure"}) {
+            "server_build", "server_build_stair", "server_reload_tile_entities", "server_copy_structure",
+            "server_set_biomes"}) {
             CLASSES.put(write, Principal.CLASS_WRITE);
         }
         for (String command : new String[] {"server_run_command", "server_run_commands", "server_tell_player"}) {
@@ -91,6 +92,13 @@ public final class CompanionPolicy implements CallFilter {
         // Why the server dropped a connection is written in its log and nowhere else (#195). Reading
         // only: raising a logger's level is not served.
         CLASSES.put("game_read_log", Principal.CLASS_LOGS);
+        // Whole chunks in and out of a live server (#260): an import replaces a region file of chunks in
+        // one call, so it is a class of its own that nobody holds until it is granted. The upload is in it
+        // too: its only use is to feed an import.
+        for (String regions : new String[] {"server_import_regions", "server_export_regions", "server_regen_chunks",
+            "game_put_file"}) {
+            CLASSES.put(regions, Principal.CLASS_REGIONS);
+        }
         PLAYER_ARGUMENTS.put("server_run_command", "asPlayer");
         PLAYER_ARGUMENTS.put("server_run_commands", "asPlayer");
         PLAYER_ARGUMENTS.put("server_player_state", "player");

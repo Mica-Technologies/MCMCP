@@ -113,8 +113,10 @@ public final class ServerWorldTools {
                 final boolean chiselGrid = context.getBoolean("chisel_grid", false);
 
                 final boolean load = context.getBoolean("load", false);
+                // In a cubic world, load: true loads the one cube the block is in (#252).
                 return ServerChunkTools.withChunks(context, dimension,
                     java.util.Collections.singleton(com.micatechnologies.minecraft.mcmcp.chunkload.ChunkKeys.ofBlock(x, z)),
+                    load, false, ServerChunkTools.cubesOfBox(context, y, y),
                     outcome -> {
                     JsonObject block = context.onGameThread(new Callable<JsonObject>() {
                         @Override
@@ -416,9 +418,6 @@ public final class ServerWorldTools {
                             if (!height.isVanilla()) {
                                 dimension.addProperty("y", height.describe());
                                 dimension.addProperty("cubic", WorldHeight.isCubic(world));
-                                if (!height.writable().equals(height)) {
-                                    dimension.addProperty("writableY", height.writable().describe());
-                                }
                             }
                             WorldIdle.describe(world, dimension);
                             dimension.add("spawnPoint", GameJson.blockPos(world.getSpawnPoint()));
@@ -491,7 +490,7 @@ public final class ServerWorldTools {
                 final int metadata = context.getBoundedInt("metadata", 0, 0, 15);
                 final int dimension = context.getInt("dimension", 0);
 
-                com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension).writable();
+                com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension);
                 if (!height.contains(y)) {
                     return ToolResult.error("y must be " + height.describe() + "; got " + y + ".");
                 }

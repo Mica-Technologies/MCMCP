@@ -160,7 +160,7 @@ public final class ServerBulkTools {
     /** {@code server_set_blocks} in palette mode. */
     static ToolResult paletteWrite(final ToolContext context) throws Exception {
         final int dimension = context.getInt("dimension", 0);
-        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension).writable();
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension);
         JsonObject arguments = context.getArguments();
         JsonArray paletteJson = Json.getArray(arguments, "palette");
         if (paletteJson == null || paletteJson.size() == 0) {
@@ -330,8 +330,14 @@ public final class ServerBulkTools {
         int maxX = xs[0];
         int maxY = ys[0];
         int maxZ = zs[0];
+        // In a cubic world, load: true loads the cubes the cells are in (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder cubes =
+            ServerChunkTools.cubeBuilder(context);
         for (int i = 0; i < count; i++) {
             chunks.add(ChunkKeys.ofBlock(xs[i], zs[i]));
+            if (cubes != null) {
+                cubes.cell(xs[i], ys[i], zs[i]);
+            }
             minX = Math.min(minX, xs[i]);
             minY = Math.min(minY, ys[i]);
             minZ = Math.min(minZ, zs[i]);
@@ -345,7 +351,7 @@ public final class ServerBulkTools {
         final int[] area = UndoPoints.imageArea(minX, minZ, maxX, maxZ);
         final int batch = McmcpConfig.getMaxBlockVolume();
 
-        return withChargedChunks(context, dimension, chunks, count, outcome -> {
+        return withChargedChunks(context, dimension, chunks, ServerChunkTools.built(cubes), count, outcome -> {
             final PaletteTally tally = new PaletteTally();
             if (abortOnConflict && (expectAll != null || expects != null)) {
                 for (int from = 0; from < count; from += batch) {
@@ -389,13 +395,15 @@ public final class ServerBulkTools {
                 anyTwoPart |= twoPartEntry[p];
                 anySuspect |= suspectEntry[p];
             }
-            final java.util.Map<Long, IBlockState> twoPart = new java.util.HashMap<>();
+            final java.util.Map<com.micatechnologies.minecraft.mcmcp.regions.CellKey, IBlockState> twoPart =
+                new java.util.HashMap<>();
             final TwoPartBlocks.Writer pairs = new TwoPartBlocks.Writer(twoPart, flags);
             pairs.pairing = context.getBoolean("pairTwoPart", true);
             if (anyTwoPart || anySuspect) {
                 for (int i = 0; i < count; i++) {
                     if (twoPartEntry[values[i]]) {
-                        twoPart.put(new BlockPos(xs[i], ys[i], zs[i]).toLong(), palette.get(values[i]).state);
+                        twoPart.put(com.micatechnologies.minecraft.mcmcp.regions.CellKey.of(xs[i], ys[i], zs[i]),
+                            palette.get(values[i]).state);
                     }
                     else if (suspectEntry[values[i]]) {
                         pairs.suspect(palette.get(values[i]).state);
@@ -579,6 +587,7 @@ public final class ServerBulkTools {
             int dropped = DeferredNeighbours.itemsDropped(context, dimension, dropChunks, itemsBefore);
             WriteDrops.add(json, drops, dropped);
             json.add("chunks", ServerChunkTools.describeChunks(context, dimension, chunks, outcome, true));
+            ServerChunkTools.noteUngenerated(json);
             undoSaved = true;
             if (recorder != null) {
                 ServerUndoTools.finish(context, recorder, "server_set_blocks", dimension, area, beforeImage, json, null);
@@ -623,9 +632,21 @@ public final class ServerBulkTools {
      */
     static ToolResult withChargedChunks(final ToolContext context, int dimension, Set<Long> chunks, final long cells,
                                         final ServerChunkTools.WithChunks<ToolResult> body) throws Exception {
+        return withChargedChunks(context, dimension, chunks, null, cells, body);
+    }
+
+    /**
+     * As above, and in a Cubic Chunks world with load: true the saved cubes {@code cubes} names too
+     * (#252); null for none.
+     */
+    static ToolResult withChargedChunks(final ToolContext context, int dimension, Set<Long> chunks,
+                                        @Nullable com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest cubes,
+                                        final long cells, final ServerChunkTools.WithChunks<ToolResult> body)
+        throws Exception {
         final boolean[] entered = {false};
         try {
-            return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+            return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+                cubes, outcome -> {
                 entered[0] = true;
                 if (cells > 0L) {
                     ToolResult overBudgetNow = chargeWritesInHold(context, cells);
@@ -950,6 +971,9 @@ public final class ServerBulkTools {
             return new int[] {spawn.getX(), spawn.getY(), spawn.getZ(), 0};
         });
         final Set<Long> chunks = new LinkedHashSet<>();
+        // In a cubic world, the cubes of the boxes the commands name (#252). loadBoxes give no y: columns only.
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder commandCubes =
+            ServerChunkTools.cubeBuilder(true);
         int unread = 0;
         for (CommandBatch.Entry entry : entries) {
             // A command run at a position of its own resolves ~ against it, and its player stands
@@ -966,6 +990,9 @@ public final class ServerBulkTools {
             for (int[] box : boxes) {
                 int[] grown = CommandBatch.grow(box, loadMargin);
                 chunks.addAll(ChunkKeys.box(grown[0], grown[2], grown[3], grown[5]));
+                if (commandCubes != null) {
+                    commandCubes.box(grown[0], grown[1], grown[2], grown[3], grown[4], grown[5]);
+                }
             }
         }
         JsonArray extra = Json.getArray(context.getArguments(), "loadBoxes");
@@ -994,7 +1021,15 @@ public final class ServerBulkTools {
         final boolean load = context.getBoolean("load", true) || extra != null && extra.size() > 0;
         final int unreadCommands = unread;
 
-        return ServerChunkTools.withChunks(context, base[3], chunks, load, outcome -> {
+        // The boxes are read from the commands' numbers, some of them guessed (an x z pair stands for y 0 to
+        // 255), and load is on by default: a batch whose guesses reach more cubes than one call may load
+        // keeps the columns-only loading it had before, and its reply's note says no cubes were loaded.
+        com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest commandRequest = ServerChunkTools.built(commandCubes);
+        if (commandRequest != null && commandRequest.count(chunks) > McmcpConfig.getChunkMaxCubesPerCall()) {
+            commandRequest = null;
+        }
+        return ServerChunkTools.withChunks(context, base[3], chunks, load, false, commandRequest,
+            outcome -> {
             final CommandProfiling profiling = CommandProfiling.start(context);
             try {
                 return runCommandsOnLoaded(context, commands, entries, asPlayer, stopOnError, allResults,

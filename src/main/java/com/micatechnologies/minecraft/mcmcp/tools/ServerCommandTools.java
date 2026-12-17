@@ -146,7 +146,11 @@ public final class ServerCommandTools {
                 java.util.Set<Long> chunks = com.micatechnologies.minecraft.mcmcp.chunkload.ChunkKeys.box(
                     block[0] - CommandTargets.MARGIN, block[2] - CommandTargets.MARGIN,
                     block[0] + CommandTargets.MARGIN, block[2] + CommandTargets.MARGIN);
-                return ServerChunkTools.withChunks(context, dimension, chunks, true,
+                // In a cubic world, the cubes the player stands in there, feet and head (#252).
+                return ServerChunkTools.withChunks(context, dimension, chunks, true, false,
+                    WorldHeight.cubicChunksInstalled()
+                        ? com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.blocks(block[1] - 1, block[1] + 2)
+                        : null,
                     outcome -> runOne(context, command, asPlayer, at, fixed != null));
             })
             .build());

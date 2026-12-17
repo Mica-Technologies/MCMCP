@@ -104,6 +104,8 @@ public final class ServerPlanTools {
         int dimension = context.getInt("dimension", 0);
         final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension);
         int yMaxDefault = height.max;
+        // A target's bottom: in a cubic world, the cubes from it to y_max are what load: true loads (#252).
+        Integer targetBottom = null;
         if (context.has("target")) {
             String name = TargetStore.normalise(context.getString("target", ""));
             BuildTarget target = store.union(name);
@@ -116,6 +118,7 @@ public final class ServerPlanTools {
             x2 = bounds[3];
             z2 = bounds[5];
             yMaxDefault = bounds[4];
+            targetBottom = bounds[1];
             dimension = context.has("dimension") ? dimension : target.dimension();
         }
         else if (context.has("x") && context.has("z") && context.has("toX") && context.has("toZ")) {
@@ -207,11 +210,17 @@ public final class ServerPlanTools {
                 return ToolResult.error(refusal.get("error").getAsString()).withStructured(refusal);
             }
         }
-        return ServerChunkTools.walk(context, dim, minX, minZ, walkMaxX, walkMaxZ, 0, tile -> {
+        // In a cubic world, load: true loads the saved cubes from the target's bottom, or y_min, up to y_max;
+        // with neither, none: a plan looks down from y_max as far as the world goes, millions of cubes (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest cubes = targetBottom != null
+            ? com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.blocks(Math.min(targetBottom, yMax), yMax)
+            : context.has("y_min") && context.has("y_max")
+            ? com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.blocks(yMin, yMax) : null;
+        return ServerChunkTools.walk(context, dim, minX, minZ, walkMaxX, walkMaxZ, 0, false, cubes, tile -> {
                 if (diffTarget != null) {
                     // Only the sections over this piece: the rest are judged with their own piece.
-                    final List<Long> keys = new java.util.ArrayList<>();
-                    for (long key : diffTarget.sectionKeys()) {
+                    final List<com.micatechnologies.minecraft.mcmcp.regions.SectionKey> keys = new java.util.ArrayList<>();
+                    for (com.micatechnologies.minecraft.mcmcp.regions.SectionKey key : diffTarget.sectionKeys()) {
                         int[] chunk = BuildTarget.chunkOf(key);
                         if (tile.containsChunk(chunk[0], chunk[1])) {
                             keys.add(key);

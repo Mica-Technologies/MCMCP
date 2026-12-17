@@ -14,6 +14,7 @@ import com.micatechnologies.minecraft.mcmcp.mcp.ToolContext;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolResult;
 import com.micatechnologies.minecraft.mcmcp.perf.IdlePause;
 import com.micatechnologies.minecraft.mcmcp.perf.TickClock;
+import com.micatechnologies.minecraft.mcmcp.tools.WorldHeight;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryType;
@@ -67,6 +68,13 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
  *       exception is a chunk sent to a client for a screenshot's view, which lingers a minute at most
  *       ({@link ChunkLinger}): a contact sheet goes back to the places it drew.</li>
  * </ul>
+ *
+ * <p>In a Cubic Chunks world a column holds no blocks: they are in 16-cubed cubes, which loading a column
+ * does not load. A call that names a y range ({@link CubeRequest}) has the saved cubes in that range
+ * loaded too, after its columns and in the same budget, with {@link CubeLoader}, which never generates
+ * (#252). The hold carries them: forcing the column is what keeps them (Cubic Chunks never unloads a cube
+ * of a force-loaded column), and once the last hold of the column ends Cubic Chunks' own collector
+ * unloads them. They count toward no hold cap; {@code chunks.maxCubesPerCall} bounds them per call.
  *
  * <p>The one exception is {@link ChunkPregen}, which generates on purpose for
  * {@code server_pregen_chunks} and is paced by its caller in chunks per tick.
@@ -227,11 +235,13 @@ public final class ChunkLoadGovernor {
         final long idleMillis;
         final long maxMillis;
         final AtomicLong callEnded;
+        @Nullable
+        final CubeRequest cubes;
         final CompletableFuture<Object> admitted = new CompletableFuture<>();
         volatile AdmissionLine.Entry<Waiting> entry;
 
         Waiting(String caller, @Nullable String label, @Nullable String tool, int dimension, Set<Long> chunks,
-                boolean temporary, long idleMillis, long maxMillis, AtomicLong callEnded) {
+                boolean temporary, long idleMillis, long maxMillis, AtomicLong callEnded, @Nullable CubeRequest cubes) {
             this.caller = caller;
             this.label = label;
             this.tool = tool;
@@ -241,6 +251,7 @@ public final class ChunkLoadGovernor {
             this.idleMillis = idleMillis;
             this.maxMillis = maxMillis;
             this.callEnded = callEnded;
+            this.cubes = cubes;
         }
 
         /**
@@ -302,6 +313,15 @@ public final class ChunkLoadGovernor {
         final AtomicLong callEnded;
         /** Whether the chunks this hold loaded linger once it is given back ({@link ChunkLinger}). */
         volatile boolean linger;
+        /** Whether the world is a Cubic Chunks one: only then is there a {@code cubes} block (#252). */
+        boolean cubic;
+        /** Whether the call named a y range to load cubes for. */
+        boolean cubesAsked;
+        long cubesInBox;
+        int cubesLoaded;
+        int cubesAlreadyLoaded;
+        int cubesNotSaved;
+        int cubesFailed;
 
         /**
          * Lets the chunks this hold loaded stay in memory for a while after it is given back, for a call
@@ -329,8 +349,36 @@ public final class ChunkLoadGovernor {
             if (!ungeneratedChunks.isEmpty()) {
                 json.add("ungeneratedChunks", chunkList(ungeneratedChunks));
             }
+            if (cubic) {
+                json.add("cubes", cubesJson(cubesAsked, cubesInBox, cubesLoaded, cubesAlreadyLoaded, cubesNotSaved,
+                    cubesFailed));
+            }
             return json;
         }
+    }
+
+    /**
+     * A {@code chunks} block's {@code cubes}, in a Cubic Chunks world (#252): of the cubes the call's y
+     * range covers, how many were loaded from the save, were in memory already, and are not in the save,
+     * so were not loaded (never generated, or in a column never generated). A world that is not cubic has
+     * no such block, so its replies are as they were.
+     */
+    static JsonObject cubesJson(boolean asked, long inBox, int loaded, int alreadyLoaded, int notSaved, int failed) {
+        JsonObject json = new JsonObject();
+        if (!asked) {
+            json.addProperty("inBox", 0);
+            json.addProperty("note", "This call names no y range, so its columns were loaded and none of the "
+                + "cubes in them: only cubes already loaded are read or written.");
+            return json;
+        }
+        json.addProperty("inBox", inBox);
+        json.addProperty("loaded", loaded);
+        json.addProperty("alreadyLoaded", alreadyLoaded);
+        json.addProperty("notSaved", notSaved);
+        if (failed > 0) {
+            json.addProperty("unreadable", failed);
+        }
+        return json;
     }
 
     /**
@@ -349,6 +397,13 @@ public final class ChunkLoadGovernor {
         private int ungenerated;
         private long waitedMillis;
         private final List<Long> ungeneratedChunks = new ArrayList<>();
+        private boolean cubic;
+        private boolean cubesAsked;
+        private long cubesInBox;
+        private int cubesLoaded;
+        private int cubesAlreadyLoaded;
+        private int cubesNotSaved;
+        private int cubesFailed;
 
         public Tally(int inBox, int tiles, int tileChunks) {
             this.inBox = inBox;
@@ -363,6 +418,13 @@ public final class ChunkLoadGovernor {
             held += outcome.held;
             ungenerated += outcome.ungenerated;
             waitedMillis += outcome.waitedMillis;
+            cubic |= outcome.cubic;
+            cubesAsked |= outcome.cubesAsked;
+            cubesInBox += outcome.cubesInBox;
+            cubesLoaded += outcome.cubesLoaded;
+            cubesAlreadyLoaded += outcome.cubesAlreadyLoaded;
+            cubesNotSaved += outcome.cubesNotSaved;
+            cubesFailed += outcome.cubesFailed;
             for (long chunk : outcome.ungeneratedChunks) {
                 if (ungeneratedChunks.size() < 256) {
                     ungeneratedChunks.add(chunk);
@@ -386,6 +448,10 @@ public final class ChunkLoadGovernor {
             if (!ungeneratedChunks.isEmpty()) {
                 json.add("ungeneratedChunks", chunkList(ungeneratedChunks));
             }
+            if (cubic) {
+                json.add("cubes", cubesJson(cubesAsked, cubesInBox, cubesLoaded, cubesAlreadyLoaded, cubesNotSaved,
+                    cubesFailed));
+            }
             json.addProperty("tiles", tiles);
             json.addProperty("tilesRead", done);
             json.addProperty("tileChunks", tileChunks);
@@ -408,12 +474,57 @@ public final class ChunkLoadGovernor {
          * loaded or not: a hold nobody can name is a hold nobody can release (#219).
          */
         volatile boolean abandoned;
+        /**
+         * In a Cubic Chunks world, the cubes the call asked for (#252); null when it asked for none or the
+         * world is not cubic, and then nothing below is used. A column's cubes are queued once the column is
+         * in memory and forced, and loaded after the columns, in the same budget.
+         */
+        @Nullable
+        final CubeRequest cubes;
+        /** Columns in memory whose cubes are still to be looked at. Server thread. */
+        final Deque<Long> cubeColumns = new ArrayDeque<>();
+        /** The column being worked through, its cube ys, and the next one. Server thread. */
+        long cubeColumn;
+        int[] cubeYs = new int[0];
+        int cubeAt;
+        /** Cube loads already paid for in the budget and not yet made ({@link CubeRequest#CUBES_PER_LOAD}). */
+        int cubeCredit;
+        /** Cubes still to be looked at, for the worker's progress and patience. */
+        volatile long cubesLeft;
 
-        Request(HoldLedger.Hold hold, Outcome outcome, Deque<Long> pending, long startedMillis) {
+        Request(HoldLedger.Hold hold, Outcome outcome, Deque<Long> pending, long startedMillis,
+                @Nullable CubeRequest cubes) {
             this.hold = hold;
             this.outcome = outcome;
             this.pending = pending;
             this.startedMillis = startedMillis;
+            this.cubes = cubes;
+        }
+
+        /** Columns and cubes still to get: what the worker measures progress by. */
+        int left() {
+            return pending.size() + (int) Math.min(Integer.MAX_VALUE, Math.max(0L, cubesLeft));
+        }
+
+        /** Whether every column and every cube asked for has been seen to. Server thread. */
+        boolean finished() {
+            return pending.isEmpty() && cubeColumns.isEmpty() && cubeAt >= cubeYs.length;
+        }
+
+        /** A column of this request is in memory and forced: its cubes may be loaded now. Server thread. */
+        void columnReady(long chunk) {
+            if (cubes != null && cubes.count(chunk) > 0L) {
+                cubeColumns.addLast(chunk);
+            }
+        }
+
+        /** A column of this request was never generated: none of its cubes is saved. Server thread. */
+        void columnMissing(long chunk) {
+            if (cubes != null) {
+                long count = cubes.count(chunk);
+                outcome.cubesNotSaved += (int) Math.min(Integer.MAX_VALUE, count);
+                cubesLeft -= count;
+            }
         }
     }
 
@@ -429,6 +540,20 @@ public final class ChunkLoadGovernor {
      */
     public static Outcome acquire(ToolContext context, final int dimension, final Set<Long> chunks,
                                   final boolean temporary, final long idleMillis, final long maxMillis) throws Busy {
+        return acquire(context, dimension, chunks, temporary, idleMillis, maxMillis, null);
+    }
+
+    /**
+     * As above, and in a Cubic Chunks world the saved cubes {@code cubes} names in those columns too (#252):
+     * loaded from the save, never generated, carried by the hold and given back with it. Refused before
+     * anything loads when they are more than chunks.maxCubesPerCall. In any other world {@code cubes} is
+     * ignored.
+     *
+     * @param cubes the cubes to load, or null for none
+     */
+    public static Outcome acquire(ToolContext context, final int dimension, final Set<Long> chunks,
+                                  final boolean temporary, final long idleMillis, final long maxMillis,
+                                  @Nullable final CubeRequest cubes) throws Busy {
         // It waits for server ticks to load the chunks, and on the server thread those never come.
         MinecraftServer running = ServerThreadBridge.server();
         if (running != null && running.isCallingFromMinecraftThread()) {
@@ -451,7 +576,7 @@ public final class ChunkLoadGovernor {
         final AtomicLong callEnded = new AtomicLong();
         try {
             return acquire(context, caller, label, tool, dimension, chunks, temporary, idleMillis, lease, started,
-                callEnded);
+                callEnded, cubes);
         }
         catch (Busy | RuntimeException e) {
             endCall(callEnded);
@@ -482,11 +607,11 @@ public final class ChunkLoadGovernor {
     private static Outcome acquire(ToolContext context, final String caller, @Nullable final String label,
                                    @Nullable final String tool, final int dimension, final Set<Long> chunks, final boolean temporary,
                                    final long idleMillis, final long maxMillis, final long started,
-                                   final AtomicLong callEnded) throws Busy {
+                                   final AtomicLong callEnded, @Nullable final CubeRequest cubes) throws Busy {
         // If this call stops waiting while admit runs, the hold admit takes is nobody's: give it back as
         // soon as admit ends (#132). If it stops waiting before admit starts, admit never runs.
         Object admitted = context.onGameThreadWithCleanup(() -> admit(caller, label, tool, dimension, chunks,
-            temporary, idleMillis, maxMillis, System.currentTimeMillis(), callEnded), orphan -> {
+            temporary, idleMillis, maxMillis, System.currentTimeMillis(), callEnded, cubes), orphan -> {
                 endCall(callEnded);
                 if (orphan instanceof Request) {
                     releaseNow(((Request) orphan).hold.id, "its call stopped waiting for the server thread");
@@ -507,7 +632,8 @@ public final class ChunkLoadGovernor {
         // stuck (#77).
         long patience = McmcpConfig.getChunkMaxWaitSeconds() * 1000L;
         long lastProgress = started;
-        int total = request.pending.size();
+        // Cubes too (#252): a request loading its cubes is moving, and must not be given up as stuck.
+        int total = request.left();
         int lastLeft = total;
         boolean gaveUp = false;
         long gaveUpAt = 0L;
@@ -521,7 +647,7 @@ public final class ChunkLoadGovernor {
                 }
                 catch (TimeoutException waiting) {
                     long now = System.currentTimeMillis();
-                    int leftNow = request.pending.size();
+                    int leftNow = request.left();
                     if (leftNow < lastLeft) {
                         lastLeft = leftNow;
                         lastProgress = now;
@@ -550,8 +676,9 @@ public final class ChunkLoadGovernor {
                         }
                     }
                     else if (total > 0) {
-                        int left = request.pending.size();
-                        context.reportProgress(total - left, total, "Loading chunks: " + (total - left) + " of " + total);
+                        int left = request.left();
+                        context.reportProgress(Math.max(0, total - left), total, (request.cubes == null ? "Loading chunks: "
+                            : "Loading chunks and cubes: ") + Math.max(0, total - left) + " of " + total);
                     }
                 }
                 catch (InterruptedException interrupted) {
@@ -642,7 +769,7 @@ public final class ChunkLoadGovernor {
             releaseNow(request.hold.id, "it gave up waiting");
             request.done.completeExceptionally(new Busy("cancelled".equals(why)
                 ? "The call was cancelled while waiting for chunks to load."
-                : "No chunk of this call's " + request.pending.size() + " still to load came in "
+                : "No chunk of this call's " + request.left() + " still to load came in "
                     + "chunks.maxWaitSeconds (" + McmcpConfig.getChunkMaxWaitSeconds() + " s); " + QUEUE.size()
                     + " call(s) are waiting for loads. Retry after busy.retryAfterMs, or run long reads as a job, "
                     + "which waits as long as it needs.", busy(HEALTH.state() == ServerHealth.State.OK ? "throttled"
@@ -655,7 +782,7 @@ public final class ChunkLoadGovernor {
     private static Object admit(String caller, @Nullable String label, @Nullable String tool, int dimension,
                                 Set<Long> chunks,
                                 boolean temporary, long idleMillis, long maxMillis, long nowMillis,
-                                AtomicLong callEnded) {
+                                AtomicLong callEnded, @Nullable CubeRequest cubes) {
         if (callEnded.get() != 0L) {
             // The call left while this waited its turn; take nothing for it.
             return new Busy("The call ended before its chunks were admitted.", busy("released", null, 0L));
@@ -663,6 +790,15 @@ public final class ChunkLoadGovernor {
         WorldServer world = DimensionManager.getWorld(dimension);
         if (world == null) {
             return new Busy("Dimension " + dimension + " is not loaded.", busy("limit", "dimension", 0L));
+        }
+        // Cubes count toward no hold cap (they ride on their column's hold); a tall box is bounded here
+        // instead, before anything is held or loaded (#252). Only in a cubic world: anywhere else the
+        // request is ignored, and a vanilla read of y 0 to 255 is never refused for it.
+        if (cubes != null && WorldHeight.isCubic(world)) {
+            String tooMany = cubes.refusal(chunks, McmcpConfig.getChunkMaxCubesPerCall());
+            if (tooMany != null) {
+                return new Busy(tooMany, busy("limit", LIMIT_CUBES_PER_CALL, 0L));
+            }
         }
         HoldLedger.Caps caps = caps();
         HoldLedger.CapRefusal cap = LEDGER.checkCaps(caller, dimension, chunks, caps);
@@ -679,14 +815,22 @@ public final class ChunkLoadGovernor {
                     + "under a hold cap.", busy("saturated", null, retryAfter(caller)));
             }
             Waiting waiting = new Waiting(caller, label, tool, dimension, chunks, temporary, idleMillis, maxMillis,
-                callEnded);
+                callEnded, cubes);
             // Only its own refusal, never the waiter's it yields to: told as its own, another caller's
             // counts read as "you hold 510" again (#192).
             waiting.entry = LINE.join(caller, dimension, chunks, nowMillis, CAP_WAIT_MILLIS, waiting, cap);
             return waiting;
         }
         return take(world, caller, label, tool, dimension, chunks, temporary, idleMillis, maxMillis, nowMillis,
-            callEnded);
+            callEnded, cubes);
+    }
+
+    /** The config key of the per-call cube limit, as a refusal's {@code busy.limit} names it. */
+    public static final String LIMIT_CUBES_PER_CALL = "chunks.maxCubesPerCall";
+
+    /** Whether dimension {@code dimension} is a Cubic Chunks world. Server thread. */
+    public static boolean isCubic(int dimension) {
+        return WorldHeight.isCubic(DimensionManager.getWorld(dimension));
     }
 
     /** Server thread: ends the waits of every call {@code key} covers, for a logout or lost access. */
@@ -723,7 +867,8 @@ public final class ChunkLoadGovernor {
                     result = world == null
                         ? new Busy("Dimension " + waiting.dimension + " is not loaded.", busy("limit", "dimension", 0L))
                         : take(world, waiting.caller, waiting.label, waiting.tool, waiting.dimension, waiting.chunks,
-                            waiting.temporary, waiting.idleMillis, waiting.maxMillis, nowMillis, waiting.callEnded);
+                            waiting.temporary, waiting.idleMillis, waiting.maxMillis, nowMillis, waiting.callEnded,
+                            waiting.cubes);
                 }
                 waiting.admitted.complete(result);
             }
@@ -748,7 +893,7 @@ public final class ChunkLoadGovernor {
     /** Server thread: takes the hold, forces what is in memory, and queues what must load. */
     private static Object take(WorldServer world, String caller, @Nullable String label, @Nullable String tool,
                                int dimension, Set<Long> chunks, boolean temporary, long idleMillis, long maxMillis,
-                               long nowMillis, AtomicLong callEnded) {
+                               long nowMillis, AtomicLong callEnded, @Nullable CubeRequest cubes) {
         if (QUEUE.size() >= MAX_QUEUED_REQUESTS) {
             return new Busy("MCMCP chunk loading is saturated: " + QUEUE.size() + " requests are waiting.",
                 busy("saturated", null, retryAfter(caller)));
@@ -762,7 +907,7 @@ public final class ChunkLoadGovernor {
         }
         LEDGER.add(hold);
         try {
-            return takeAdded(world, hold, dimension, chunks, nowMillis, callEnded);
+            return takeAdded(world, hold, dimension, chunks, nowMillis, callEnded, cubes);
         }
         catch (RuntimeException | Error failed) {
             // Whoever was to be told the hold's id will hear an error instead, so the hold goes back now:
@@ -779,9 +924,19 @@ public final class ChunkLoadGovernor {
 
     /** Server thread: the rest of {@link #take}, once the hold is in the ledger. */
     private static Object takeAdded(WorldServer world, HoldLedger.Hold hold, int dimension, Set<Long> chunks,
-                                    long nowMillis, AtomicLong callEnded) {
+                                    long nowMillis, AtomicLong callEnded, @Nullable CubeRequest cubes) {
         Outcome outcome = new Outcome(hold.id, chunks.size(), callEnded);
         Deque<Long> pending = new ArrayDeque<>();
+        // Asked once a hold: false at once, with no reflection, where Cubic Chunks is not installed.
+        boolean cubic = WorldHeight.isCubic(world);
+        CubeRequest asked = cubic ? cubes : null;
+        outcome.cubic = cubic;
+        outcome.cubesAsked = asked != null;
+        Request request = new Request(hold, outcome, pending, nowMillis, asked);
+        if (asked != null) {
+            outcome.cubesInBox = asked.count(chunks);
+            request.cubesLeft = outcome.cubesInBox;
+        }
         ChunkProviderServer provider = world.getChunkProvider();
         for (long chunk : chunks) {
             int cx = ChunkKeys.x(chunk);
@@ -790,21 +945,23 @@ public final class ChunkLoadGovernor {
             if (FORCED.containsKey(place)) {
                 outcome.held++;
                 outcome.alreadyLoaded++;
+                request.columnReady(chunk);
             }
             else if (provider.chunkExists(cx, cz)) {
                 outcome.alreadyLoaded++;
                 takeLingering(place);
                 force(world, place);
+                request.columnReady(chunk);
             }
             else if (!provider.isChunkGeneratedAt(cx, cz)) {
                 ungenerated(outcome, chunk);
+                request.columnMissing(chunk);
             }
             else {
                 pending.add(chunk);
             }
         }
-        Request request = new Request(hold, outcome, pending, nowMillis);
-        if (pending.isEmpty()) {
+        if (request.finished()) {
             request.done.complete(outcome);
         }
         else {
@@ -1194,7 +1351,7 @@ public final class ChunkLoadGovernor {
                 }
                 perTick -= loads;
                 progressed |= loads > 0;
-                if (request.pending.isEmpty()) {
+                if (request.finished()) {
                     it.remove();
                     request.done.complete(request.outcome);
                     progressed = true;
@@ -1230,7 +1387,13 @@ public final class ChunkLoadGovernor {
                 + " unloaded.", busy("limit", "dimension", 0L)));
             return -1;
         }
-        int allowed = BUDGET.allowance(request.hold.caller, Math.min(share, request.pending.size()), now, tickLimit,
+        // A cube load costs a fraction of a load of the budget: what is still to pay for is the cubes left
+        // beyond the loads already bought (#252). Nothing in a world that is not cubic.
+        int wanted = request.pending.size();
+        if (request.cubes != null) {
+            wanted += CubeRequest.loadsFor(Math.max(0L, request.cubesLeft - request.cubeCredit));
+        }
+        int allowed = BUDGET.allowance(request.hold.caller, Math.min(share, wanted), now, tickLimit,
             McmcpConfig.getChunkLoadsPerMinute(), McmcpConfig.getChunkLoadsPerMinutePerCaller());
         int loads = 0;
         ChunkProviderServer provider = world.getChunkProvider();
@@ -1243,6 +1406,7 @@ public final class ChunkLoadGovernor {
                 request.outcome.alreadyLoaded++;
                 takeLingering(place);
                 force(world, place);
+                request.columnReady(chunk);
                 continue;
             }
             // Lingering no more: unloaded since (an autosave unloads what no player can see).
@@ -1253,11 +1417,13 @@ public final class ChunkLoadGovernor {
             loads++;
             if (loaded == null) {
                 ungenerated(request.outcome, chunk);
+                request.columnMissing(chunk);
                 continue;
             }
             request.outcome.loaded++;
             LEDGER.markLoadedByUs(request.hold.dimension, chunk);
             force(world, place);
+            request.columnReady(chunk);
         }
         // Chunks already in memory cost no load: take them now, whatever the share.
         while (!request.pending.isEmpty() && provider.chunkExists(ChunkKeys.x(request.pending.peekFirst()),
@@ -1267,9 +1433,83 @@ public final class ChunkLoadGovernor {
             HoldLedger.Place place = new HoldLedger.Place(request.hold.dimension, chunk);
             takeLingering(place);
             force(world, place);
+            request.columnReady(chunk);
+        }
+        if (request.cubes != null) {
+            loads += serveCubes(request, world, allowed - loads);
         }
         BUDGET.record(request.hold.caller, loads, now);
         return loads;
+    }
+
+    /**
+     * How many cubes already in memory one turn of a request looks at, past which it waits for its next
+     * turn: each is a map lookup, but a tall hold over columns players stand in can have thousands.
+     */
+    private static final int CUBE_CHECKS_PER_TURN = 1024;
+
+    /**
+     * Server thread: loads the cubes of a request's columns that are in memory and forced, from the save,
+     * never generating (#252). A cube already loaded costs nothing; a load costs 1/{@link
+     * CubeRequest#CUBES_PER_LOAD} of a load of the budget, bought a whole load at a time from {@code units}.
+     * A cube MCMCP loads is recorded on the hold, which carries it until its column is let go. Bounded by
+     * {@code units} and {@link #CUBE_CHECKS_PER_TURN}, so one turn never holds the tick.
+     *
+     * @return the loads of the budget it spent
+     */
+    private static int serveCubes(Request request, WorldServer world, int units) {
+        int spent = 0;
+        int checks = 0;
+        while (true) {
+            if (request.cubeAt >= request.cubeYs.length) {
+                Long next = request.cubeColumns.pollFirst();
+                if (next == null) {
+                    break;
+                }
+                request.cubeColumn = next;
+                request.cubeYs = request.cubes.cubeYs(next);
+                request.cubeAt = 0;
+                continue;
+            }
+            int cx = ChunkKeys.x(request.cubeColumn);
+            int cz = ChunkKeys.z(request.cubeColumn);
+            int cy = request.cubeYs[request.cubeAt];
+            if (CubeLoader.isLoaded(world, cx, cy, cz)) {
+                if (++checks > CUBE_CHECKS_PER_TURN) {
+                    break;
+                }
+                request.cubeAt++;
+                request.cubesLeft--;
+                request.outcome.cubesAlreadyLoaded++;
+                continue;
+            }
+            if (request.cubeCredit <= 0) {
+                if (spent >= units) {
+                    break;
+                }
+                spent++;
+                request.cubeCredit = CubeRequest.CUBES_PER_LOAD;
+            }
+            request.cubeCredit--;
+            request.cubeAt++;
+            request.cubesLeft--;
+            switch (CubeLoader.load(world, cx, cy, cz)) {
+                case LOADED:
+                    request.outcome.cubesLoaded++;
+                    LEDGER.recordCubeLoaded(request.hold.id, request.cubeColumn, cy);
+                    break;
+                case ALREADY_LOADED:
+                    request.outcome.cubesAlreadyLoaded++;
+                    break;
+                case NOT_SAVED:
+                    request.outcome.cubesNotSaved++;
+                    break;
+                default:
+                    request.outcome.cubesFailed++;
+                    break;
+            }
+        }
+        return spent;
     }
 
     private static void measure(MinecraftServer server, long now) {
@@ -1566,6 +1806,12 @@ public final class ChunkLoadGovernor {
         json.addProperty("meanTickMs", Math.round(HEALTH.lastMspt() * 10.0D) / 10.0D);
         json.addProperty("heapPercentAfterGc", Math.round(HEALTH.lastHeapPercent()));
         json.addProperty("heldChunks", LEDGER.heldChunks());
+        int cubesLoaded = LEDGER.cubesLoaded();
+        if (cubesLoaded > 0) {
+            // Only once there are any: a server that is not cubic shows what it always has.
+            json.addProperty("heldCubes", cubesLoaded);
+            json.addProperty("maxCubesPerCall", McmcpConfig.getChunkMaxCubesPerCall());
+        }
         json.addProperty("maxHeldChunks", McmcpConfig.getChunkMaxHeld());
         HoldLedger.Caps caps = caps();
         // The player cap as it applies: 0 when it is the server's own.
@@ -1609,6 +1855,11 @@ public final class ChunkLoadGovernor {
             }
             entry.addProperty("dimension", hold.dimension);
             entry.addProperty("chunks", hold.chunks.size());
+            int cubes = hold.cubesLoaded();
+            if (cubes > 0) {
+                // Cubic Chunks cubes MCMCP loaded that ride on this hold's columns (#252): no cap counts them.
+                entry.addProperty("cubes", cubes);
+            }
             entry.addProperty("temporary", hold.temporary);
             if (hold.tool != null) {
                 entry.addProperty("tool", hold.tool);

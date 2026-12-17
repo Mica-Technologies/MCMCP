@@ -20,6 +20,7 @@ com.micatechnologies.minecraft.mcmcp
 │   └── server/               The companion's server half (Forge channel, peers)
 ├── chunkload/                Load budgets, health, holds (pure) + ChunkLoadGovernor (Forge)
 ├── regions/                  Packed indices, change ring, NBT projection (pure) + ChangeTracker
+├── anvil/                    Region files, section decode, id remap, chunk digest (pure)
 │
 ├── tools/                    Common + server tools, game-state serialisation
 ├── resources/                Common + server resources
@@ -334,7 +335,30 @@ Every chunk MCMCP causes to load goes through `chunkload/ChunkLoadGovernor`, on 
 
 Writes check `isBlockLoaded` and never load. `setBlockState` on an unloaded position would load the
 chunk, or generate it. The pure parts (`LoadBudget`, `ServerHealth`, `HoldLedger`, `AdmissionLine`,
-`ReadTiles`, `ChunkKeys`) are unit-tested.
+`ReadTiles`, `ChunkKeys`, `CubeRequest`) are unit-tested.
+
+**Cubic Chunks cubes (#252).** In a cubic world a column holds no blocks; they are in 16-cubed cubes,
+which loading the column does not load. A call that names a `y` range passes a `CubeRequest` (a box's
+range for every column, `CubeRequest.blocks`; or the exact cubes its cells, boxes or a target's
+`SectionKey`s reach, gathered by a `CubeRequest.Builder` that `ServerChunkTools.cubeBuilder` hands out
+only when the call loads and Cubic Chunks is installed, so a vanilla server lists nothing), and once each column is in memory and forced
+the governor loads the saved cubes in it with `CubeLoader`. `CubeLoader` reaches
+`ICubeProviderServer.getCube(x, y, z, Requirement.LOAD)` by reflection on the API interfaces: LOAD
+reads the save and returns null for a cube not there, and never generates. Cube loads share the
+round-robin and the budget, eight to one load (`CubeRequest.CUBES_PER_LOAD`).
+- **Kept by the column.** `CubeProviderServer.tryUnloadCube` never unloads a cube of a column Forge
+  force-loads, so the governor's own force on the column keeps the cubes; no cube ticket is taken.
+  (`ICubicWorldServer.forceChunk(ticket, CubePos)` was not used: it and its unforce look the cube up
+  with a GENERATE requirement, and a ticket evicts silently past its cube depth.)
+- **Given back with the column.** The hold records each cube MCMCP loaded (`HoldLedger.Hold`). When a
+  hold ends, a cube whose column another hold still holds passes to that hold; the rest come back in
+  `Released.cubes`, the column is unforced, and Cubic Chunks' own `ChunkGc` (every
+  `chunkGCInterval`, 200 ticks) unloads whichever of them no player or ticket keeps. MCMCP never
+  unloads a cube itself: there is no call for one cube, `queueUnload` is a no-op in a cubic world,
+  and `ICubicWorldServer.unloadOldCubes` is the whole world's.
+- **Bounded per call, not by the caps.** `chunks.maxCubesPerCall` is checked in `admit` before
+  anything is held, and a tiled read shrinks its pieces to stay within it.
+- A world that is not cubic never builds a cube queue, and its replies carry no `cubes` block.
 
 ### Hold caps: one model
 
@@ -360,9 +384,11 @@ Who a caller is (`ToolContext.callerKey`), and what follows from it:
 | Companion agent | `player:<uuid>~<caller id>` | caller, player, server | any agent of that player, or the endpoint | as above, and its player's logout or lost access |
 | Background job | `job:<id>` | caller, server | the endpoint | the job's end; never its owner's logout or release-all |
 | `server_run_test` step | its test's key | as its test | as its test | as its test |
+| Cubic Chunks cube (#252) | none: rides on its column's hold | none; the column counts as one chunk, whatever it carries (bounded per call by `chunks.maxCubesPerCall`) | as its column's hold | its column's last hold |
 
 `<caller id>` separates agents on one connection: the orchestrator's stamp, or the call's `agent`
-argument. `everyKindOfCallerCountsTowardExactlyTheCapsTheCallerMatrixSays` is this table as a test.
+argument. `everyKindOfCallerCountsTowardExactlyTheCapsTheCallerMatrixSays` is this table as a test,
+the cube row included.
 The per-minute load budget (`loadsPerMinutePerCaller`) is keyed the same way.
 
 **Freed room is reserved.** A call refused by a cap that would fit once other callers' running calls
@@ -386,6 +412,52 @@ client-synced block update. Changes made while an MCMCP tool's game-thread task 
 not stored, and `ToolContext.GameTaskObserver` marks those tasks. A `BreakEvent` or `PlaceEvent` in
 the same tick credits a player. Updates written without the client-sync flag, and terrain
 generation, never reach the listener.
+
+## Region import
+
+`server_import_regions`, `server_export_regions` and `server_regen_chunks` (#260) move whole
+chunks. The pure half is `anvil/`: reading a region file (`AnvilRegionFile`, every length checked
+against the file, including Forge's 255-sector chunks), decoding a section in either layout
+(`AnvilSection`: vanilla Blocks/Add/Data, or RoughlyEnoughIDs' `Palette`), mapping ids by name
+(`IdTable`, `IdRemap`), the chunk digest (`ChunkDigest`), the selection and mask (`ChunkSelection`),
+the natural-terrain list (`NaturalBlocks`), the manifest (`RegionManifest`), upload naming and piece
+order (`UploadPieces`) and the result's counts (`ImportTally`). All of it is unit-tested as plain
+Java. The Forge half is `tools/RegionChunks` and `tools/ServerRegionImportTools`.
+
+Things that are easy to get wrong:
+
+- **One digest for both sides.** A source chunk's states are canonicalised (`BLOCK_STATE_IDS`, so a
+  meta the block folds into another state hashes as that state) before hashing; a chunk the server
+  saved is hashed as saved, since the server only ever writes canonical ids. An absent section and a
+  section of air hash the same, and an unset biome is -1 either way. Tile entities are hashed by
+  position and id only: a tile entity made from an imported tag writes its tag back with fields of
+  its own, so hashing the data would never let a re-run find a chunk unchanged.
+- **The world's chunk is read through the game's own writer** (`AnvilChunkLoader.writeChunkToNBT`,
+  by its SRG name), so a mod that patches that writer (an id extender) is honoured. A chunk not
+  loaded is read from the saver's queue first (`chunksToSave`) and only then from disk.
+- **Two ways to write.** A loaded chunk is replaced in place, in one server-thread task with its
+  backup. A chunk not loaded is built as a new `Chunk` that is never put in the loaded map and handed
+  to `AnvilChunkLoader.saveChunk`. That path is refused when a player is within view distance + 2
+  (Forge loads for players off the server thread, and a save landing under such a load is lost), when
+  Forge's dormant chunk cache is on (it would hand the old object back), when the saved chunk has
+  entities (it is loaded and replaced in place instead, so they stay), and while the save thread is
+  writing that position (`chunksBeingSaved`: a save queued then is dropped without a word).
+- **Every import is marked populated.** Left unpopulated, the game would decorate the chunk again the
+  next time its neighbours load.
+- **Light.** `generateSkylightMap` always runs (it is also what sets the height and precipitation
+  maps), then the source's light and height map are laid over it when the source says its light is
+  done.
+- **Backups never lose a chunk.** The old NBT is written, stream closed, before the swap, in the same
+  task. A backup keeps the first copy of a chunk, so a job's parts can share one. Its manifest is
+  written in `finally`, also after a cancel.
+- **Verify reads back** a loaded chunk through the writer, and an unloaded one from the saver's queue,
+  or from disk once the save thread has finished with it.
+
+Access: companion callers need the `regions` class (nobody has it by default); endpoint callers need
+`regions.enableRegionImport` and, for writes, `permissions.allowWorldEdits`. Restoring a region
+backup through `server_undo` checks the import's access too (`CompanionPolicy.admit` for
+`server_import_regions`), on top of `server_undo`'s own `write` class. A `dir` source is refused
+through the companion.
 
 ## Configuration snapshots
 

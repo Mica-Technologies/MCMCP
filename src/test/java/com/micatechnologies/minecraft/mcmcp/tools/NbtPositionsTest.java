@@ -77,6 +77,18 @@ class NbtPositionsTest {
     }
 
     @Test
+    void aPackedLongIsLeftAloneWhenTheCellItWouldMoveToHasAYItCannotHold() throws NBTException {
+        // A mod's packed long keeps 12 bits of y: moved to y 5,000 it would name a cell 4,096 below (#253).
+        QuarterTurns.Box tall = new QuarterTurns.Box(100, 60, 200, 109, 69, 209, 0, 500, 5_000, 900);
+        long packed = new BlockPos(104, 65, 206).toLong();
+        NBTTagCompound tag = nbt("{pos:" + packed + "L}");
+        NbtPositions.Report report = new NbtPositions.Report();
+        NbtPositions.move(tag, tall, report);
+        assertEquals(packed, tag.getLong("pos"), "left as it was, not wrapped onto the wrong cell");
+        assertTrue(report.moved.isEmpty());
+    }
+
+    @Test
     void aPositionKeptAsThreeIntsIsReportedOutsideTheCopyByItsKeyAndMovedInsideIt() throws NBTException {
         // A CSM fire alarm pull station's panel link (#231), as an int array and as a list of ints.
         NBTTagCompound tag = nbt("{lp:[I;269,79,-191],near:[I;103,64,204],panel:[105,66,207],far:[2000,70,5]}");

@@ -20,8 +20,10 @@ import java.util.Set;
  * of the world's queue at the end of every slice, and this ledger keeps them until the call ends, along
  * with the cells the write changed and the cells found, at the end, that would still move.
  *
- * <p>Positions are packed as {@code BlockPos.toLong} packs them. {@code B} is the block type, kept
- * generic so this class names nothing of Minecraft's.
+ * <p>Positions are kept whole, never packed into a long (#253): a packed long kept 12 bits of y, and
+ * a Cubic Chunks world's cells 4,096 apart shared one. Changed cells, the one list that grows with the
+ * write, are three ints each in one array: 12 bytes a cell, against 8 packed and 60 or more as a set of
+ * keys. {@code B} is the block type, kept generic so this class names nothing of Minecraft's.
  *
  * @param <B> the block type of a held tick
  */
@@ -29,15 +31,6 @@ public final class PhysicsLedger<B> {
 
     /** Positions listed in a result. */
     public static final int SAMPLED = 10;
-
-    private static final int X_BITS = 26;
-    private static final int Z_BITS = 26;
-    private static final int Y_BITS = 64 - X_BITS - Z_BITS;
-    private static final int Y_SHIFT = Z_BITS;
-    private static final int X_SHIFT = Y_SHIFT + Y_BITS;
-    private static final long X_MASK = (1L << X_BITS) - 1L;
-    private static final long Y_MASK = (1L << Y_BITS) - 1L;
-    private static final long Z_MASK = (1L << Z_BITS) - 1L;
 
     /** What would move. */
     public enum Kind {
@@ -64,11 +57,13 @@ public final class PhysicsLedger<B> {
     }
 
     private final int[] box;
-    private long[] changed = new long[256];
+    /** The changed cells, x, y and z in turn, as they were written. */
+    private int[] changed = new int[3 * 256];
+    /** Cells in {@link #changed}. */
     private int changedSize;
-    private final Map<Long, List<Held<B>>> held = new LinkedHashMap<>();
+    private final Map<CellKey, List<Held<B>>> held = new LinkedHashMap<>();
     private int heldCount;
-    private final Set<Long> movers = new HashSet<>();
+    private final Set<CellKey> movers = new HashSet<>();
     private int gravity;
     private int fluid;
     private final JsonArray sample = new JsonArray();
@@ -96,22 +91,6 @@ public final class PhysicsLedger<B> {
         return x >= box[0] && x <= box[3] && y >= box[1] && y <= box[4] && z >= box[2] && z <= box[5];
     }
 
-    public static long pack(int x, int y, int z) {
-        return ((long) x & X_MASK) << X_SHIFT | ((long) y & Y_MASK) << Y_SHIFT | (long) z & Z_MASK;
-    }
-
-    public static int x(long packed) {
-        return (int) (packed << (64 - X_SHIFT - X_BITS) >> (64 - X_BITS));
-    }
-
-    public static int y(long packed) {
-        return (int) (packed << (64 - Y_SHIFT - Y_BITS) >> (64 - Y_BITS));
-    }
-
-    public static int z(long packed) {
-        return (int) (packed << (64 - Z_BITS) >> (64 - Z_BITS));
-    }
-
     /**
      * The delay to schedule a held tick with again: what was left of it, never negative. A tick that
      * fell due while it was held runs on the next tick.
@@ -123,10 +102,14 @@ public final class PhysicsLedger<B> {
 
     /** The write changed this cell. */
     public void changed(int x, int y, int z) {
-        if (changedSize == changed.length) {
+        int at = 3 * changedSize;
+        if (at == changed.length) {
             changed = Arrays.copyOf(changed, changed.length * 2);
         }
-        changed[changedSize++] = pack(x, y, z);
+        changed[at] = x;
+        changed[at + 1] = y;
+        changed[at + 2] = z;
+        changedSize++;
     }
 
     /**
@@ -134,7 +117,7 @@ public final class PhysicsLedger<B> {
      * first, as the world's own queue does.
      */
     public void hold(int x, int y, int z, B block, long scheduledTime, int priority) {
-        List<Held<B>> at = held.computeIfAbsent(pack(x, y, z), k -> new ArrayList<>(1));
+        List<Held<B>> at = held.computeIfAbsent(CellKey.of(x, y, z), k -> new ArrayList<>(1));
         for (Held<B> existing : at) {
             if (existing.block.equals(block)) {
                 return;
@@ -158,24 +141,54 @@ public final class PhysicsLedger<B> {
     }
 
     /**
-     * The cells to look at once the write is done, sorted and each once: every changed cell and every
-     * held tick's cell. Each one's neighbours are looked at too; the caller does that, since a cell can
-     * only move if it or a neighbour changed.
+     * The cells to look at once the write is done, each once: every changed cell in the order it was
+     * written, then every held tick's cell. Each one's neighbours are looked at too; the caller does that,
+     * since a cell can only move if it or a neighbour changed.
+     *
+     * @return x, y and z in turn, three ints a cell
      */
-    public long[] candidates() {
-        long[] all = Arrays.copyOf(changed, changedSize + held.size());
-        int n = changedSize;
-        for (long key : held.keySet()) {
-            all[n++] = key;
+    public int[] candidates() {
+        int n = changedSize + held.size();
+        int[] all = Arrays.copyOf(changed, 3 * n);
+        int at = 3 * changedSize;
+        for (CellKey key : held.keySet()) {
+            all[at++] = key.x;
+            all[at++] = key.y;
+            all[at++] = key.z;
         }
-        Arrays.sort(all, 0, n);
+        // Each cell once, through an open-addressed table of (index + 1) into the cells kept so far,
+        // compacting in place: a power of two of at least 2n ints, 8 to 16 bytes a cell for the call, and no
+        // object per cell.
+        int capacity = 2;
+        while (capacity < 2 * n) {
+            capacity <<= 1;
+        }
+        int[] table = new int[capacity];
+        int mask = capacity - 1;
         int distinct = 0;
         for (int i = 0; i < n; i++) {
-            if (distinct == 0 || all[i] != all[distinct - 1]) {
-                all[distinct++] = all[i];
+            int x = all[3 * i];
+            int y = all[3 * i + 1];
+            int z = all[3 * i + 2];
+            int slot = CellKey.hash(x, y, z) & mask;
+            boolean seen = false;
+            while (table[slot] != 0) {
+                int j = 3 * (table[slot] - 1);
+                if (all[j] == x && all[j + 1] == y && all[j + 2] == z) {
+                    seen = true;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if (!seen) {
+                // distinct <= i, so this never overwrites a cell not yet read.
+                all[3 * distinct] = x;
+                all[3 * distinct + 1] = y;
+                all[3 * distinct + 2] = z;
+                table[slot] = ++distinct;
             }
         }
-        return Arrays.copyOf(all, distinct);
+        return Arrays.copyOf(all, 3 * distinct);
     }
 
     /**
@@ -184,7 +197,7 @@ public final class PhysicsLedger<B> {
      * @return true the first time
      */
     public boolean mover(Kind kind, int x, int y, int z, String block) {
-        if (!movers.add(pack(x, y, z))) {
+        if (!movers.add(CellKey.of(x, y, z))) {
             return false;
         }
         if (kind == Kind.GRAVITY) {
@@ -204,14 +217,9 @@ public final class PhysicsLedger<B> {
         return true;
     }
 
-    /** The cells found that would move, packed, in no order. */
-    public long[] movers() {
-        long[] all = new long[movers.size()];
-        int i = 0;
-        for (long key : movers) {
-            all[i++] = key;
-        }
-        return all;
+    /** The cells found that would move, in no order. */
+    public List<CellKey> movers() {
+        return new ArrayList<>(movers);
     }
 
     public int gravityUnsupported() {

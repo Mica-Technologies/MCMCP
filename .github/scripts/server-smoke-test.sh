@@ -506,6 +506,178 @@ case "$CMD_AFTER" in
   *) echo "    /fill left ${CMD_UNDO}, and restoring it put the blocks back" ;;
 esac
 
+# Biomes written by column (#258): a dry run, the write, a read-back, an expectation that conflicts,
+# the undo restore and a read-back. A mushroom island is never where a world spawns, so every column
+# of the box changes. The spawn chunks are always loaded.
+echo "==> server_set_biomes: dry run, write, read back, conflict, undo"
+BIOME_BOX="\"x\":${SPAWN_X},\"z\":${SPAWN_Z},\"toX\":$((SPAWN_X + 3)),\"toZ\":$((SPAWN_Z + 3))"
+BIOME_DRY="$(mcp_call 2580 server_set_biomes "{${BIOME_BOX},\"biome\":\"minecraft:mushroom_island\",\"dryRun\":true}")" \
+  || mcp_failure "server_set_biomes dry run failed: ${BIOME_DRY}"
+BIOME_SET="$(mcp_call 2581 server_set_biomes "{${BIOME_BOX},\"biome\":\"minecraft:mushroom_island\"}")" \
+  || mcp_failure "server_set_biomes failed: ${BIOME_SET}"
+BIOME_READ="$(mcp_call 2582 server_get_biomes "{${BIOME_BOX},\"step\":1,\"format\":\"grid\",\"predict\":false}")" \
+  || mcp_failure "server_get_biomes after the biome write failed: ${BIOME_READ}"
+BIOME_ABORT="$(mcp_call 2583 server_set_biomes "{${BIOME_BOX},\"biome\":\"minecraft:desert\",\"expect\":\"minecraft:plains\",\"onConflict\":\"abort\"}")" \
+  || mcp_failure "server_set_biomes with an expectation failed outright: ${BIOME_ABORT}"
+BIOME_UNDO="$(printf '%s' "$BIOME_SET" | grep -o '"undoPoint":"u[0-9]*"' | head -1 | sed 's/.*"\(u[0-9]*\)"/\1/')"
+[ -n "$BIOME_UNDO" ] || mcp_failure "server_set_biomes left no undo point: ${BIOME_SET}"
+BIOME_RESTORE="$(mcp_call 2584 server_undo "{\"op\":\"restore\",\"id\":\"${BIOME_UNDO}\"}")" \
+  || mcp_failure "restoring the biome write failed: ${BIOME_RESTORE}"
+BIOME_BACK="$(mcp_call 2585 server_get_biomes "{${BIOME_BOX},\"step\":1,\"format\":\"grid\",\"predict\":false}")" \
+  || mcp_failure "server_get_biomes after the biome restore failed: ${BIOME_BACK}"
+BIOME_EMPTY="$(mcp_call 2586 server_set_biomes "{\"x\":${SPAWN_X},\"z\":${SPAWN_Z},\"palette\":[\"minecraft:desert\"],\"cells\":[]}")" || true
+printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$BIOME_DRY" "$BIOME_SET" "$BIOME_READ" "$BIOME_ABORT" "$BIOME_RESTORE" \
+  "$BIOME_BACK" "$BIOME_EMPTY" | "$PYTHON_BIN" -c '
+import json, sys
+rows = [json.loads(line)["result"] for line in sys.stdin if line.strip()]
+dry, written, read, aborted, restore, back, empty = rows
+for row in (dry, written, read, aborted, restore, back):
+    assert not row.get("isError"), row
+dry, written, read, aborted, restore, back = (row["structuredContent"] for row in (dry, written, read, aborted, restore, back))
+assert dry["dryRun"] and dry["wouldChange"] == 16 and "undoPoint" not in dry, dry
+assert dry["changes"][0]["to"] == "minecraft:mushroom_island", dry
+assert written["changed"] == 16 and written["conflicts"] == 0 and written["undoPoint"], written
+assert written["refresh"]["chunks"] >= 1, written
+grid = read["grid"]
+assert [grid["palette"][i] for i in grid["indexes"]] == ["minecraft:mushroom_island"] * 16, grid
+assert aborted["aborted"] and aborted["conflicts"] == 16, aborted
+assert restore["restored"] == written["undoPoint"] and restore["kind"] == "biomes" and restore["changed"] == 16, restore
+grid = back["grid"]
+assert "minecraft:mushroom_island" not in [grid["palette"][i] for i in grid["indexes"] if i >= 0], grid
+assert empty.get("isError"), empty
+' || mcp_failure "server_set_biomes did not write, read back and undo as it should"
+echo "    16 columns written, read back, refused on a conflicting expectation, and put back by undo"
+
+# Whole chunks as region files (#260): export a 2x2 box of the spawn chunks, send the files back in
+# with game_put_file, build in the box, import a dry run and then the export over it, read back, undo
+# the import from its backup and read back again. Then the two refusals: a registry naming a block
+# this server lacks, and a region file whose header is garbage. The spawn chunks are always loaded,
+# so this is the in-place path; nobody is online, so nothing waits for a player.
+echo "==> region export, upload, import, verify and undo"
+MCP_PORT="$MCP_PORT" MCP_TOKEN="$TOKEN" MCP_SESSION="$SESSION_ID" "$PYTHON_BIN" -c '
+import base64, hashlib, json, os, sys, urllib.request
+
+port, token, session = os.environ["MCP_PORT"], os.environ["MCP_TOKEN"], os.environ["MCP_SESSION"]
+sx, sy, sz = (int(v) for v in sys.argv[1:4])
+cx, cz = sx >> 4, sz >> 4
+box = {"x": cx, "z": cz, "toX": cx + 1, "toZ": cz + 1}
+region = [cx >> 5, cz >> 5]
+counter = [2600]
+
+def call(name, args):
+    counter[0] += 1
+    body = json.dumps({"jsonrpc": "2.0", "id": counter[0], "method": "tools/call",
+                       "params": {"name": name, "arguments": args}}).encode("utf-8")
+    request = urllib.request.Request("http://127.0.0.1:%s/mcp" % port, data=body, headers={
+        "Authorization": "Bearer " + token, "Mcp-Session-Id": session,
+        "Content-Type": "application/json", "Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=300) as response:
+        return json.loads(response.read().decode("utf-8"))["result"]
+
+def ok(result, what):
+    assert not result.get("isError"), (what, result)
+    return result["structuredContent"]
+
+def upload(group, name, data):
+    digest = hashlib.sha256(data).hexdigest()
+    step = 512 * 1024
+    offset = 0
+    while True:
+        piece = data[offset:offset + step]
+        args = {"group": group, "name": name, "offset": offset, "total": len(data),
+                "data": base64.b64encode(piece).decode("ascii")}
+        if offset + len(piece) == len(data):
+            args["sha256"] = digest
+        sent = ok(call("game_put_file", args), "upload " + name)
+        offset += len(piece)
+        if offset >= len(data):
+            assert sent["complete"] and sent["sha256"] == digest and sent["received"] == len(data), sent
+            return
+        assert not sent["complete"], sent
+
+def block_at(x, y, z):
+    return json.dumps(ok(call("server_get_block", {"x": x, "y": y, "z": z}), "read back"))
+
+# 1. Export.
+exported = ok(call("server_export_regions", {"chunks": box, "name": "smoke-export"}), "export")
+assert exported["chunks"]["exported"] == 4, exported
+names = {}
+for described in exported["files"]:
+    assert described["path"] and described["bytes"] > 0 and len(described["sha256"]) == 64, described
+    names[os.path.basename(described["path"])] = described
+assert "registry.json" in names and "manifest.json" in names, names
+assert any(name.endswith(".mca") for name in names), names
+
+# 2. Upload every file to an inbox group.
+call("game_put_file", {"group": "smoke-regions", "delete": True})
+for name, described in names.items():
+    with open(described["path"], "rb") as handle:
+        data = handle.read()
+    assert hashlib.sha256(data).hexdigest() == described["sha256"], name
+    upload("smoke-regions", name, data)
+
+# 3. Build in the box: a gold pillar the export does not have.
+gx, gy, gz = cx * 16 + 3, sy + 50, cz * 16 + 3
+ok(call("server_set_blocks", {"mode": "fill", "block": "minecraft:gold_block", "x": gx, "y": gy, "z": gz,
+                              "toX": gx, "toY": gy + 2, "toZ": gz}), "build")
+assert "gold_block" in block_at(gx, gy + 1, gz)
+
+source = {"inbox": "smoke-regions"}
+# keep refuse (the default) finds the gold and refuses; keep off is what replaces built chunks.
+kept = ok(call("server_import_regions", {"source": source, "region": region, "chunks": box}), "keep check")
+assert kept["chunks"]["keptNonNatural"] >= 1 and kept.get("refusals"), kept
+
+# 4. Dry run.
+dry = ok(call("server_import_regions", {"source": source, "region": region, "chunks": box, "keep": "off"}), "dry run")
+assert dry["mode"] == "dryRun" and dry["chunks"]["changed"] >= 1, dry
+assert "blocksByMod" in dry and "remap" in dry and "lost" in dry["tileEntities"], dry
+
+# 5. Apply.
+applied = ok(call("server_import_regions", {"source": source, "region": region, "chunks": box, "keep": "off",
+                                            "mode": "apply"}), "apply")
+assert applied["chunks"]["replaced"] >= 1 and applied["chunks"]["pending"] == 0, applied
+assert applied["verify"]["mismatched"] == 0 and applied["verify"]["checked"] >= 1, applied
+backup = applied["backup"]["id"]
+assert backup.startswith("r") and applied["backup"]["chunks"] >= 1, applied
+
+# 6. Read back: the gold is gone, as the export had it.
+assert "gold_block" not in block_at(gx, gy + 1, gz), "the import left the gold"
+again = ok(call("server_import_regions", {"source": source, "region": region, "chunks": box, "keep": "off"}), "again")
+# Called again, what it wrote reads as unchanged.
+assert again["chunks"]["unchanged"] >= 1, again
+
+# 7. Undo the import from its backup: the gold comes back.
+listed = ok(call("server_undo", {"op": "list"}), "undo list")
+assert any(point["id"] == backup and point.get("kind") == "regions" for point in listed["points"]), listed
+restored = ok(call("server_undo", {"op": "restore", "id": backup}), "restore")
+assert restored["complete"] and restored["chunks"]["replaced"] >= 1, restored
+assert "gold_block" in block_at(gx, gy + 1, gz), "restoring the backup did not bring the gold back"
+
+# 8. A registry naming a block this server lacks refuses before anything is written.
+with open(names["registry.json"]["path"], "rb") as handle:
+    table = json.loads(handle.read().decode("utf-8"))
+stone = table["blocks"].pop("minecraft:stone")
+table["blocks"]["nomod:nothing"] = stone
+upload("smoke-regions", "bad-registry.json", json.dumps(table).encode("utf-8"))
+refused = call("server_import_regions", {"source": source, "region": region, "chunks": box, "keep": "off",
+                                         "registry": {"file": "bad-registry.json"}})
+assert refused.get("isError") and "nomod:nothing" in json.dumps(refused), refused
+
+# 9. A region file with a garbage header is a tool error, not a crash.
+mca = [name for name in names if name == "r.%d.%d.mca" % tuple(region)][0]
+with open(names[mca]["path"], "rb") as handle:
+    data = bytearray(handle.read())
+data[0:4096] = b"\xff" * 4096
+call("game_put_file", {"group": "smoke-bad", "delete": True})
+upload("smoke-bad", mca, bytes(data))
+with open(names["registry.json"]["path"], "rb") as handle:
+    upload("smoke-bad", "registry.json", handle.read())
+broken = call("server_import_regions", {"source": {"inbox": "smoke-bad"}, "region": region, "chunks": box})
+assert broken.get("isError") and "header" in json.dumps(broken), broken
+print("    exported 4 chunks, uploaded %d files, imported %d chunk(s) verified, undid backup %s"
+      % (len(names), applied["chunks"]["replaced"], backup))
+' "$SPAWN_X" "$SPAWN_Y" "$SPAWN_Z" || mcp_failure "region export, upload, import or undo did not work as it should"
+
 # ---------------------------------------------------------------------------
 # Chunk loading
 #
@@ -1711,7 +1883,7 @@ case "$HIGH_READ" in
 esac
 VANILLA_INFO="$(mcp_call 7305 server_world_info '{}')" || mcp_failure "server_world_info failed: ${VANILLA_INFO}"
 case "$VANILLA_INFO" in
-  *'"cubic"'* | *'"writableY"'*) mcp_failure "a vanilla world reported a height of its own: ${VANILLA_INFO}" ;;
+  *'"cubic"'* | *'"y":"'*) mcp_failure "a vanilla world reported a height of its own: ${VANILLA_INFO}" ;;
   *) echo "    writes at y 256 and -1 and a read above 255 are refused as before, and world info adds nothing" ;;
 esac
 

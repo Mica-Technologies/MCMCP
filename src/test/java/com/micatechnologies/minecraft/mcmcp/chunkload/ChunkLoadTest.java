@@ -507,6 +507,16 @@ class ChunkLoadTest {
             ledger.add(ledger.create("player:u1~agent:other", 0, range(0, 60), false, 0L, 1L, 1L));
             assertEquals(playerScoped ? 40 : 50, ledger.room(caller, caps),
                 caller + (playerScoped ? ": a sibling's 60 come off the player's 100" : ": nobody else's holds count"));
+            // The matrix's cube row (#252): a Cubic Chunks cube rides on its column's hold, which the caps
+            // count as one chunk whatever it carries.
+            HoldLedger.Hold own = ledger.create(caller, 0, range(5000, 10), false, 0L, 1L, 1L);
+            ledger.add(own);
+            int withColumns = ledger.room(caller, caps);
+            for (int cubeY = -32; cubeY < 32; cubeY++) {
+                ledger.recordCubeLoaded(own.id, 5000L, cubeY);
+            }
+            assertEquals(withColumns, ledger.room(caller, caps), caller + ": cubes count toward no cap");
+            assertEquals(playerScoped ? 30 : 40, withColumns, caller + ": its 10 columns count, as chunks");
         }
         assertTrue(HoldLedger.mayManage(false, "endpoint/session:s1", "player:u1~agent:c1"), "the endpoint is the op");
         assertTrue(HoldLedger.mayManage(true, "player:u1~agent:a", "player:u1~agent:b"), "a player's own agents");

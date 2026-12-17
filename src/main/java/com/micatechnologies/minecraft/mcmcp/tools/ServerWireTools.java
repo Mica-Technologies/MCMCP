@@ -179,6 +179,9 @@ public final class ServerWireTools {
         }
         // A connector's mounted block is one step away, so the chunk beside an end on a chunk edge too.
         final Set<Long> chunks = new LinkedHashSet<>();
+        // In a cubic world, the cubes of each end and the cells a step from it, above and below too (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder endCubes =
+            ServerChunkTools.cubeBuilder(load);
         if (load) {
             for (int[] node : nodes.values()) {
                 chunks.add(ChunkKeys.ofBlock(node[0], node[2]));
@@ -186,10 +189,14 @@ public final class ServerWireTools {
                 chunks.add(ChunkKeys.ofBlock(node[0] - 1, node[2]));
                 chunks.add(ChunkKeys.ofBlock(node[0], node[2] + 1));
                 chunks.add(ChunkKeys.ofBlock(node[0], node[2] - 1));
+                if (endCubes != null) {
+                    endCubes.box(node[0] - 1, node[1] - 1, node[2] - 1, node[0] + 1, node[1] + 1, node[2] + 1);
+                }
             }
         }
 
-        return ServerChunkTools.withChunks(context, dimension, chunks, load, outcome -> {
+        return ServerChunkTools.withChunks(context, dimension, chunks, load, false, ServerChunkTools.built(endCubes),
+            outcome -> {
             // The ends in game-thread slices of about SLICE_NANOS (#220): each is two tile entities and
             // an energy capability asked of a mod, and 30,000 of them in one task held the server thread
             // for all of it. Filled in the nodes' order by one task at a time, and read by the last.

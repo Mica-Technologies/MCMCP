@@ -49,7 +49,7 @@ public final class ChangeTracker {
     private static final ThreadLocal<Principal> WRITER = new ThreadLocal<>();
 
     /** Positions a player placed or broke this tick, so the update that follows can be credited. */
-    private static final Map<Long, String> PLAYER_EDITS = new HashMap<>();
+    private static final Map<Map.Entry<Integer, CellKey>, String> PLAYER_EDITS = new HashMap<>();
 
     private static final AtomicLong MCMCP_WRITES = new AtomicLong();
 
@@ -94,8 +94,10 @@ public final class ChangeTracker {
         return MCMCP_WRITES.get();
     }
 
-    private static long key(int dimension, BlockPos pos) {
-        return pos.toLong() * 31L + dimension;
+    /** The dimension and the whole position (#253): a packed long kept 12 bits of y, and mixed in the dimension. */
+    private static Map.Entry<Integer, CellKey> key(int dimension, BlockPos pos) {
+        return new java.util.AbstractMap.SimpleImmutableEntry<>(dimension,
+            CellKey.of(pos.getX(), pos.getY(), pos.getZ()));
     }
 
     /** Hears every client-synced block update in one server world. */

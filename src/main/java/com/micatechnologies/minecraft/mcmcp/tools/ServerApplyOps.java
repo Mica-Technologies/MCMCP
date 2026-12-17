@@ -13,7 +13,9 @@ import com.micatechnologies.minecraft.mcmcp.mcp.McpRegistry;
 import com.micatechnologies.minecraft.mcmcp.mcp.McpTool;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolContext;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolResult;
+import com.micatechnologies.minecraft.mcmcp.regions.CellKey;
 import com.micatechnologies.minecraft.mcmcp.regions.CellOverlay;
+import com.micatechnologies.minecraft.mcmcp.regions.SectionKey;
 import com.micatechnologies.minecraft.mcmcp.regions.ChangeRing;
 import com.micatechnologies.minecraft.mcmcp.regions.ChangeTracker;
 import com.micatechnologies.minecraft.mcmcp.regions.CommandOps;
@@ -139,18 +141,18 @@ public final class ServerApplyOps {
          * data they had before. The merge after the blocks records only the other cells: a second
          * entry for one cell would restore the old block and then put the new one back over it.
          */
-        final Set<Long> blockWrittenWithTag = new HashSet<>();
+        final Set<CellKey> blockWrittenWithTag = new HashSet<>();
         /**
          * Cells a caller will write data to after the blocks without handing it to {@code write} as ops'
          * {nbt} ({@code server_copy_structure}, whose data is set, not merged): their block writes are
          * noted in {@link #blockWrittenWithTag} too (#247). Null for none.
          */
         @Nullable
-        Set<Long> dataCells;
+        Set<CellKey> dataCells;
 
         /** Notes that this call wrote the block at {@code pos}, for the data step after the blocks. */
         void wroteBlock(BlockPos pos, @Nullable NBTTagCompound tag) {
-            long key = pos.toLong();
+            CellKey key = CellKey.of(pos.getX(), pos.getY(), pos.getZ());
             if (tag != null || dataCells != null && dataCells.contains(key)) {
                 blockWrittenWithTag.add(key);
             }
@@ -180,7 +182,7 @@ public final class ServerApplyOps {
             return ToolResult.error("'ops' takes 1 to " + MAX_OPS + " command lines; it had " + lines.size() + ".");
         }
         final int dimension = context.getInt("dimension", 0);
-        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension).writable();
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension);
         final boolean dryRun = context.getBoolean("dryRun", false);
         final String saveTarget = com.micatechnologies.minecraft.mcmcp.regions.TargetStore.normalise(
             context.getString("saveTarget", null));
@@ -220,6 +222,10 @@ public final class ServerApplyOps {
         int maxY = Integer.MIN_VALUE;
         int maxZ = Integer.MIN_VALUE;
         Set<Long> chunks = new LinkedHashSet<>();
+        // In a cubic world, load: true loads the cubes each op's box reaches, and the one above it for a
+        // two-part block's top (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder opCubes =
+            ServerChunkTools.cubeBuilder(context);
         for (int i = 0; i < parsed.ops.size(); i++) {
             CommandOps.Op op = parsed.ops.get(i);
             int line = parsed.lineOf.get(i);
@@ -273,6 +279,9 @@ public final class ServerApplyOps {
             maxY = Math.max(maxY, op.y2);
             maxZ = Math.max(maxZ, op.z2);
             chunks.addAll(ChunkKeys.box(op.x1, op.z1, op.x2, op.z2));
+            if (opCubes != null) {
+                opCubes.box(op.x1, op.y1, op.z1, op.x2, op.y2 + 1, op.z2);
+            }
         }
         final int refusedLineCount = refusedLines;
         final long refusedBeforeWrite = refusedLineCells;
@@ -303,10 +312,11 @@ public final class ServerApplyOps {
         final Set<Long> touchedChunks = chunks;
         final long charged = reach;
 
-        return ServerBulkTools.withChargedChunks(context, dimension, touchedChunks, dryRun ? 0L : charged, outcome -> {
+        return ServerBulkTools.withChargedChunks(context, dimension, touchedChunks, ServerChunkTools.built(opCubes),
+            dryRun ? 0L : charged, outcome -> {
             final CellOverlay overlay = new CellOverlay();
             final StatePalette palette = new StatePalette();
-            final Map<Long, NBTTagCompound> tags = new LinkedHashMap<>();
+            final Map<CellKey, NBTTagCompound> tags = new LinkedHashMap<>();
             final long[] unloadedReads = {0L};
             replay(context, dimension, ready, overlay, palette, tags, unloadedReads);
             // The design, saved before anything is written: what the ops make, whatever the world held.
@@ -327,7 +337,7 @@ public final class ServerApplyOps {
             final String targetError = saveError;
 
             // Cells someone else changed since the caller's token are theirs, not this call's.
-            final Set<Long> protectedCells = new HashSet<>();
+            final Set<CellKey> protectedCells = new HashSet<>();
             if (since != null) {
                 ChangeRing ring = ChangeTracker.ring();
                 if (ring == null) {
@@ -340,7 +350,7 @@ public final class ServerApplyOps {
                         + "changes since then cannot be ruled out. Read the area again and take a new token.");
                 }
                 for (ChangeRing.Change change : changed.changes) {
-                    protectedCells.add(new BlockPos(change.x, change.y, change.z).toLong());
+                    protectedCells.add(CellKey.of(change.x, change.y, change.z));
                 }
             }
 
@@ -437,6 +447,7 @@ public final class ServerApplyOps {
             // A follow-up: the write has happened, and dropping this would fail the call before its undo
             // point is saved (#133).
             json.add("chunks", ServerChunkTools.describeChunks(context, dimension, touchedChunks, outcome, true));
+            ServerChunkTools.noteUngenerated(json);
             undoSaved = true;
             if (recorder != null) {
                 ServerUndoTools.finish(context, recorder, "server_apply_ops", dimension, area, beforeImage, json, null);
@@ -467,7 +478,7 @@ public final class ServerApplyOps {
      * with a filter and keep read the block underneath, which is the overlay's if an earlier op set it.
      */
     private static void replay(ToolContext context, int dimension, List<Ready> ready, CellOverlay overlay,
-                               StatePalette palette, Map<Long, NBTTagCompound> tags, long[] unloadedReads) {
+                               StatePalette palette, Map<CellKey, NBTTagCompound> tags, long[] unloadedReads) {
         final int[] cursor = {0, 0};  // op, cell within it
         while (cursor[0] < ready.size()) {
             context.onGameThread(() -> {
@@ -492,10 +503,10 @@ public final class ServerApplyOps {
 
     /** Game thread. @return the next cell to do, or -1 when the op is done. */
     private static int replayOp(WorldServer world, Ready ready, CellOverlay overlay, StatePalette palette,
-                                Map<Long, NBTTagCompound> tags, int from, long started, long[] unloadedReads) {
+                                Map<CellKey, NBTTagCompound> tags, int from, long started, long[] unloadedReads) {
         CommandOps.Op op = ready.op;
         if (op.kind == CommandOps.Kind.BLOCKDATA) {
-            long key = new BlockPos(op.x1, op.y1, op.z1).toLong();
+            CellKey key = CellKey.of(op.x1, op.y1, op.z1);
             NBTTagCompound pending = tags.get(key);
             if (pending == null) {
                 tags.put(key, ready.nbt.copy());
@@ -540,7 +551,7 @@ public final class ServerApplyOps {
                 }
             }
             overlay.set(x, y, z, value);
-            long key = new BlockPos(x, y, z).toLong();
+            CellKey key = CellKey.of(x, y, z);
             // A block written over drops any tag an earlier op left for that cell, as a real /setblock does.
             if (ready.nbt != null && value == stateId) {
                 tags.put(key, ready.nbt.copy());
@@ -596,7 +607,7 @@ public final class ServerApplyOps {
      * pair writer, for the reply's {@code pairs}.
      */
     static TwoPartBlocks.Writer write(ToolContext context, int dimension, CellOverlay overlay,
-                                              StatePalette palette, Set<Long> protectedCells, int flags,
+                                              StatePalette palette, Set<CellKey> protectedCells, int flags,
                                               boolean dryRun, Tally tally, @Nullable UndoPoints.Recorder recorder,
                                               @Nullable PhysicsHold hold) {
         return write(context, dimension, overlay, palette, protectedCells, flags, dryRun, tally, recorder, hold, null);
@@ -608,19 +619,19 @@ public final class ServerApplyOps {
      * merged afterwards, and a dry run has to say so as well (#238).
      */
     static TwoPartBlocks.Writer write(ToolContext context, int dimension, CellOverlay overlay,
-                                      StatePalette palette, Set<Long> protectedCells, int flags,
+                                      StatePalette palette, Set<CellKey> protectedCells, int flags,
                                       boolean dryRun, Tally tally, @Nullable UndoPoints.Recorder recorder,
-                                      @Nullable PhysicsHold hold, @Nullable Map<Long, NBTTagCompound> tags) {
-        final List<Long> sections = overlay.sectionsBottomUp();
-        final Map<Long, IBlockState> twoPart = new HashMap<>();
+                                      @Nullable PhysicsHold hold, @Nullable Map<CellKey, NBTTagCompound> tags) {
+        final List<SectionKey> sections = overlay.sectionsBottomUp();
+        final Map<CellKey, IBlockState> twoPart = new HashMap<>();
         final TwoPartBlocks.Writer pairs = new TwoPartBlocks.Writer(twoPart, flags);
         pairs.pairing = context.getBoolean("pairTwoPart", true);
-        for (long key : sections) {
+        for (SectionKey key : sections) {
             overlay.visit(key, (x, y, z, value) -> {
                 IBlockState state = palette.state(value);
                 TwoPartRule.Verdict verdict = TwoPartBlocks.verdict(state);
                 if (verdict == TwoPartRule.Verdict.PAIR) {
-                    twoPart.put(new BlockPos(x, y, z).toLong(), state);
+                    twoPart.put(CellKey.of(x, y, z), state);
                 }
                 else if (verdict == TwoPartRule.Verdict.SUSPECTED) {
                     pairs.suspect(state);
@@ -640,7 +651,7 @@ public final class ServerApplyOps {
                             IBlockState target = palette.state(value);
                             try {
                                 writeCell(world, pos, target, protectedCells, flags, dryRun, pairs, undo, tally,
-                                    recorder, hold, tags == null ? null : tags.get(pos.toLong()));
+                                    recorder, hold, tags == null ? null : tags.get(CellKey.of(x, y, z)));
                             }
                             catch (RuntimeException e) {
                                 tally.refuse(pos, BlockWriteFaults.reason(e, pos,
@@ -664,7 +675,7 @@ public final class ServerApplyOps {
     }
 
     /** Game thread: one cell's diff, and its write unless this is a dry run. */
-    private static void writeCell(WorldServer world, BlockPos pos, IBlockState target, Set<Long> protectedCells,
+    private static void writeCell(WorldServer world, BlockPos pos, IBlockState target, Set<CellKey> protectedCells,
                                   int flags, boolean dryRun, TwoPartBlocks.Writer pairs,
                                   @Nullable TwoPartBlocks.Recorder undo, Tally tally,
                                   @Nullable UndoPoints.Recorder recorder, @Nullable PhysicsHold hold,
@@ -673,7 +684,7 @@ public final class ServerApplyOps {
             tally.unloaded++;
             return;
         }
-        if (protectedCells.contains(pos.toLong())) {
+        if (!protectedCells.isEmpty() && protectedCells.contains(CellKey.of(pos.getX(), pos.getY(), pos.getZ()))) {
             tally.conflicts++;
             if (tally.conflictAt.size() < LISTED) {
                 tally.conflictAt.add(GameJson.blockPos(pos));
@@ -780,23 +791,24 @@ public final class ServerApplyOps {
      * fix, used to leave no point at all. The capture is taken in the same task as the merge, so the two
      * cannot be separated by a dropped task; saving the point is {@code finish}'s follow-up.
      */
-    private static void mergeTags(ToolContext context, int dimension, Map<Long, NBTTagCompound> tags,
-                                  Set<Long> protectedCells, Tally tally, @Nullable UndoPoints.Recorder recorder) {
+    private static void mergeTags(ToolContext context, int dimension, Map<CellKey, NBTTagCompound> tags,
+                                  Set<CellKey> protectedCells, Tally tally, @Nullable UndoPoints.Recorder recorder) {
         if (tags.isEmpty()) {
             return;
         }
-        final List<Map.Entry<Long, NBTTagCompound>> entries = new ArrayList<>(tags.entrySet());
+        final List<Map.Entry<CellKey, NBTTagCompound>> entries = new ArrayList<>(tags.entrySet());
         final int[] cursor = {0};
         while (cursor[0] < entries.size()) {
             context.onGameThread(() -> {
                 WorldServer world = ServerWorldTools.requireWorld(dimension);
                 long started = System.nanoTime();
                 while (cursor[0] < entries.size() && System.nanoTime() - started < SLICE_NANOS) {
-                    Map.Entry<Long, NBTTagCompound> entry = entries.get(cursor[0]++);
+                    Map.Entry<CellKey, NBTTagCompound> entry = entries.get(cursor[0]++);
                     if (protectedCells.contains(entry.getKey())) {
                         continue;
                     }
-                    BlockPos pos = BlockPos.fromLong(entry.getKey());
+                    CellKey cell = entry.getKey();
+                    BlockPos pos = new BlockPos(cell.x, cell.y, cell.z);
                     if (!world.isBlockLoaded(pos)) {
                         continue;
                     }

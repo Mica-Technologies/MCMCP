@@ -198,7 +198,9 @@ public final class ServerBuildTools {
                 }
                 final Set<Long> chunkSet = ChunkKeys.box(minX, minZ, maxX, maxZ);
 
-                return ServerChunkTools.withChunks(context, dimension, chunkSet, outcome -> {
+                // In a cubic world, load: true loads the saved cubes of the box's own y (#252).
+                return ServerChunkTools.withChunks(context, dimension, chunkSet, context.getBoolean("load", false),
+                    false, com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.blocks(minY, maxY), outcome -> {
                 JsonObject result = context.onGameThread(new Callable<JsonObject>() {
                     @Override
                     public JsonObject call() {
@@ -549,7 +551,7 @@ public final class ServerBuildTools {
                 }
 
                 final int dimension = context.getInt("dimension", 0);
-                final com.micatechnologies.minecraft.mcmcp.regions.YRange listHeight = WorldHeight.server(dimension).writable();
+                final com.micatechnologies.minecraft.mcmcp.regions.YRange listHeight = WorldHeight.server(dimension);
                 final String replaceOnlyId = context.getString("replaceOnly", null);
                 final int flags = context.getBoolean("neighbourUpdates", true) ? 3 : 2 | 16;
                 final boolean keepDrops = "keep".equals(context.getString("drops", "discard"));
@@ -626,16 +628,32 @@ public final class ServerBuildTools {
                     }
 
                     final Set<Long> listChunks = new java.util.LinkedHashSet<>();
+                    // In a cubic world, load: true loads the saved cubes the placements are in (#252). Not
+                    // even listed where Cubic Chunks is not installed.
+                    final boolean listLoad = context.getBoolean("load", false);
+                    final List<int[]> listCells = listLoad && WorldHeight.cubicChunksInstalled()
+                        ? new ArrayList<int[]>() : null;
                     for (Placement placement : placements) {
                         listChunks.add(ChunkKeys.ofBlock(placement.pos.getX(), placement.pos.getZ()));
+                        if (listCells != null) {
+                            int px = placement.pos.getX();
+                            int py = placement.pos.getY();
+                            int pz = placement.pos.getZ();
+                            listCells.add(new int[] {px, py, pz});
+                            // A two-part block's top half may be in the cube above.
+                            listCells.add(new int[] {px, py + 1, pz});
+                        }
                     }
-                    return ServerChunkTools.withChunks(context, dimension, listChunks, outcome -> {
+                    return ServerChunkTools.withChunks(context, dimension, listChunks, listLoad, false,
+                        listCells == null ? null : com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.cells(listCells),
+                        outcome -> {
                     final UndoPoints.Recorder recorder = ServerUndoTools.start(context, false);
                     final int[] area = recorder == null ? null : listArea(placements);
                     final BufferedImage beforeImage = ServerUndoTools.drawImage(context, dimension, area);
                     final Tally tally = new Tally();
                     tally.drops = new WriteDrops.Tally(keepDrops);
-                    final java.util.Map<Long, IBlockState> twoPart = new java.util.HashMap<>();
+                    final java.util.Map<com.micatechnologies.minecraft.mcmcp.regions.CellKey, IBlockState> twoPart =
+                        new java.util.HashMap<>();
                     final TwoPartBlocks.Writer pairs = new TwoPartBlocks.Writer(twoPart, flags);
                     pairs.pairing = context.getBoolean("pairTwoPart", true);
                     for (Placement placement : placements) {
@@ -645,7 +663,7 @@ public final class ServerBuildTools {
                         }
                         TwoPartRule.Verdict verdict = TwoPartBlocks.verdict(state);
                         if (verdict == TwoPartRule.Verdict.PAIR) {
-                            twoPart.put(placement.pos.toLong(), state);
+                            twoPart.put(TwoPartBlocks.cellKey(placement.pos), state);
                         }
                         else if (verdict == TwoPartRule.Verdict.SUSPECTED) {
                             pairs.suspect(state);
@@ -677,7 +695,7 @@ public final class ServerBuildTools {
                                     continue;
                                 }
                                 try {
-                                    if (state != null && twoPart.containsKey(placement.pos.toLong())
+                                    if (state != null && twoPart.containsKey(TwoPartBlocks.cellKey(placement.pos))
                                         && placePair(world, placement, state, replaceOnly, pairs, undo, tally,
                                             recorder)) {
                                         continue;
@@ -707,6 +725,7 @@ public final class ServerBuildTools {
                         deferred.report(json);
                     }
                     json.add("chunks", chunksBlock(context, dimension, listChunks, outcome));
+                    ServerChunkTools.noteUngenerated(json);
                     undoSaved = true;
                     if (recorder != null) {
                         ServerUndoTools.finish(context, recorder, "server_set_blocks", dimension, area,
@@ -755,7 +774,7 @@ public final class ServerBuildTools {
                 if (outside != null) {
                     return ToolResult.error(outside);
                 }
-                final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0)).writable();
+                final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0));
                 final int minX = Math.min(x1, context.getInt("toX", x1));
                 final int minY = Math.max(height.min, Math.min(y1, context.getInt("toY", y1)));
                 final int minZ = Math.min(z1, context.getInt("toZ", z1));
@@ -778,7 +797,9 @@ public final class ServerBuildTools {
 
                 final IBlockState state = fillBlock.getStateFromMeta(metadata);
                 final Set<Long> fillChunks = ChunkKeys.box(minX, minZ, maxX, maxZ);
-                return ServerChunkTools.withChunks(context, dimension, fillChunks, outcome -> {
+                // In a cubic world, load: true loads the saved cubes of the region's own y (#252).
+                return ServerChunkTools.withChunks(context, dimension, fillChunks, context.getBoolean("load", false),
+                    false, com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.blocks(minY, maxY), outcome -> {
                 final UndoPoints.Recorder recorder = ServerUndoTools.start(context, false);
                 final int[] area = recorder == null ? null : UndoPoints.imageArea(minX, minZ, maxX, maxZ);
                 final BufferedImage beforeImage = ServerUndoTools.drawImage(context, dimension, area);
@@ -814,6 +835,7 @@ public final class ServerBuildTools {
                 json.add("from", GameJson.blockPos(new BlockPos(minX, minY, minZ)));
                 json.add("to", GameJson.blockPos(new BlockPos(maxX, maxY, maxZ)));
                 json.add("chunks", chunksBlock(context, dimension, fillChunks, outcome));
+                ServerChunkTools.noteUngenerated(json);
                 undoSaved = true;
                 if (recorder != null) {
                     ServerUndoTools.finish(context, recorder, "server_set_blocks", dimension, area,

@@ -98,13 +98,170 @@ class BuildTargetTest {
     }
 
     @Test
-    void aTargetWithNoTileEntityDataIsWrittenInTheFormatOlderBuildsRead() throws IOException {
+    void aTargetIsWrittenInTheWideFormatWhetherOrNotItHasTileEntityData() throws IOException {
+        // Version 3 (#253) keeps every position as three ints; versions 1 and 2 are read, not written.
         BuildTarget target = new BuildTarget(0);
         target.put(0, 64, 0, "minecraft:stone");
-        assertEquals(1, versionOf(target.toBytes()), "an MCMCP from before #238 must still read it");
+        assertEquals(3, versionOf(target.toBytes()));
         BuildTarget back = BuildTarget.fromBytes(target.toBytes());
         assertFalse(back.hasNbt());
         assertNull(back.nbt(0, 64, 0));
+        assertEquals("minecraft:stone", back.get(0, 64, 0));
+    }
+
+    @Test
+    void aTargetRoundTripsAtAnyYAndAtTheFarthestXAndZ() throws IOException {
+        BuildTarget target = new BuildTarget(0);
+        target.put(29_999_984, 5_000, -29_999_984, "minecraft:stone");
+        target.put(-29_999_984, -70_000, 29_999_984, "chiselsandbits:chiseled_rock", true, VOXELS_A);
+        target.put(3, 1_000_000_000, 3, "chiselsandbits:chiseled_rock", false, VOXELS_B);
+        target.put(3, -1_000_000_000, 3, "minecraft:glass");
+
+        BuildTarget back = BuildTarget.fromBytes(target.toBytes());
+
+        assertEquals(4, back.cells());
+        assertEquals("minecraft:stone", back.get(29_999_984, 5_000, -29_999_984));
+        assertEquals("chiselsandbits:chiseled_rock", back.get(-29_999_984, -70_000, 29_999_984));
+        assertTrue(back.isProtected(-29_999_984, -70_000, 29_999_984));
+        assertArrayEquals(VOXELS_A, back.nbt(-29_999_984, -70_000, 29_999_984));
+        assertArrayEquals(VOXELS_B, back.nbt(3, 1_000_000_000, 3));
+        assertEquals("minecraft:glass", back.get(3, -1_000_000_000, 3));
+        assertArrayEquals(new int[] {-29_999_984, -1_000_000_000, -29_999_984, 29_999_984, 1_000_000_000, 29_999_984},
+            back.bounds());
+    }
+
+    @Test
+    void twoCellsFourThousandNinetySixApartInYKeepTheirOwnStateAndData() throws IOException {
+        // One packed long per cell kept 12 bits of y, so these were one cell and one tag (#253).
+        BuildTarget target = new BuildTarget(0);
+        target.put(7, 100, 7, "chiselsandbits:chiseled_rock", false, VOXELS_A);
+        target.put(7, 100 + 4096, 7, "chiselsandbits:chiseled_rock", false, VOXELS_B);
+        target.put(7, 100 - 4096, 7, "minecraft:stone");
+
+        for (BuildTarget t : new BuildTarget[] {target, BuildTarget.fromBytes(target.toBytes())}) {
+            assertEquals(3, t.cells());
+            assertEquals(2, t.nbtCells());
+            assertArrayEquals(VOXELS_A, t.nbt(7, 100, 7));
+            assertArrayEquals(VOXELS_B, t.nbt(7, 100 + 4096, 7));
+            assertNull(t.nbt(7, 100 - 4096, 7));
+            assertEquals("minecraft:stone", t.get(7, 100 - 4096, 7));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Targets saved by an MCMCP from before #253, in the packed layout
+    // ------------------------------------------------------------------
+
+    /** A position packed as versions 1 and 2 stored it: x and z 26 bits each, y 12, as BlockPos.toLong. */
+    private static long legacyPack(int x, int y, int z) {
+        return ((long) x & 0x3FFFFFFL) << 38 | ((long) y & 0xFFFL) << 26 | ((long) z & 0x3FFFFFFL);
+    }
+
+    private static void varInt(java.io.DataOutputStream out, int value) throws IOException {
+        while ((value & ~0x7F) != 0) {
+            out.writeByte((value & 0x7F) | 0x80);
+            value >>>= 7;
+        }
+        out.writeByte(value);
+    }
+
+    /**
+     * The bytes an MCMCP from before #253 wrote: version 1 without tile-entity data, 2 with. Each cell is
+     * {x, y, z, palette index + 1 (with 1 << 30 for protected)}; each nbt cell {x, y, z, nbt index}.
+     */
+    private static byte[] legacyBytes(int version, int dimension, String[] palette, int[][] cells, byte[][] nbt,
+                                      int[][] nbtCells) throws IOException {
+        java.util.Map<Long, int[]> sections = new java.util.TreeMap<>();
+        for (int[] cell : cells) {
+            long key = legacyPack(cell[0] >> 4, cell[1] >> 4, cell[2] >> 4);
+            int[] values = sections.computeIfAbsent(key, k -> new int[4096]);
+            values[((cell[1] & 15) << 8) | ((cell[2] & 15) << 4) | (cell[0] & 15)] = cell[3];
+        }
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.util.zip.GZIPOutputStream gzip = new java.util.zip.GZIPOutputStream(bytes);
+        java.io.DataOutputStream data = new java.io.DataOutputStream(gzip);
+        data.writeInt(0x4D435447);
+        data.writeInt(version);
+        data.writeInt(dimension);
+        data.writeInt(palette.length);
+        for (String state : palette) {
+            data.writeUTF(state);
+        }
+        data.writeInt(sections.size());
+        for (java.util.Map.Entry<Long, int[]> section : sections.entrySet()) {
+            data.writeLong(section.getKey());
+            int[] values = section.getValue();
+            int i = 0;
+            while (i < values.length) {
+                int run = 1;
+                while (i + run < values.length && values[i + run] == values[i]) {
+                    run++;
+                }
+                varInt(data, values[i]);
+                varInt(data, run);
+                i += run;
+            }
+        }
+        if (version == 2) {
+            data.writeInt(nbt.length);
+            for (byte[] tag : nbt) {
+                data.writeInt(tag.length);
+                data.write(tag);
+            }
+            data.writeInt(nbtCells.length);
+            for (int[] cell : nbtCells) {
+                data.writeLong(legacyPack(cell[0], cell[1], cell[2]));
+                varInt(data, cell[3]);
+            }
+        }
+        data.flush();
+        gzip.finish();
+        return bytes.toByteArray();
+    }
+
+    @Test
+    void aTargetSavedInVersionOneStillReadsBackCellForCell() throws IOException {
+        int protect = 1 << 30;
+        byte[] bytes = legacyBytes(1, -1, new String[] {"minecraft:stone", "minecraft:air"},
+            new int[][] {{-20, 60, -300, 1}, {19, 62, -300, 2}, {-5, 61, -300, 1 | protect},
+                {29_999_999, 2_047, -29_999_999, 1}, {-29_999_999, -2_048, 29_999_999, 2}},
+            new byte[0][], new int[0][]);
+
+        BuildTarget back = BuildTarget.fromBytes(bytes);
+
+        assertEquals(-1, back.dimension());
+        assertEquals(5, back.cells());
+        assertEquals("minecraft:stone", back.get(-20, 60, -300));
+        assertEquals("minecraft:air", back.get(19, 62, -300));
+        assertTrue(back.isProtected(-5, 61, -300));
+        assertEquals("minecraft:stone", back.get(29_999_999, 2_047, -29_999_999));
+        assertEquals("minecraft:air", back.get(-29_999_999, -2_048, 29_999_999));
+        assertFalse(back.hasNbt());
+        assertEquals(3, versionOf(back.toBytes()), "saved again, it is written in the wide format");
+        assertEquals(5, BuildTarget.fromBytes(back.toBytes()).cells());
+    }
+
+    @Test
+    void aTargetSavedInVersionTwoStillReadsBackWithItsTileEntityData() throws IOException {
+        byte[] bytes = legacyBytes(2, 0, new String[] {"chiselsandbits:chiseled_rock", "minecraft:stone"},
+            new int[][] {{-1392, 175, 4266, 1}, {-1391, 0, -4266, 1 | (1 << 30)},
+                {29_999_999, -2_000, -29_999_999, 1}, {5, 64, 5, 2}},
+            new byte[][] {VOXELS_A, VOXELS_B},
+            new int[][] {{-1392, 175, 4266, 0}, {-1391, 0, -4266, 0}, {29_999_999, -2_000, -29_999_999, 1}});
+
+        BuildTarget back = BuildTarget.fromBytes(bytes);
+
+        assertEquals(4, back.cells());
+        assertEquals(3, back.nbtCells());
+        assertArrayEquals(VOXELS_A, back.nbt(-1392, 175, 4266));
+        assertArrayEquals(VOXELS_A, back.nbt(-1391, 0, -4266));
+        assertTrue(back.isProtected(-1391, 0, -4266));
+        assertArrayEquals(VOXELS_B, back.nbt(29_999_999, -2_000, -29_999_999));
+        assertNull(back.nbt(5, 64, 5));
+        assertEquals("minecraft:stone", back.get(5, 64, 5));
+        BuildTarget again = BuildTarget.fromBytes(back.toBytes());
+        assertArrayEquals(VOXELS_B, again.nbt(29_999_999, -2_000, -29_999_999));
+        assertEquals(3, again.nbtCells());
     }
 
     @Test
@@ -115,7 +272,7 @@ class BuildTargetTest {
         target.put(29_999_999, 255, -29_999_999, "chiselsandbits:chiseled_rock", false, VOXELS_B);
         target.put(5, 64, 5, "minecraft:stone");
         byte[] bytes = target.toBytes();
-        assertEquals(2, versionOf(bytes));
+        assertEquals(3, versionOf(bytes));
 
         BuildTarget back = BuildTarget.fromBytes(bytes);
 

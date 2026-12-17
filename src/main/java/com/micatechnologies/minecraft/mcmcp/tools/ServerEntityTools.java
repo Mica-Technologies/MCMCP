@@ -119,7 +119,9 @@ public final class ServerEntityTools {
                 final AxisAlignedBB box = new AxisAlignedBB(Math.min(x1, x2), Math.min(y1, y2), Math.min(z1, z2),
                     Math.max(x1, x2) + 1, Math.max(y1, y2) + 1, Math.max(z1, z2) + 1);
 
-                return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+                // In a cubic world, load: true loads the box's cubes: an entity is kept in its cube (#252).
+                return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+                    ServerChunkTools.cubesOfBox(context, y1, y2), outcome -> {
                     // Chosen in one task, then taken out in slices (#219): 10,000 removals, each unlinking
                     // an entity from its chunk and telling the tracker, were one task on the server
                     // thread. Only entity ids cross between tasks; each is looked up again where it goes.

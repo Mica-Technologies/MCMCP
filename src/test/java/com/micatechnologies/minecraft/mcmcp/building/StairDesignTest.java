@@ -168,7 +168,8 @@ class StairDesignTest {
         StairDesign.DesignException e = assertThrows(StairDesign.DesignException.class, () -> StairDesign.plan(in));
         assertTrue(e.getMessage().contains("floors are between y1 and y255"), e.getMessage());
 
-        in.height = new com.micatechnologies.minecraft.mcmcp.regions.YRange(-2048, 2047);
+        // A Cubic Chunks world's whole default range, every y of it writable (#253).
+        in.height = new com.micatechnologies.minecraft.mcmcp.regions.YRange(-(1 << 30), (1 << 30) - 1);
         StairDesign.Plan plan = StairDesign.plan(in);
         StairDesign.Plan vanilla = StairDesign.plan(
             StairDesign.Input.fromJson(fixture("small_4_floors").getAsJsonObject("input")));

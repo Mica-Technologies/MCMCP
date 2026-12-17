@@ -125,6 +125,23 @@ class CompanionPolicyTest {
     }
 
     @Test
+    void wholeChunkRegionWorkNeedsItsOwnNodeAndNoOtherClassReachesIt() {
+        McpSession regions = session("regions");
+        McpSession everythingElse = session("read", "write", "command", "load", "use", "profile", "logs", "others",
+            "command.console");
+        for (String name : new String[] {"server_import_regions", "server_export_regions", "server_regen_chunks",
+            "game_put_file"}) {
+            assertEquals(Principal.CLASS_REGIONS, CompanionPolicy.classOf(name), name);
+            assertFalse(policy.lists(everythingElse, tool(name)), name);
+            assertNotNull(policy.admit(everythingElse, tool(name), new JsonObject()), name);
+            assertTrue(policy.lists(regions, tool(name)), name);
+            assertNull(policy.admit(regions, tool(name), new JsonObject()), name);
+        }
+        assertTrue(CompanionPolicy.ALL_CLASSES.contains("regions"));
+        assertTrue(CompanionPolicy.grants(true, true, node -> node.equals("mcmcp.companion.regions")).contains("regions"));
+    }
+
+    @Test
     void aCallerSeesAndRunsOnlyTheClassesTheyHold() {
         McpSession reader = session("read");
         assertTrue(policy.lists(reader, tool("server_get_blocks")));

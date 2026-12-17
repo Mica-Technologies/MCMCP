@@ -110,7 +110,8 @@ public final class ServerInteractTools {
         }
         schema = schema.property("container", com.micatechnologies.minecraft.mcmcp.json.Json.obj("type", "object"))
             .bool("load", withItem ? "Load the block's chunk, and the one its clicked face opens onto, for this "
-                + "call if they are not loaded." : "Load the block's chunk for this call if it is not loaded.")
+                + "call if they are not loaded. Never generates one." : "Load the block's chunk for this call if "
+                + "it is not loaded. Never generates it.")
             .integer("settleTicks", "After the click, keep the block's chunk loaded and ticking this many "
                 + "ticks, then read the block again into 'settled': a button's release, a repeater, a door "
                 + "that finishes on a later tick. Default 0 (report at once).", 0, MAX_SETTLE_TICKS)
@@ -186,7 +187,21 @@ public final class ServerInteractTools {
         if (withItem && load) {
             chunks.add(ChunkKeys.ofBlock(pos.getX() + face.getXOffset(), pos.getZ() + face.getZOffset()));
         }
-        return ServerChunkTools.withChunks(context, dimension, chunks, hold, outcome -> {
+        // In a cubic world, load: true loads the clicked cell's cube, and with an item the cubes of the cell
+        // on the clicked face and the one above it, a door's upper half (#252). A settle's hold without
+        // load: true loads none.
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder useCubes =
+            ServerChunkTools.cubeBuilder(load);
+        if (useCubes != null) {
+            useCubes.cell(pos.getX(), pos.getY(), pos.getZ());
+            if (withItem) {
+                BlockPos beside = pos.offset(face);
+                useCubes.box(beside.getX(), beside.getY(), beside.getZ(), beside.getX(), beside.getY() + 1,
+                    beside.getZ());
+            }
+        }
+        return ServerChunkTools.withChunks(context, dimension, chunks, hold, false, ServerChunkTools.built(useCubes),
+            outcome -> {
                 final UndoPoints.Recorder recorder = ServerUndoTools.start(context, true);
                 // What the player is told during the click: a refusal a mod says only in chat (#232).
                 final List<PlayerChatCapture.Seen> told = java.util.Collections.synchronizedList(new ArrayList<>());
@@ -196,11 +211,7 @@ public final class ServerInteractTools {
                         : requirePlayer(playerName);
                     WorldServer world = player.getServerWorld();
                     MinecraftServer server = ServerThreadBridge.server();
-                    if (!world.isBlockLoaded(pos)) {
-                        throw new IllegalStateException("That block's chunk is not loaded. Pass load: true, or hold it "
-                            + "with server_keep_loaded.");
-                    }
-                    String refusal = refusalAt(server, world, player, pos, face);
+                    String refusal = refusalAt(server, world, player, pos, face, load);
                     if (refusal != null) {
                         throw new IllegalStateException(refusal);
                     }
@@ -210,14 +221,14 @@ public final class ServerInteractTools {
                     if (!toUse.isEmpty() && reachesUnloaded(world, pos, face, toUse.getItem())) {
                         BlockPos unloaded = pos.offset(face);
                         JsonObject refused = new JsonObject();
-                        refused.addProperty("refused", "unloadedNeighbour");
+                        boolean generated = isGenerated(world, unloaded);
+                        refused.addProperty("refused", com.micatechnologies.minecraft.mcmcp.chunkload.UnloadedChunk.code(generated, true));
                         refused.add("chunk", chunkOf(unloaded));
                         refused.add("beside", GameJson.blockPos(unloaded));
                         refused.addProperty("message", "Nothing was clicked: the cell on the clicked face is in "
-                            + "chunk " + ChunkKeys.describe(ChunkKeys.ofBlock(unloaded.getX(), unloaded.getZ()))
-                            + ", which is not loaded, and an item used here could place a block there unseen. "
-                            + "Pass load: true, or hold the area with server_keep_loaded. If load: true was "
-                            + "passed, that chunk could not be loaded: it may never have been generated.");
+                            + "a chunk that is not loaded, and an item used here could place a block there unseen. "
+                            + com.micatechnologies.minecraft.mcmcp.chunkload.UnloadedChunk.advice(
+                                ChunkKeys.describe(ChunkKeys.ofBlock(unloaded.getX(), unloaded.getZ())), generated, load));
                         return refused;
                     }
 
@@ -643,8 +654,16 @@ public final class ServerInteractTools {
     @javax.annotation.Nullable
     static String refusalAt(MinecraftServer server, WorldServer world, EntityPlayerMP player, BlockPos pos,
                             EnumFacing face) {
+        return refusalAt(server, world, player, pos, face, false);
+    }
+
+    /** As above, knowing whether the call passed {@code load: true}, for what it says of an unloaded chunk. */
+    @javax.annotation.Nullable
+    static String refusalAt(MinecraftServer server, WorldServer world, EntityPlayerMP player, BlockPos pos,
+                            EnumFacing face, boolean loadAsked) {
         if (!world.isBlockLoaded(pos)) {
-            return "That block's chunk is not loaded. Pass load: true, or hold it with server_keep_loaded.";
+            return "Nothing was clicked. " + com.micatechnologies.minecraft.mcmcp.chunkload.UnloadedChunk.advice(
+                ChunkKeys.describe(ChunkKeys.ofBlock(pos.getX(), pos.getZ())), isGenerated(world, pos), loadAsked);
         }
         int buildLimit = server.getBuildLimit();
         if (!(pos.getY() < buildLimit - 1 || face != EnumFacing.UP && pos.getY() < buildLimit)) {
@@ -673,6 +692,23 @@ public final class ServerInteractTools {
             return false;
         }
         return !(item.getClass() == ItemBlock.class && world.getBlockState(pos).getBlock().isReplaceable(world, pos));
+    }
+
+    /**
+     * Whether the chunk of {@code pos} exists, in memory or on disk (#257). Asked only of a chunk
+     * already found not loaded, to say which kind of not loaded it is: it can read a region file's
+     * header, and it never loads or generates. Game thread.
+     */
+    static boolean isGenerated(WorldServer world, BlockPos pos) {
+        boolean column = world.getChunkProvider().isChunkGeneratedAt(pos.getX() >> 4, pos.getZ() >> 4);
+        // In a Cubic Chunks world a generated column can still lack the cube (#252), and load: true never
+        // generates one, so "pass load: true" would be advice the caller has already followed.
+        if (column && WorldHeight.isCubic(world)) {
+            Boolean cube = com.micatechnologies.minecraft.mcmcp.chunkload.CubeLoader.isSaved(world, pos.getX() >> 4,
+                pos.getY() >> 4, pos.getZ() >> 4);
+            return cube == null || cube;
+        }
+        return column;
     }
 
     /** The stack a use from {@code slot} would hold, the selected slot when it is negative. Game thread. */

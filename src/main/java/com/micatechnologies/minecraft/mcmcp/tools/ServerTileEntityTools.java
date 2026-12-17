@@ -131,7 +131,9 @@ public final class ServerTileEntityTools {
                 }
                 final Set<Long> chunks = ChunkKeys.box(minX, minZ, maxX, maxZ);
 
-                return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+                // In a cubic world, load: true with a y loads the box's cubes: a tile entity is kept in its cube (#252).
+                return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+                    context.has("y") ? ServerChunkTools.cubesOfBox(context, minY, maxY) : null, outcome -> {
                     if (!groupBy.isEmpty()) {
                         return ToolResult.structured(grouped(context, dimension, chunks, minX, minY, minZ, maxX, maxY,
                             maxZ, blocks, groupBy, samples, limit, outcome));
@@ -339,6 +341,9 @@ public final class ServerTileEntityTools {
         }
         final List<BlockPos> positions = new ArrayList<>();
         final Set<Long> chunks = new java.util.LinkedHashSet<>();
+        // In a cubic world, load: true loads the cubes the positions are in (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder positionCubes =
+            ServerChunkTools.cubeBuilder(context);
         for (JsonElement element : named) {
             if (!element.isJsonObject()) {
                 return ToolResult.error("Each position is an object {x, y, z}.");
@@ -350,9 +355,13 @@ public final class ServerTileEntityTools {
             BlockPos pos = new BlockPos(Json.getInt(at, "x", 0), Json.getInt(at, "y", 0), Json.getInt(at, "z", 0));
             positions.add(pos);
             chunks.add(ChunkKeys.ofBlock(pos.getX(), pos.getZ()));
+            if (positionCubes != null) {
+                positionCubes.cell(pos.getX(), pos.getY(), pos.getZ());
+            }
         }
         final int dimension = context.getInt("dimension", 0);
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+            ServerChunkTools.built(positionCubes), outcome -> {
             // In game-thread slices of about SLICE_NANOS, as box mode (#220): 1,000 tags serialised in
             // one task held the server thread for all of them. Written by the game thread one task at a
             // time, read here after the last.

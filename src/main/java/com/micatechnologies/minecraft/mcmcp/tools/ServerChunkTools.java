@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.micatechnologies.minecraft.mcmcp.McmcpConfig;
 import com.micatechnologies.minecraft.mcmcp.chunkload.ChunkKeys;
 import com.micatechnologies.minecraft.mcmcp.chunkload.ChunkLoadGovernor;
+import com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest;
 import com.micatechnologies.minecraft.mcmcp.chunkload.HoldLedger;
 import com.micatechnologies.minecraft.mcmcp.chunkload.ReadTiles;
 import com.micatechnologies.minecraft.mcmcp.json.Json;
@@ -63,13 +64,24 @@ public final class ServerChunkTools {
      */
     public static ToolResult withChunks(ToolContext context, int dimension, Set<Long> chunks, boolean load,
                                         boolean linger, WithChunks<ToolResult> body) throws Exception {
+        return withChunks(context, dimension, chunks, load, linger, null, body);
+    }
+
+    /**
+     * As above, and in a Cubic Chunks world the saved cubes {@code cubes} names in those chunks too, held
+     * with them and given back with them (#252). Ignored in any other world. A call that passes null loads
+     * no cube, and its reply's {@code chunks.cubes} says so in a cubic world.
+     */
+    public static ToolResult withChunks(ToolContext context, int dimension, Set<Long> chunks, boolean load,
+                                        boolean linger, @Nullable CubeRequest cubes, WithChunks<ToolResult> body)
+        throws Exception {
         if (!load) {
             return body.run(null);
         }
         ChunkLoadGovernor.Outcome outcome;
         try {
             outcome = ChunkLoadGovernor.acquire(context, dimension, chunks, true,
-                McmcpConfig.getChunkHoldIdleSeconds() * 1000L, McmcpConfig.getChunkHoldMaxSeconds() * 1000L);
+                McmcpConfig.getChunkHoldIdleSeconds() * 1000L, McmcpConfig.getChunkHoldMaxSeconds() * 1000L, cubes);
         }
         catch (ChunkLoadGovernor.Busy busy) {
             return busy.toResult();
@@ -128,6 +140,18 @@ public final class ServerChunkTools {
      */
     public static ToolResult walk(ToolContext context, final int dimension, int minX, int minZ, int maxX, int maxZ,
                                   int margin, boolean linger, TileReader reader, TileFinish finish) throws Exception {
+        return walk(context, dimension, minX, minZ, maxX, maxZ, margin, linger, null, reader, finish);
+    }
+
+    /**
+     * As above, and in a Cubic Chunks world each piece loads the saved cubes {@code cubes} names in its
+     * chunks too, and gives them back with the piece (#252). A tall box is cut into pieces of fewer chunks,
+     * so that a piece's cubes stay within chunks.maxCubesPerCall; a box whose every column alone is over
+     * it is refused before anything loads. Null loads no cube. Ignored in any other world.
+     */
+    public static ToolResult walk(ToolContext context, final int dimension, int minX, int minZ, int maxX, int maxZ,
+                                  int margin, boolean linger, @Nullable CubeRequest cubes, TileReader reader,
+                                  TileFinish finish) throws Exception {
         final ReadTiles.Tile whole = ReadTiles.whole(minX, minZ, maxX, maxZ, margin);
         final Set<Long> allChunks = whole.holdChunks();
         if (!context.getBoolean("load", false)) {
@@ -138,11 +162,24 @@ public final class ServerChunkTools {
         }
         final String caller = ChunkLoadGovernor.holdCallerOf(context);
         int room = ChunkLoadGovernor.readTileChunks(caller);
+        // Asked of the server only where Cubic Chunks is installed: elsewhere no cube is ever loaded, and
+        // the pieces are what they always were.
+        if (cubes != null && WorldHeight.cubicChunksInstalled()
+            && Boolean.TRUE.equals(context.onGameThread(() -> ChunkLoadGovernor.isCubic(dimension)))) {
+            int limit = McmcpConfig.getChunkMaxCubesPerCall();
+            int fit = CubeRequest.tileChunks(room, cubes.mostPerColumn(), limit);
+            if (fit == 0) {
+                String refusal = cubes.refusal(Collections.singleton(allChunks.iterator().next()), limit);
+                return ToolResult.error(refusal != null ? refusal : "One column of this box has more cubes than "
+                    + "chunks.maxCubesPerCall (" + limit + "). Nothing was loaded. Give a narrower y range.");
+            }
+            room = fit;
+        }
         List<ReadTiles.Tile> tiles = ReadTiles.plan(minX, minZ, maxX, maxZ, margin, room);
         if (tiles == null || tiles.size() == 1) {
             // It fits in one piece, or a piece is too small for even one chunk and its margin: one hold,
             // and a refusal names the cap.
-            return withChunks(context, dimension, allChunks, true, linger, outcome -> {
+            return withChunks(context, dimension, allChunks, true, linger, cubes, outcome -> {
                 if (reader.needs(whole)) {
                     reader.read(whole);
                 }
@@ -162,7 +199,7 @@ public final class ServerChunkTools {
                 "piece " + (tile.index + 1) + " of " + tiles.size());
             try {
                 outcome = ChunkLoadGovernor.acquire(piece, dimension, tile.holdChunks(), true,
-                    McmcpConfig.getChunkHoldIdleSeconds() * 1000L, McmcpConfig.getChunkHoldMaxSeconds() * 1000L);
+                    McmcpConfig.getChunkHoldIdleSeconds() * 1000L, McmcpConfig.getChunkHoldMaxSeconds() * 1000L, cubes);
             }
             catch (ChunkLoadGovernor.Busy busy) {
                 ToolResult refused = busy.toResult();
@@ -256,12 +293,74 @@ public final class ServerChunkTools {
         return followUp ? context.onGameThreadFollowUp(task) : context.onGameThread(task);
     }
 
+    /**
+     * Says so, in the reply's own words, when a write left cells unwritten because their chunks were
+     * never generated (#257). The counts were always there, {@code unloaded} and
+     * {@code chunks.ungenerated}, but the call is a success, and a builder that did not read them set
+     * a row of poles that was never set and then clicked on nothing. Call it once the reply has its
+     * {@code chunks} block.
+     */
+    static void noteUngenerated(JsonObject json) {
+        JsonObject chunks = Json.getObject(json, "chunks");
+        int ungenerated = chunks == null ? 0 : Json.getInt(chunks, "ungenerated", 0);
+        if (ungenerated == 0 || Json.getInt(json, "unloaded", 0) == 0) {
+            return;
+        }
+        json.addProperty("ungeneratedNote", Json.getInt(json, "unloaded", 0) + " cell(s) were NOT written: "
+            + ungenerated + " chunk(s) this call reaches have never been generated (chunks.ungeneratedChunks), and "
+            + "load: true and holds never generate. Generate them with server_pregen_chunks, or bring a player "
+            + "within view distance, then write those cells again.");
+    }
+
     /** The argument every read and write that can load takes. */
     public static JsonSchema loadArgument(JsonSchema schema) {
         return schema.bool("load", "Load the chunks this call needs that are not loaded, and release them "
             + "afterwards. Default false: cells in unloaded chunks are reported, not read or written. Loads "
             + "are paced; when the server is busy the call returns a tool error whose structured 'busy' "
             + "block has a retryAfterMs. Chunks never generated are never loaded.");
+    }
+
+    /**
+     * In a Cubic Chunks world, the cubes of a box's y range for {@code load: true} to load (#252), or null
+     * when the call gave no {@code y}: a box's default bottom is the world's, and in a cubic world that is
+     * millions of cubes a column down, so it loads none and says so ({@code chunks.cubes.note}). A
+     * {@code toY} alone leaves the bottom at the world's, so it does not count.
+     */
+    @Nullable
+    public static CubeRequest cubesOfY(ToolContext context, String yName, int minY, int maxY) {
+        return context.has(yName) ? CubeRequest.blocks(minY, maxY) : null;
+    }
+
+    /**
+     * Where a call will load and Cubic Chunks is installed, a builder to gather the exact cubes its cells,
+     * sections or boxes reach (#252); null otherwise, so a call that loads nothing, or a server without
+     * Cubic Chunks, lists nothing. Pass the result through {@link #built}.
+     */
+    @Nullable
+    public static CubeRequest.Builder cubeBuilder(boolean load) {
+        return load && WorldHeight.cubicChunksInstalled() ? new CubeRequest.Builder() : null;
+    }
+
+    /** As above, for a call whose 'load' argument defaults to false. */
+    @Nullable
+    public static CubeRequest.Builder cubeBuilder(ToolContext context) {
+        return cubeBuilder(context.getBoolean("load", false));
+    }
+
+    /**
+     * The request a {@link #cubeBuilder} gathered, or null for none: a builder given nothing is a call
+     * with no y, so its reply says so rather than showing a block of zeros.
+     */
+    @Nullable
+    public static CubeRequest built(@Nullable CubeRequest.Builder builder) {
+        return builder == null || builder.isEmpty() ? null : builder.build();
+    }
+
+    /** A box's cubes where a call will load and Cubic Chunks is installed (#252); null otherwise. */
+    @Nullable
+    public static CubeRequest cubesOfBox(ToolContext context, int y1, int y2) {
+        return context.getBoolean("load", false) && WorldHeight.cubicChunksInstalled() ? CubeRequest.blocks(y1, y2)
+            : null;
     }
 
     private static void registerKeepLoaded() {
@@ -285,13 +384,19 @@ public final class ServerChunkTools {
                 + "(chunks.maxHeldChunksPerPlayer, the server's cap unless set) and for the server "
                 + "(chunks.maxHeldChunks). op 'list' shows yourRoom, what you may take now. A load that "
                 + "other calls in progress make room for waits its turn, up to 30 s; a refusal names the "
-                + "cap, what it counts and yours, with busy.retryAfterMs: wait that long and retry.")
+                + "cap, what it counts and yours, with busy.retryAfterMs: wait that long and retry.\n\n"
+                + "In a Cubic Chunks world a chunk holds no blocks by itself: they are in 16-block-tall cubes. "
+                + "Pass y and toY to load and keep the saved cubes between them too (never generated; at most "
+                + "chunks.maxCubesPerCall); without them only the columns are held. Cubes count toward no cap.")
             .schema(JsonSchema.object()
                 .enumeration("op", "hold (default), renew or list.", "hold", "renew", "list")
                 .integer("x", "hold: X of one corner of the block box.")
                 .integer("z", "hold: Z of one corner.")
                 .integer("toX", "hold: X of the opposite corner. Defaults to x.")
                 .integer("toZ", "hold: Z of the opposite corner. Defaults to z.")
+                .integer("y", "hold, Cubic Chunks worlds only: Y of the box's bottom or top. Loads the saved cubes "
+                    + "from y to toY as well as the columns. Ignored in other worlds.")
+                .integer("toY", "hold, Cubic Chunks worlds only: Y of the opposite side. Defaults to y.")
                 .integer("dimension", "Dimension id. Defaults to 0.")
                 .string("id", "renew: the hold to extend.")
                 .integer("maxSeconds", "hold, renew: the lease, from now, in seconds. Defaults to "
@@ -350,10 +455,17 @@ public final class ServerChunkTools {
                         + "chunks.maxHeldChunks). Hold it in pieces, releasing each when you are done with it.");
                 }
                 int dimension = context.getInt("dimension", 0);
+                // A column alone names no y, and a cubic world's height is millions of cubes: only a y range
+                // given loads any (#252).
+                CubeRequest cubes = null;
+                if (context.has("y") || context.has("toY")) {
+                    int y1 = context.has("y") ? context.requireInt("y") : context.requireInt("toY");
+                    cubes = CubeRequest.blocks(y1, context.getInt("toY", y1));
+                }
                 ChunkLoadGovernor.Outcome outcome;
                 try {
                     outcome = ChunkLoadGovernor.acquire(context, dimension, ChunkKeys.box(x1, z1, x2, z2), false,
-                        idleMillis, maxMillis);
+                        idleMillis, maxMillis, cubes);
                 }
                 catch (ChunkLoadGovernor.Busy busy) {
                     return busy.toResult();

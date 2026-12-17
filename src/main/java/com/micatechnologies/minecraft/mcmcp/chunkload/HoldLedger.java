@@ -23,6 +23,10 @@ import javax.annotation.Nullable;
  * The ledger also remembers which chunks MCMCP itself loaded: only those are MCMCP's to unload, and
  * a chunk that was already in memory — near a player, held by some other mod — is left as it was.
  *
+ * <p>In a Cubic Chunks world a column hold also carries the cubes MCMCP loaded in it (#252). The caps
+ * still count columns and only columns: a cube counts toward nothing, and is bounded per call by
+ * {@code chunks.maxCubesPerCall} instead ({@link CubeRequest}).
+ *
  * <p>Pure, and used from the server thread only.
  */
 public final class HoldLedger {
@@ -55,6 +59,21 @@ public final class HoldLedger {
          */
         @Nullable
         public LongSupplier callEndedAt;
+        /**
+         * In a Cubic Chunks world, the cubes MCMCP itself loaded that this hold carries, by column (#252).
+         * Cubes ride on their column's hold: they count toward no cap, and they go back to the world when
+         * the last hold of their column ends. Never a cube something else loaded.
+         */
+        private final Map<Long, java.util.TreeSet<Integer>> cubes = new HashMap<>();
+
+        /** How many cubes MCMCP loaded that this hold carries. */
+        public int cubesLoaded() {
+            int count = 0;
+            for (Set<Integer> ys : cubes.values()) {
+                count += ys.size();
+            }
+            return count;
+        }
 
         Hold(String id, String caller, int dimension, Set<Long> chunks, boolean temporary,
              long nowMillis, long idleMillis, long maxMillis) {
@@ -227,14 +246,44 @@ public final class HoldLedger {
         for (long chunk : hold.chunks) {
             Place place = new Place(hold.dimension, chunk);
             int count = references.getOrDefault(place, 0) - 1;
+            java.util.TreeSet<Integer> cubes = hold.cubes.remove(chunk);
             if (count > 0) {
                 references.put(place, count);
+                // The column stays held, so its cubes stay loaded: the hold that still holds it carries them.
+                if (cubes != null) {
+                    Hold carrier = holdOf(hold.dimension, chunk);
+                    if (carrier != null) {
+                        carrier.cubes.computeIfAbsent(chunk, key -> new java.util.TreeSet<>()).addAll(cubes);
+                    }
+                }
                 continue;
             }
             references.remove(place);
-            released.add(new Released(place, loadedByUs.remove(place)));
+            released.add(new Released(place, loadedByUs.remove(place), cubes == null ? NO_CUBES : toArray(cubes)));
         }
         return released;
+    }
+
+    private static final int[] NO_CUBES = new int[0];
+
+    private static int[] toArray(Set<Integer> ys) {
+        int[] array = new int[ys.size()];
+        int i = 0;
+        for (int y : ys) {
+            array[i++] = y;
+        }
+        return array;
+    }
+
+    /** The first hold of {@code chunk} in {@code dimension}, or null. */
+    @Nullable
+    private Hold holdOf(int dimension, long chunk) {
+        for (Hold hold : holds.values()) {
+            if (hold.dimension == dimension && hold.chunks.contains(chunk)) {
+                return hold;
+            }
+        }
+        return null;
     }
 
     /** A chunk no longer held, and whether MCMCP loaded it. */
@@ -242,16 +291,52 @@ public final class HoldLedger {
 
         public final Place place;
         public final boolean loadedByUs;
+        /**
+         * In a Cubic Chunks world, the y of each cube MCMCP loaded in this column, now given back with it:
+         * nothing holds the column any longer, so Cubic Chunks' own collector unloads them unless a player
+         * or a ticket keeps them. Empty when it loaded none.
+         */
+        public final int[] cubes;
 
         Released(Place place, boolean loadedByUs) {
+            this(place, loadedByUs, NO_CUBES);
+        }
+
+        Released(Place place, boolean loadedByUs, int[] cubes) {
             this.place = place;
             this.loadedByUs = loadedByUs;
+            this.cubes = cubes;
         }
     }
 
     /** Records that MCMCP loaded this chunk, so that releasing it may unload it. */
     public void markLoadedByUs(int dimension, long chunk) {
         loadedByUs.add(new Place(dimension, chunk));
+    }
+
+    /**
+     * Records that MCMCP loaded cube {@code cubeY} of {@code chunk} for hold {@code holdId}, which holds
+     * that column: the hold carries it until the last hold of the column ends (#252). Counts toward no
+     * cap and changes nothing a cap reads, so {@link #version} is left alone.
+     *
+     * @return false when there is no such hold or it does not hold that column, and nothing was recorded
+     */
+    public boolean recordCubeLoaded(String holdId, long chunk, int cubeY) {
+        Hold hold = holds.get(holdId);
+        if (hold == null || !hold.chunks.contains(chunk)) {
+            return false;
+        }
+        hold.cubes.computeIfAbsent(chunk, key -> new java.util.TreeSet<>()).add(cubeY);
+        return true;
+    }
+
+    /** Cubes MCMCP loaded that some hold carries, all holds together. */
+    public int cubesLoaded() {
+        int count = 0;
+        for (Hold hold : holds.values()) {
+            count += hold.cubesLoaded();
+        }
+        return count;
     }
 
     @Nullable

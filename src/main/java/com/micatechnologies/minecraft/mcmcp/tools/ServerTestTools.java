@@ -665,15 +665,23 @@ public final class ServerTestTools {
         final String what = cells.size() + " cell(s) before " + tool;
         run.restoreNames.add(what);
         final Set<Long> cellChunks = new LinkedHashSet<>();
+        // In a cubic world, the put-back loads the cells' cubes too (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder cellCubes =
+            ServerChunkTools.cubeBuilder(true);
         for (int[] cell : cells) {
             cellChunks.add(ChunkKeys.ofBlock(cell[0], cell[2]));
+            if (cellCubes != null) {
+                cellCubes.cell(cell[0], cell[1], cell[2]);
+            }
         }
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest restoreCubes = ServerChunkTools.built(cellCubes);
         run.restores.push(() -> {
             ToolContext clean = restoreContext(run.context);
             try {
                 // Loaded for the put-back if they unloaded meanwhile: a long wait between the write and
                 // the restore can outlast the chunk, and a cell left as written is the worst outcome.
-                ToolResult put = ServerChunkTools.withChunks(clean, dimension, cellChunks, true, outcome -> {
+                ToolResult put = ServerChunkTools.withChunks(clean, dimension, cellChunks, true, false, restoreCubes,
+                    outcome -> {
                     clean.onGameThread((Callable<Void>) () -> {
                         net.minecraft.world.WorldServer world = ServerWorldTools.requireWorld(dimension);
                         for (int i = 0; i < cells.size(); i++) {

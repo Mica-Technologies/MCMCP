@@ -142,7 +142,9 @@ public final class ServerVoidTools {
         final long[] lastReport = {System.nanoTime()};
         final long[] columnsRead = {0L};
         final long columns = (long) sizeX * sizeZ;
-        return ServerChunkTools.walk(context, dimension, minX, minZ, maxX, maxZ, 0, tile -> {
+        // In a cubic world, load: true loads the saved cubes of the box's own y (#252).
+        return ServerChunkTools.walk(context, dimension, minX, minZ, maxX, maxZ, 0, false,
+            com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.blocks(minY, maxY), tile -> {
             final int fromX = Math.max(minX, tile.minX);
             final int toX = Math.min(maxX, tile.maxX);
             final int fromZ = Math.max(minZ, tile.minZ);

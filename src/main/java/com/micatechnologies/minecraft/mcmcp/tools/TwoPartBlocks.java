@@ -3,6 +3,7 @@ package com.micatechnologies.minecraft.mcmcp.tools;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.micatechnologies.minecraft.mcmcp.McmcpConfig;
+import com.micatechnologies.minecraft.mcmcp.regions.CellKey;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -207,16 +208,16 @@ final class TwoPartBlocks {
      */
     static final class Writer {
 
-        private final Map<Long, IBlockState> given;
+        private final Map<CellKey, IBlockState> given;
         private final int flags;
         /** Second halves this writer changed while writing their first half. */
-        private final java.util.Set<Long> changedPartners = new java.util.HashSet<>();
+        private final java.util.Set<CellKey> changedPartners = new java.util.HashSet<>();
         int partnersWritten;
         int oldPartnersCleared;
 
         /** Whether this writer put a second half at {@code pos} while writing its first half. */
         boolean wrotePartnerAt(BlockPos pos) {
-            return changedPartners.contains(pos.toLong());
+            return changedPartners.contains(cellKey(pos));
         }
         /** False when the caller asked for every cell to be written as given (pairTwoPart: false). */
         boolean pairing = true;
@@ -230,11 +231,11 @@ final class TwoPartBlocks {
         DeferredNeighbours deferred;
 
         /**
-         * @param given the two-part cells in this write, by {@link BlockPos#toLong()}
+         * @param given the two-part cells in this write, by position
          * @param flags the write's flags: 3 notifies neighbours once both halves are in place
          */
-        Writer(Map<Long, IBlockState> given, int flags) {
-            this.given = given == null ? Collections.<Long, IBlockState>emptyMap() : given;
+        Writer(Map<CellKey, IBlockState> given, int flags) {
+            this.given = given == null ? Collections.<CellKey, IBlockState>emptyMap() : given;
             this.flags = flags;
         }
 
@@ -267,10 +268,10 @@ final class TwoPartBlocks {
             }
             BlockPos otherPos = partnerPos(state, pos);
             if (isSecondHalf(state)) {
-                IBlockState first = given.get(otherPos.toLong());
+                IBlockState first = given.get(cellKey(otherPos));
                 if (first != null && !isSecondHalf(first) && first.getBlock() == state.getBlock()) {
                     // Written with its first half, now or later in this write; unchanged if it already was.
-                    return changedPartners.contains(pos.toLong()) || world.getBlockState(pos) != state
+                    return changedPartners.contains(cellKey(pos)) || world.getBlockState(pos) != state
                         ? Outcome.DONE_BY_PARTNER : Outcome.UNCHANGED;
                 }
                 // A second half on its own: written quietly, and left to whoever places its first half.
@@ -279,11 +280,11 @@ final class TwoPartBlocks {
             IBlockState other = partner;
             boolean derived = false;
             if (other == null) {
-                IBlockState fromWrite = given.get(otherPos.toLong());
+                IBlockState fromWrite = given.get(cellKey(otherPos));
                 derived = fromWrite == null || !isSecondHalf(fromWrite) || fromWrite.getBlock() != state.getBlock();
                 other = derived ? derivedSecondHalf(state) : fromWrite;
             }
-            if (!world.isBlockLoaded(otherPos) || !WorldHeight.of(world).writable().contains(otherPos.getY())) {
+            if (!world.isBlockLoaded(otherPos) || !WorldHeight.of(world).contains(otherPos.getY())) {
                 return Outcome.FAILED;
             }
             if (world.getBlockState(pos) == state && world.getBlockState(otherPos) == other) {
@@ -297,8 +298,8 @@ final class TwoPartBlocks {
                 return Outcome.FAILED;
             }
             if (secondChanged) {
-                changedPartners.add(otherPos.toLong());
-                if (!given.containsKey(otherPos.toLong())) {
+                changedPartners.add(cellKey(otherPos));
+                if (!given.containsKey(cellKey(otherPos))) {
                     partnersWritten++;
                 }
                 if (derived && derivedAt.size() < LISTED) {
@@ -458,6 +459,11 @@ final class TwoPartBlocks {
         return null;
     }
 
+    /** A position as a map key: its ints in full, never {@code BlockPos.toLong}'s 12 bits of y (#253). */
+    static CellKey cellKey(BlockPos pos) {
+        return CellKey.of(pos.getX(), pos.getY(), pos.getZ());
+    }
+
     /** Whether {@code block} can be written as a pair at all, for a refusal that names it. */
     static boolean canPair(Block block) {
         return isTwoPart(block.getDefaultState());
@@ -469,16 +475,16 @@ final class TwoPartBlocks {
         if (undo == null) {
             return null;
         }
-        final Map<Long, UndoPoints.Before> pending = new HashMap<>();
+        final Map<CellKey, UndoPoints.Before> pending = new HashMap<>();
         return new Recorder() {
             @Override
             public void beforeChange(BlockPos pos) {
-                pending.put(pos.toLong(), undo.capture(world, pos));
+                pending.put(cellKey(pos), undo.capture(world, pos));
             }
 
             @Override
             public void afterChange(BlockPos pos) {
-                UndoPoints.Before was = pending.remove(pos.toLong());
+                UndoPoints.Before was = pending.remove(cellKey(pos));
                 if (was != null) {
                     undo.record(pos, was, world.getBlockState(pos));
                 }

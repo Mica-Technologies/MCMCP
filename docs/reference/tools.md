@@ -1,6 +1,6 @@
 # Tools
 
-127 tools ship built in. Each declares which endpoints it is available on; the registry filters both
+131 tools ship built in. Each declares which endpoints it is available on; the registry filters both
 the listing and the call path, so a tool never appears on an endpoint that cannot run it.
 
 Every tool also carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
@@ -28,9 +28,53 @@ is clamped to and refused against the world's range, with the range in the messa
 [`server_world_info`](#server_world_info) gives `y` (and `cubic`) for each dimension whose height is
 not 0-255. In a cubic world:
 
-- Reads see **loaded cubes only**: a read never loads or generates one, as one never loads a chunk.
-  A count, find, survey or column read that met a cube nobody holds says so (`cubic`, `worldY`).
-- Writes reach y -2,048 to 2,047 (`writableY`), the y an undo point and a build target can hold.
+- Reads see **loaded cubes only**: without `load: true` a read never loads or generates one, as one
+  never loads a chunk. A count, find, survey or column read that met a cube nobody holds says so
+  (`cubic`, `worldY`).
+- **`load: true` loads the saved cubes of the call's own `y` range** as well as its columns: a read of
+  `y` 0 to 31 loads two cubes a column, not the world's height. A cube never generated is never
+  loaded or generated. The reply's `chunks.cubes` says how many the `y` range covers (`inBox`), how
+  many were `loaded` from the save, were `alreadyLoaded`, and are `notSaved` (never generated, so not
+  read), and a count or find says the same in its `cubic` line. Cubes load after their columns, paced
+  in the same per-tick and per-minute budget (eight cube loads cost one load), and are given back with
+  their column's hold: once nothing of MCMCP's holds the column, Cubic Chunks unloads them within its
+  own collection interval (10 s by default) unless a player or another mod keeps them. They count
+  toward no hold cap; one call loads at most `chunks.maxCubesPerCall` (4,096) at once, refused before
+  anything loads, and a tiled read cuts a tall box into smaller pieces to stay within it.
+- Every call loads the cubes its own cells or box reach, and no others:
+  - **a box's `y`/`toY`**: `server_get_blocks` (every form), `server_find_voids`,
+    `server_set_blocks` mode `fill`, `server_get_block` (its one cube), `server_copy_structure`
+    (the source box and the copy's), `server_remove_entities`, `server_reload_tile_entities`,
+    `server_check_enclosure`, `server_check_walk`, `server_target` capture, `server_undo` (the point's box), and
+    `server_get_entity_nbt` and `server_set_entity_nbt` picking by position (their search sphere). `server_count_blocks`, `server_find_blocks`' box
+    mode, `server_get_tile_entities`' box mode and `server_relight` (16 blocks round the box) only
+    when `y` is given, since their default is the world's whole height. `server_plan_view` from a
+    `target`'s bottom, or from `y_min` when both `y_min` and `y_max` are given, up to `y_max`;
+    `server_keep_loaded` from its `y` and `toY`;
+  - **exact cells**: `server_set_blocks` modes `list` and palette (and for a list the cube above
+    each placement, for a two-part block's top), `server_apply_ops` (each op's box and the cell
+    above it), `server_chisel_block`, `server_get_tile_entities`' `positions`, `server_target`
+    accept's cells, `server_use_item_on_block(s)` (the clicked cell's cube and those of the cell on
+    its face and the one above that, so a use there is no longer refused as unloaded),
+    `server_wire_connections` (each end and the cells a step from it), `server_watch_blocks` with
+    `hold`, the stair, door and railing tools (a margin round their cells), and a `server_run_test`
+    restore's put-back;
+  - **a target's sections**: `server_verify`, `server_repair`, and `server_target` accept's source;
+  - `server_run_commands` the boxes its commands name, and `server_run_command` with `at` the
+    cubes the player stands in.
+
+  Calls that name no `y` load columns only, and their `chunks.cubes` has a `note` saying so:
+  `server_run_commands`' `loadBoxes`, `server_run_test`'s `hold`, `server_refresh_chunks` and
+  `server_camera_chunks`. So does a `server_run_commands` batch whose commands' boxes (some read from
+  bare numbers: an `x z` pair stands for `y` 0 to 255) reach more than `chunks.maxCubesPerCall`
+  cubes: it keeps loading columns only rather than being refused.
+
+  A cube never generated is never loaded, so a write or use whose cell is in one is still refused as
+  unloaded with `load: true`: Cubic Chunks generates it when a player comes near.
+- Writes reach the world's whole range, as reads do, up to the ±30,000,000 any position argument
+  takes: undo points and build targets keep every cell's `y` in full. A `server_copy_structure` into
+  a `y` outside -2,048 to 2,047 leaves alone any position a mod packs into one NBT `long`, since
+  that form keeps only 12 bits of `y`.
 - Light is left to Cubic Chunks' own engine: `server_relight` relights block light only.
 
 !!! tip "Try them live"
@@ -177,6 +221,28 @@ started can be read, and through the companion only those handed to the same pla
 served. The orchestrator uses it to carry out `saveTo`. Reading it yourself puts the bytes in your
 context, which is what `inline: false` was meant to avoid: prefer `saveTo`.
 
+### `game_put_file`
+
+`group` required · optional `name`, `offset`, `total`, `data`, `sha256`, `delete`
+
+The other way from `game_fetch_file`: a file sent to the game in pieces of up to 1 MiB (base64 in
+`data`), into the caller's own inbox, `<game>/mcmcp/inbox/<owner>/<group>/<name>`. The owner is a
+companion player's UUID, or `local` for the endpoint. It is how region files reach a remote server
+for [`server_import_regions`](#server_import_regions) `source: {inbox: group}`; the orchestrator does
+it for you.
+
+- Pieces come in order: `offset` is the bytes already received, and `offset` 0 starts the file again.
+  `total` is the whole file's length. The piece that completes it carries `sha256`, the whole file's.
+- Until then the file is `<name>~part`. When the last piece arrives and the hash matches, it takes its
+  name; a mismatch deletes it and is a tool error.
+- `group` and `name` are letters, digits, `.`, `_` and `-`, up to 80, with no leading or trailing dot
+  and no Windows device name.
+- Returns `{group, name, received, total, complete}`, and `sha256` once complete. `delete: true`
+  removes the group, or with `name` the one file, and returns `{deleted}`.
+- At most [`regions.maxUploadFileMB`](configuration.md#regions) a file and `regions.maxInboxMB` an
+  inbox. Refused while the server is paused (with `busy.retryAfterMs`) and during an emergency stop.
+  Through the companion it needs `mcmcp.companion.regions`.
+
 ### `game_read_log`
 
 :material-eye: Read-only
@@ -261,6 +327,11 @@ What MCMCP keeps in this game's folder, and how much room it takes:
 - the screenshots and maps it named itself (`screenshots/mcmcp-*.png`);
 - undo points;
 - marks;
+- `regionUndo`: the backups [`server_import_regions`](#server_import_regions) and
+  [`server_regen_chunks`](#server_regen_chunks) make, a folder each in `<world>/mcmcp-undo-regions/`.
+  Nothing removes them on its own;
+- `inbox`: files sent with [`game_put_file`](#game_put_file), a group each;
+- `exports`: [`server_export_regions`](#server_export_regions)' folders;
 - the [request journal](configuration.md#journal), reported but never expired here: it rotates by
   size and keeps a fixed number of files.
 
@@ -708,6 +779,71 @@ adds `villageBiomes`: the share in the biomes a village may start in, as this ga
 plains, desert, savanna and taiga, plus any a mod added), and the list itself. Asking why no village
 generated in a pregenerated square used to take a `server_get_block` and a chunk load per sample.
 
+#### `server_set_biomes`
+
+:material-alert: Destructive · `x`, `z` required · one of `biome` (with `toX`, `toZ`), `palette` +
+`cells`, or `grid` · optional `expect`, `expectPalette`, `expectGrid`, `onConflict`, `dryRun`,
+`refresh`, `load`, `dimension`, `undo`
+
+Writes the biome of block columns: grass and foliage colour, whether rain falls as snow, and what
+spawns. Requires `permissions.allowWorldEdits`, and is charged to the write budget
+(`limits.writeCellsPerMinutePerCaller`) one cell per column. At most 262,144 columns (or
+`limits.maxWriteCells`, if smaller) in at most 4,096 chunks a call. A call that names no column is
+refused.
+
+Name the columns one way:
+
+| Way | Arguments |
+| --- | --- |
+| A box, one biome | `biome`, and the box `x`, `z` to `toX`, `toZ` |
+| A list | `palette` (biome ids) and `cells`, flat numbers, three per column: `dx`, `dz` from `x`, `z`, and a palette index |
+| A grid | `grid`: `{width, palette, indexes}` exactly as [`server_get_biomes`](#server_get_biomes) `format: "grid"` returns it at `step: 1`, with its lowest corner at `x`, `z`. Rows run along X from the lowest Z; `-1` leaves a column alone. `indices` is read as `indexes` |
+
+So a curved strip a few columns wide is one call, and a read can be edited and written back: read the
+box with `format: "grid", step: 1`, change the indexes (or add a palette entry), and pass the grid back
+with the box's lowest corner as `x`, `z`. A palette entry no column uses is never looked up, so a read's
+`?` is harmless. A biome is named by its id (`minecraft:ice_flats`) or by number (`#12`).
+
+**Expectations.** `expect` is one biome every column must hold now. Per column, `cells` take a fourth
+number, an index into `expectPalette` (`-1` for none), and a `grid` takes `expectGrid`, a second grid of
+the same width and size (an untouched read of the same box fits). A column that holds anything else is a
+conflict: listed in `conflictsAt` (up to 20) and left alone. `onConflict: "abort"` writes nothing if
+any column conflicts. `"unset"` expects a column whose biome was never decided.
+
+**Chunks.** Only loaded chunks are written; columns elsewhere are counted in `unloaded`. `load: true`
+holds the chunks the columns lie in through the chunk-load governor first and releases them after.
+A chunk never generated is never loaded or generated, and the `chunks` block reports which were not
+loaded and which were never generated, as for `server_set_blocks`.
+
+**ID extenders.** With JEID or RoughlyEnoughIDs, a chunk's biomes are in the extender's int array, and
+that is what is written; every id the registry has can be written. Without one, a chunk holds ids 0 to
+254 and a biome with a higher id is refused. Each column is read back after it is written, and one that
+did not keep its new biome is counted in `failed` (`failedAt` names them) rather than as changed.
+
+**Cubic Chunks** keeps biomes per cube, not per column, so a cubic world is refused rather than written
+where the world does not read.
+
+**Players.** A client learns a chunk's biomes only from the whole chunk, so with `refresh` (default
+true) each changed chunk is sent again to the players who have it, and the entities standing in it
+are sent afresh too, so the grass colour and snowfall show without a relog. `refresh` reports the
+changed `chunks`, how many were `resent` (had a player to send to), and to how many `players`.
+
+**dryRun: true** reads the columns and reports what would change without writing: `wouldChange`,
+`unchanged`, `conflicts` and `changes`.
+
+```json
+{"dimension": 0, "columns": 96, "from": {"x": 100, "z": -40}, "to": {"x": 131, "z": -38},
+ "changed": 90, "unchanged": 6, "conflicts": 0,
+ "changes": [{"from": "minecraft:plains", "to": "minecraft:ice_flats", "columns": 90}],
+ "refresh": {"chunks": 3, "resent": 3, "players": 1},
+ "chunks": {"...": "..."}, "undoPoint": "u1797456123456"}
+```
+
+`changes` lists each old -> new pair with its column count, most first (up to 64). Each write leaves an
+undo point of kind `biomes` holding every changed column's biome before and after; `server_undo
+restore` puts them back, refusing where a column's biome has changed since unless `force: true`, and
+resends the chunks. `undo: false` leaves none, as for `server_set_blocks`.
+
 #### `server_changes_since`
 
 :material-eye: Read-only · `x`, `z` required · optional `y`, `toX`, `toY`, `toZ`, `dimension`, `since`, `limit`
@@ -863,6 +999,14 @@ Every result that read or wrote has a `chunks` block:
  "waitedMs": 197, "ungeneratedChunks": [[30, 1], [30, 2], [30, 3], [30, 4]]}
 ```
 
+In a Cubic Chunks world (see **World height** at the top of this page) a `load: true` call's block also has `cubes`, for the cubes of its
+`y` range or its cells: `{"inBox": 60, "loaded": 41, "alreadyLoaded": 11, "notSaved": 8}`. `notSaved` cubes were
+never generated (or are in a column that never was), so they were not loaded and not read. A call
+that names no `y` range has `{"inBox": 0, "note": "..."}` instead, and loaded columns only. A call
+whose cubes are more than `chunks.maxCubesPerCall` is refused with `busy.reason` `limit` and
+`busy.limit` `chunks.maxCubesPerCall`, before anything loads; give a narrower `y` range. A world that
+is not cubic has no `cubes` block.
+
 When the governor refuses or gives up, the call returns a tool error whose structured content is:
 
 ```json
@@ -894,6 +1038,7 @@ nothing but your own running calls stands in the way.
 | Argument | Type | Notes |
 | --- | --- | --- |
 | `x`, `z`, `toX`, `toZ` | integer | `hold`: the block box. |
+| `y`, `toY` | integer | `hold`, Cubic Chunks worlds only: also load and keep the saved cubes from `y` to `toY` (`toY` defaults to `y`). Without them only the columns are held, and `chunks.cubes` says so. Ignored in other worlds. |
 | `dimension` | integer | Default 0. |
 | `id` | string | `renew`: the hold to extend. |
 | `maxSeconds` | integer 60–86400 | The lease from now. Default `chunks.holdMaxSeconds` (900), at most `chunks.holdLongestLeaseSeconds` (4 hours). A longer request is cut and the reply carries `maxSecondsRequested`. |
@@ -910,7 +1055,9 @@ unloads. For a test that reads nothing for minutes at a time, pass a long `idleS
 shows the governor's state, the caps (`maxHeldChunksPerPlayer` is 0 when it is the server's),
 `readTileChunks`, `yourHeldChunks`, `yourRoom` (what a fresh hold of yours may take now, under every
 cap), `waitingForRoom` (calls in line), and each hold with its `owner` (and
-`ownerLabel`, the agent's name), `chunks`, `expiresInSeconds` and `leaseEndsInSeconds`. On the
+`ownerLabel`, the agent's name), `chunks`, `cubes` (in a Cubic Chunks world, the cubes MCMCP loaded
+that ride on the hold's columns, when there are any; the top level then has `heldCubes` and
+`maxCubesPerCall`), `expiresInSeconds` and `leaseEndsInSeconds`. On the
 endpoint it also lists every caller's share in `byCaller` (`caller`, `label`, `chunks`, `holds`,
 `calls` in progress, `nextExpiresInSeconds`), biggest first, so a stale hold in the way can be found
 and released by id. A player through the companion sees the holds of every agent driving that
@@ -927,7 +1074,9 @@ that is gone is explained.
 Limited to `chunks.maxHeldChunksPerCaller` (512, about 360 × 360 blocks) per caller,
 `chunks.maxHeldChunksPerPlayer` for a companion player's agents together, and `chunks.maxHeldChunks`
 server-wide. Each agent and each job is its own caller. A box bigger than the least of those is
-refused at once; work a larger area in pieces.
+refused at once; work a larger area in pieces. In a Cubic Chunks world the cubes a hold loads count
+toward none of those caps: they ride on their columns, and one hold loads at most
+`chunks.maxCubesPerCall` (4,096), refused before anything loads.
 
 #### `server_release_loaded`
 
@@ -975,6 +1124,100 @@ At most 1,024 chunks a call. For more, submit it as a background job:
 of 16 x 16 chunks. Returns `{chunks, generated, loadedToPopulate, alreadyLoaded, existing,
 released, millis, chunksPerSecond}`, plus `waitsForHealth`, `waitsForLoadedChunks` and `lastWait`
 when it had to wait.
+
+#### `server_export_regions`
+
+:material-eye: Read-only · `chunks` or `regions` · optional `dimension`, `name`, `load`
+
+Writes chunks out as Anvil region files, into `<game>/mcmcp/export/<name>/`:
+`region/r.X.Z.mca`, `registry.json` (this server's block and biome ids by name,
+`{"blocks": {...}, "biomes": {...}}`) and `manifest.json`
+(`{dimension, chunks: {"x,z": {digest, inhabitedTime, lastUpdate}}}`). The digests are what lets a
+later import tell which chunks have been built on since (`expect`).
+
+- `chunks` is `{x, z, toX, toZ}` in **chunk** coordinates; `regions` is `[[rx, rz], ...]`. At most
+  4,096 chunks a call; for more, `server_job_submit {kind: "export_regions"}` (a region a part).
+- It never loads. A loaded chunk is written by the game's own chunk writer; one not loaded is copied
+  as it was saved, which is current. A chunk never generated is counted as `notGenerated`. `load` is
+  accepted and ignored.
+- Exporting again into a `name` adds to it.
+- Read-only towards the world: it writes only its own folder, like `game_dump_registries`.
+
+Returns `{name, folder, dimension, chunks: {exported, notGenerated, unreadable?, inManifest},
+files: [{path, bytes, sha256}], bytes, ms}`; each file can be read with `game_fetch_file`.
+
+#### `server_import_regions`
+
+:material-alert: Destructive · `source` required · optional `region`, `registry`, `dimension`, `chunks`, `only`, `mode`, `keep`, `natural`, `nearPlayers`, `waitSeconds`, `light`, `expect`, `onChanged`, `backup`, `verify`, `backupId`
+
+Replaces whole chunks of the running world with chunks from region files made elsewhere (another
+save, an export, a world editor), without a restart. One region file a call; for more,
+`server_job_submit {kind: "import_regions"}`.
+
+| Argument | Notes |
+| --- | --- |
+| `source` | `{inbox: group}` (uploaded with `game_put_file`), `{dir: absolute path}` (not through the companion) or `{backup: id}` |
+| `region` | `[rx, rz]`. Needed when the source holds more than one region file |
+| `registry` | `{file}`: a JSON table (`{"blocks": {...}, "biomes": {...}}`, or flat `{name: id}` blocks, with a `biomes.json` beside it used for biomes) or a `level.dat`. Default: `registry.json`, then `blocks.json` (+ `biomes.json`), then `level.dat` |
+| `chunks` | `{x, z, toX, toZ}` in chunk coordinates: only these |
+| `only` | `{minX, maxX, minZ, maxZ}` in blocks: a chunk must lie wholly inside |
+| `mode` | `dryRun` (default) or `apply` |
+| `keep` | A chunk that holds blocks that are not natural terrain: `refuse` the call (default), `skip` it, or `off`. `natural` adds names or patterns (`mod:*`) |
+| `nearPlayers` | `wait` (default) or `replace` a chunk a player has loaded |
+| `waitSeconds` | 0–600, default 60: how long chunks with a player near are retried |
+| `light` | `source` or `recompute`. Default: the file's light where it says its light is done |
+| `expect` | `{manifest}`: an export's manifest in the source. A chunk changed in the world since then follows `onChanged`: `skip` (default), `refuse` or `replace` |
+| `backup`, `verify` | Default true |
+
+**Ids are matched by name.** Every block and biome id is mapped to this server's through the
+source's registry. A block or biome that a selected chunk uses and this server lacks refuses the whole
+call before anything is written, naming them; so does a meta that is not a state of its block. With
+no biome table, biome ids are taken as they are, and `remap.biomes` says `asIs`.
+
+**What is compared.** Each chunk's digest covers its blocks (as the game holds them, so two metas of
+one state are the same), its biomes, and its tile entities' positions and ids. A tile entity's data
+is not compared: the game fills in fields of its own when it loads one. A chunk already as the source
+has it is `unchanged` and is not written, so calling again costs little.
+
+**How it writes.** At `regions.chunksPerTick` chunks a tick, waiting while the server is not healthy.
+A loaded chunk is replaced in place: its tile entities are removed properly and the source's created,
+its pending block ticks dropped, and its players sent it again. A chunk not loaded, with no player
+near, is built beside the world and handed to the game's own saver. One with entities saved in it is
+loaded and replaced in place, so the entities stay. Entities in the source are not imported. Imported
+chunks are marked populated, so the game does not decorate them again.
+
+**Players.** A chunk a player has loaded waits, retried each second for `waitSeconds`. What is still
+waiting is returned as `pendingChunks: [{chunk: [x, z], near: [names]}]` (up to 64), and `pending > 0`
+is not an error: call again later.
+
+**Backup and verify.** Before each chunk is replaced, its old data goes into a backup,
+`<world>/mcmcp-undo-regions/<id>/`, which [`server_undo`](#server_undo) lists (kind `regions`) and
+restores, and nothing deletes on its own. After writing, each chunk is read back and its digest
+compared with the source's.
+
+A dry run returns `{region, mode, dimension, chunks: {inFile, selected, changed, new, unchanged,
+keptNonNatural, malformed}, blocksByMod, tileEntities: {lost, lostIds, incoming, unknownIds},
+remap: {changedIds, biomes}, refusals?}` and the lists. An apply returns `{region, mode,
+chunks: {selected, replaced, created, unchanged, keptNonNatural, pending, failed},
+pendingChunks, tileEntities: {removed, added}, entitiesIgnored, backup: {id, chunks, bytes},
+verify: {checked, mismatched}, ms}`. `backup` counts what this call added, also when it adds to a
+shared `backupId`. A region file whose chunks cannot be read at all (a damaged header) is a tool
+error. Refused in a Cubic Chunks world, and while saving is off.
+
+#### `server_regen_chunks`
+
+:material-alert: Destructive · `chunks` required · optional `dimension`, `mode`, `keep`, `natural`, `populate`, `nearPlayers`, `waitSeconds`, `backup`
+
+Puts chunks back as the world's own generator makes them: for clearing a broken generator patch. Up
+to 256 chunks a call (`server_job_submit {kind: "regen_chunks"}` for more). The same safety as
+[`server_import_regions`](#server_import_regions): `mode` `dryRun` (default) or `apply`, `keep`
+`refuse` by default, chunks with a player near wait, and a backup `server_undo` restores. Chunks
+never generated are left to the game.
+
+It writes terrain only. With `populate: false` (the default) the chunk is marked populated and stays
+bare of trees, ores and mod decoration. With `populate: true` it is left unpopulated, and the game's
+own population pass decorates it the next time it loads beside its neighbours, which writes up to 16
+blocks into the +x and +z neighbours, as all population does.
 
 #### `server_get_tile_entities`
 
@@ -2430,7 +2673,23 @@ the clock does not grow the save without limit.
 What to delete is decided from an index kept in memory, so a write's cost does not grow with the
 number of points in the world.
 
-`server_set_blocks`, `server_apply_ops` and `server_copy_structure` take `undo: false` to leave no
+[`server_set_biomes`](#server_set_biomes) leaves points of `kind: "biomes"`, listed with their `columns`
+(and `blocks: 0`). A restore of one holds the chunks its columns lie in (with `load: true`), refuses
+where a column's biome has changed since unless `force: true`, and sends the chunks again to the
+players who have them.
+
+[`server_import_regions`](#server_import_regions) and [`server_regen_chunks`](#server_regen_chunks)
+leave backups of `kind: "regions"` (ids `r<ms>`), listed with their `chunks`, area and `bytes`. They
+are kept in `<world>/mcmcp-undo-regions/`, count toward none of the limits above, and are never
+deleted on their own ([`game_storage`](#game_storage) kind `regionUndo` expires them). A restore
+imports every region file of the backup back, whole, and leaves a backup of its own (`undoPoint`).
+It has no `force`: chunks are put back as they were. Chunks the import created where there were none
+are left (`createdLeft`). A backup a large job made may take more than one call: each call restores
+regions for up to four minutes, records which are done, and returns `complete: false` with `next`
+saying to call again with the same `id`; every call adds to the one restore backup. Through the
+companion a restore needs `mcmcp.companion.regions` as well as `write`.
+
+`server_set_blocks`, `server_apply_ops`, `server_copy_structure` and `server_set_biomes` take `undo: false` to leave no
 undo point, for a writer that keeps its own restore records; a job passes it to each part. It is
 ignored for a player's calls through the companion, which always leave a point.
 
@@ -2555,7 +2814,10 @@ face: 0.5 on two axes, and 0 or 1 on the face's own axis.
 border is in another chunk. `load: true` holds that chunk too. If it is still not loaded when the click
 is made, nothing is clicked: the call is a tool error with `refused: "unloadedNeighbour"`,
 `chunk: [chunkX, chunkZ]`, the cell as `beside` and a `message`. Pass `load: true`, or hold the area
-with [`server_keep_loaded`](#server_keep_loaded). Left to run, the use would load or generate that
+with [`server_keep_loaded`](#server_keep_loaded). A chunk that was never generated is refused as
+`ungeneratedNeighbour` (or, for the clicked block's own chunk, with a message that says so):
+`load: true` and holds never generate, so generate it with
+[`server_pregen_chunks`](#server_pregen_chunks) or bring a player within view distance. Left to run, the use would load or generate that
 chunk itself, and a block it placed there would be in neither `changed` nor the undo point. A plain
 block item used on a replaceable block (tall grass, a snow layer) places into the clicked cell, so it
 is not refused.
@@ -2605,7 +2867,12 @@ itself and the rest of the batch goes on. Its entry is
 `{x, y, z, result: "refused", refused: "unloaded", chunk: [chunkX, chunkZ], i}` when the clicked
 block's chunk is not loaded, and `refused: "unloadedNeighbour"` when the chunk of the cell on the
 clicked face is not. Such a use is counted in `refused`, never in `changed`, and leaves nothing in
-the undo point. The reply then carries one `unloadedHint`. Read the entries by `i`, and run those uses
+the undo point. A chunk that was never generated is told apart, as `refused: "ungenerated"` or
+`"ungeneratedNeighbour"`: `load: true` and holds never generate, so passing them again changes
+nothing. Generate those chunks with [`server_pregen_chunks`](#server_pregen_chunks), or bring a
+player within view distance, first. The reply then carries one `unloadedHint` that says which kinds it
+met and what to do about each, and with `load: true` the usual `chunks` block, whose `ungenerated`
+counts the chunks that could not be loaded. Read the entries by `i`, and run the `unloaded` uses
 again with `load: true` or with the area held by [`server_keep_loaded`](#server_keep_loaded). A plain
 block item used on a replaceable block (tall grass, a snow layer) places into the clicked cell, so it
 is not refused for its neighbour. In that one case the neighbour is not read, and with `readBack` it
@@ -3125,6 +3392,12 @@ Singleplayer or remote, server address, latency, and the player list.
 Worth its own tool: singleplayer versus a shared server changes what a model should assume about
 permissions, other people, and how reversible its actions are.
 
+`otherConnections`, present only when there are any, lists every other connection the client has
+open, each with `address`, `local` and `state` (`login` or `play`): a login still in progress, or a
+server connection left running behind the world. Such a connection is still logged in and its packets
+still reach the client; a world loaded over a multiplayer one used to leave exactly that behind, with
+the server's clock fighting the world's (#255). `client_world_leave` closes them.
+
 ### Input
 
 All input goes through `KeyBinding` state — the same path the keyboard handler uses — so it is subject
@@ -3500,7 +3773,9 @@ A step fails when its tool reports an error or an expectation does not match. By
 sequence stops there and returns `nextIndex`; `stop_on_fail: false` runs on. The first failure
 is repeated at the top of the reply as `firstError`, so a loop that reads only each step's
 `result` cannot miss it, and is sent as a warning log message, which the orchestrator app shows
-under the game's messages. Progress counts finished steps and names the one running; the last
+under the game's messages. A step the client was too busy for keeps its `busy` block beside its
+`error`. A click that was delivered and then left the client busy (a world starting) is not a
+failure: it passes with `clientBusy` (see `client_gui_click`). Progress counts finished steps and names the one running; the last
 report sums up the run (`21 ran: 20 passed, 1 failed`). Every step is checked
 before any runs — the tool exists and may be a step, and every argument is one it declares — so a
 misspelt argument in a late step changes nothing.
@@ -3618,6 +3893,13 @@ camera included. A move that fails is listed in `failed` for that view, and the 
 player again. A view that fails is listed in `failed` with its error, and the sheets are made of the
 frames that rendered, rather than the whole call failing. If the return home fails, the call is an
 error that still lists the sheets.
+
+**While a world starts or stops.** The client thread draws no frame and runs no task for the seconds
+the integrated server takes to start or to save and stop. A screenshot that lands then is a busy tool
+error, not a bare timeout: it says the client is busy (`busy.clientBusy`: `world loading` or `world
+stopping`, `busy.reason: "client_world_changing"`) and that nothing was captured, with
+`busy.retryAfterMs`. Wait with `client_wait` (`worldLoaded`, or `screenOpen` for the main menu after a
+leave) and take it again. Inside a `client_sequence` the failed step carries the same `busy` block.
 
 **A burst.** `burst: {count, interval_ticks}` saves `count` frames (2-32), one every `interval_ticks`
 (1-40, at 50 ms a tick) from the first, as `<name>_1.png` onwards, and returns `shots`: each one's
@@ -4203,6 +4485,15 @@ as soon as it does; `waitedMs` says how long it took. It defaults to 1000 on the
 and terrain screens and 0 elsewhere. A reply where the screen did not change carries a `note` saying
 it is as of that moment. `client_gui_click_at` takes the same argument.
 
+**A click that keeps the client busy.** "Play Selected World" starts the integrated server inside the
+click's own handler, and the client thread then runs nothing else for seconds, so the look at the
+screen afterwards cannot run. When the click itself was delivered (its press reached the screen, as
+the click's own progress records), the reply is ok and carries `clientBusy` in place of the screen
+after it: `world loading` or `world stopping` when the game shows that, otherwise `the click's own
+handler is still running` or `client thread busy`. A `client_sequence` with `stop_on_fail` goes on to
+its next step, which is usually `client_wait` with `waitFor: "worldLoaded"`. A click whose press never
+reached the screen still fails. The same holds for `client_gui_click_at`.
+
 #### `client_gui_text`
 
 Requires `permissions.allowPlayerControl` · `text` required · optional `index`, `clear`, `submit`
@@ -4408,10 +4699,26 @@ reply says so.
 
 Requires `permissions.allowPlayerControl` · `screen`, optional `text`, `modId`
 
-Opens a vanilla screen for the other `client_gui_*` tools to drive: `pause` (the Escape menu, which
-pauses singleplayer), `options`, `sound`, `controls`, `video`, or `chat`, prefilled with `text`.
-`pause` and `chat` need a world. The options screens return to whatever was open, or to the game, on
-Done.
+Opens a screen for the other `client_gui_*` tools to drive, made exactly as the button that opens
+it makes it, with the screen open now as its parent where it takes one, and shown through `displayGuiScreen` so
+Forge's `GuiOpenEvent` fires and a mod that replaces the screen still does.
+
+| Where | Screens |
+| --- | --- |
+| In a world | `pause` (the Escape menu, which pauses singleplayer), `chat` (prefilled with `text`), `advancements`, `statistics`, `lan` (your own world, not yet open to LAN) |
+| With no world | `main`, `singleplayer` (the world list), `multiplayer` (the server list) |
+| Anywhere | `options`, `sound`, `controls`, `video`, `language`, `resource_packs`, `skin`, `chat_options`, `mods`, `mod_config` |
+
+A screen opened where it does not belong is refused as a tool error that says why. The main-menu
+screens are refused over a world, and while a connection is open, because their own buttons start a
+world or a connection without leaving the one running: leave first with `client_world_leave`, which
+ends on the main menu. Screens return to whatever was open, or to the game, on Done.
+
+`video` goes through the Options screen: it opens Options and presses its Video Settings button, so
+a mod that swaps the video screen there (Celeritas does it in `GuiOptions.actionPerformed`) shows the
+screen a player of that pack sees. Its Done therefore returns to Options. `via` says
+`options button`, or `direct` when the open Options screen was not vanilla's and vanilla's Video
+Settings was made directly instead.
 
 `mods` opens Forge's mod list, and `mod_config` with `modId` opens that mod's own Config screen,
 made by its `IModGuiFactory` exactly as the mod list's Config button makes it. The reply is an
@@ -4546,7 +4853,8 @@ game has.
 
 The folder name is made from `name` the way the game's own screen makes it: characters a file name cannot hold are replaced, and it is cut to 64.
 
-Create a world and load it. Marked destructive because it writes a save directory that leaving the
+Create a world and load it, leaving any world or connection first as
+[`client_world_load`](#client_world_load) does. Marked destructive because it writes a save directory that leaving the
 world does not undo. An existing save is never overwritten — the folder gets a suffix, and the reply
 says which was used.
 
@@ -4560,6 +4868,16 @@ Requires `permissions.allowPlayerControl` · `folderName` required · optional `
 Marked destructive: it leaves the current world, and `onModMismatch: "continue"` can lose blocks and items. A `folderName` that is a path rather than a save's folder is refused.
 
 Load an existing world, leaving any current one first.
+
+**Everything open is left first**, the way the pause menu's Disconnect button leaves it and more:
+every connection other than the world's own is closed (a login still in progress included), then
+the quit is sent, the integrated server waited for, and the world unloaded; anything still open is
+then closed too, each close waiting for the channel to shut. `leftFirst` in the reply says what was
+there (`world`, `otherConnections`). Without the quit, a multiplayer connection stayed logged in
+behind the new world: its packets are handled on Netty's thread whoever holds the connection, so the
+server's time updates flickered the singleplayer sky, and a later `client_world_leave` could not reach
+it because nothing in the game held it any more (#255). `client_world_create` and `client_connect`
+leave the same way.
 
 A world saved with a different set of mods makes Forge stop the load and ask whether to continue.
 `onModMismatch` says what to do about that: `report` (the default) leaves the question up for an
@@ -4584,6 +4902,10 @@ Requires `permissions.allowPlayerControl` · no arguments
 Back to the main menu, saving on the way out. On a multiplayer server it is a normal disconnect, so
 it is also the counterpart of [`client_connect`](#client_connect).
 
+It also closes a login still in progress and any connection left open behind a world (see
+`otherConnections` in [`client_connection_info`](#client_connection_info)), with or without a world
+loaded; `closedConnections` counts them.
+
 #### `client_connect`
 
 Requires `permissions.allowPlayerControl` · `address`, optional `radius` (0–4, default 2),
@@ -4591,7 +4913,8 @@ Requires `permissions.allowPlayerControl` · `address`, optional `radius` (0–4
 
 Joins a multiplayer server by address (`host` or `host:port`), and returns once the player is in the
 world and every chunk within `radius` of them has arrived. Any world or server the client is in is
-left first, and it works from any screen. It does not go through the server list, so it is
+left first, every other connection closed as `client_world_load` closes them (`closedConnections`),
+and it works from any screen. It does not go through the server list, so it is
 unaffected by mods that replace the multiplayer screen.
 
 On success it returns `connected`, `position`, `elapsedMillis`, `playerCount` and up to 50 names in

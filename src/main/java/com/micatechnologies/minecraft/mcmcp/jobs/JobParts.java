@@ -45,7 +45,15 @@ public final class JobParts {
         {"surface", "server_get_blocks"},
         // Expanded to ops when submitted (it needs the world's components), then run as an op replay.
         {"build", "server_apply_ops"},
+        // Whole chunks (#260): a region file a part, sharing one backup; an export a region a part; a
+        // regeneration a square of at most 256 chunks a part.
+        {"import_regions", "server_import_regions"},
+        {"export_regions", "server_export_regions"},
+        {"regen_chunks", "server_regen_chunks"},
     };
+
+    /** A regeneration part is at most this many chunks on a side: the 256 one call takes. */
+    static final int REGEN_PART_SIDE = 16;
 
     /** A pregeneration part is at most this many chunks on a side: about a region file's quarter. */
     static final int PREGEN_PART_SIDE = 16;
@@ -147,6 +155,12 @@ public final class JobParts {
             }
             case "pregen":
                 return splitPregen(args);
+            case "import_regions":
+                return splitRegions(args, true);
+            case "export_regions":
+                return args.has("regions") ? splitRegions(args, false) : splitChunkBox(args, 32, "export_regions");
+            case "regen_chunks":
+                return splitChunkBox(args, REGEN_PART_SIDE, "regen_chunks");
             default:
                 throw new IllegalArgumentException("'kind' is one of " + kindList() + ".");
         }
@@ -281,6 +295,100 @@ public final class JobParts {
                 part.addProperty("toX", (toCX << 4) + 15);
                 part.addProperty("toZ", (toCZ << 4) + 15);
                 parts.add(new Part(parts.size(), part, 0, -1, null));
+            }
+        }
+        return parts;
+    }
+
+    /**
+     * One part a region file, each with {@code region: [rx, rz]} for an import or {@code regions:
+     * [[rx, rz]]} for an export, in the order given.
+     */
+    private static List<Part> splitRegions(JsonObject args, boolean importing) {
+        JsonArray regions = Json.getArray(args, "regions");
+        if (regions == null || regions.size() == 0) {
+            throw new IllegalArgumentException("A region job needs 'regions', [[rx, rz], ...] (an import from an "
+                + "inbox group lists the group's region files when it is left out).");
+        }
+        if (regions.size() > MAX_PARTS) {
+            throw new IllegalArgumentException(regions.size() + " regions are more than one job runs (" + MAX_PARTS
+                + "). Submit them as several jobs.");
+        }
+        List<Part> parts = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (JsonElement element : regions) {
+            if (!element.isJsonArray() || element.getAsJsonArray().size() != 2) {
+                throw new IllegalArgumentException("Each of 'regions' is [rx, rz].");
+            }
+            JsonArray region = element.getAsJsonArray();
+            int rx;
+            int rz;
+            try {
+                rx = region.get(0).getAsInt();
+                rz = region.get(1).getAsInt();
+            }
+            catch (RuntimeException e) {
+                throw new IllegalArgumentException("Each of 'regions' is [rx, rz], two whole numbers.");
+            }
+            if (!seen.add(rx + "," + rz)) {
+                continue;
+            }
+            JsonArray one = new JsonArray();
+            one.add(rx);
+            one.add(rz);
+            JsonObject part = copy(args);
+            part.remove("regions");
+            if (importing) {
+                part.add("region", one);
+            }
+            else {
+                JsonArray list = new JsonArray();
+                list.add(one);
+                part.add("regions", list);
+            }
+            JsonObject where = new JsonObject();
+            where.add("region", one);
+            parts.add(new Part(parts.size(), part, 0, -1, where));
+        }
+        return parts;
+    }
+
+    /** A box of chunks ({@code chunks: {x, z, toX, toZ}}) cut into squares of {@code side} chunks, grid-aligned. */
+    private static List<Part> splitChunkBox(JsonObject args, int side, String kind) {
+        JsonObject box = Json.getObject(args, "chunks");
+        if (box == null || !box.has("x") || !box.has("z")) {
+            throw new IllegalArgumentException("A " + kind + " job needs 'chunks', {x, z, toX, toZ} in chunk "
+                + "coordinates" + ("export_regions".equals(kind) ? ", or 'regions'." : "."));
+        }
+        int x = Json.getInt(box, "x", 0);
+        int z = Json.getInt(box, "z", 0);
+        int toX = Json.getInt(box, "toX", x);
+        int toZ = Json.getInt(box, "toZ", z);
+        int minX = Math.min(x, toX);
+        int maxX = Math.max(x, toX);
+        int minZ = Math.min(z, toZ);
+        int maxZ = Math.max(z, toZ);
+        long across = ((long) maxX - minX) / side + 1;
+        long down = ((long) maxZ - minZ) / side + 1;
+        if (across * down > MAX_PARTS) {
+            throw new IllegalArgumentException("That box makes more than " + MAX_PARTS + " parts, which is more than "
+                + "one job runs. Submit it as several jobs over smaller boxes.");
+        }
+        List<Part> parts = new ArrayList<>();
+        for (long tz = Math.floorDiv(minZ, side); tz * side <= maxZ; tz++) {
+            for (long tx = Math.floorDiv(minX, side); tx * side <= maxX; tx++) {
+                if (parts.size() >= MAX_PARTS) {
+                    throw new IllegalArgumentException("That box makes more than " + MAX_PARTS + " parts, which is "
+                        + "more than one job runs. Submit it as several jobs over smaller boxes.");
+                }
+                JsonObject piece = new JsonObject();
+                piece.addProperty("x", (int) Math.max(minX, tx * side));
+                piece.addProperty("z", (int) Math.max(minZ, tz * side));
+                piece.addProperty("toX", (int) Math.min(maxX, tx * side + side - 1));
+                piece.addProperty("toZ", (int) Math.min(maxZ, tz * side + side - 1));
+                JsonObject part = copy(args);
+                part.add("chunks", piece);
+                parts.add(new Part(parts.size(), part, 0, -1, piece));
             }
         }
         return parts;
@@ -441,12 +549,92 @@ public final class JobParts {
         return new Part(index, part, 0, -1, region);
     }
 
-    private static JsonObject copy(JsonObject args) {
+    public static JsonObject copy(JsonObject args) {
         JsonObject copy = new JsonObject();
         for (Map.Entry<String, JsonElement> entry : args.entrySet()) {
             copy.add(entry.getKey(), entry.getValue());
         }
         return copy;
+    }
+
+    /** The region kinds' nested counts, summed across parts. */
+    private static final String[] REGION_COUNTS = {"chunks", "tileEntities", "verify", "backup", "blocksByMod"};
+    /** The region kinds' chunk lists, kept across parts. */
+    private static final String[] REGION_LISTS = {"pendingChunks", "failedChunks", "mismatchedChunks",
+        "malformedChunks", "keptChunks", "changedSinceExportChunks", "files"};
+
+    /** Whether a kind is one of the whole-chunk kinds, whose results nest their counts. */
+    static boolean isRegionKind(String kind) {
+        return "import_regions".equals(kind) || "export_regions".equals(kind) || "regen_chunks".equals(kind);
+    }
+
+    /**
+     * As {@link #fold(JsonObject, JsonArray, JsonObject, int)}, and for the whole-chunk kinds their nested
+     * counts summed too ({@code chunks.replaced}, {@code backup.bytes} ...), their chunk lists kept, and
+     * the backup's id kept once as the job's undo point.
+     */
+    static void fold(String kind, JsonObject totals, JsonArray lists, JsonObject result, int opOffset) {
+        fold(totals, lists, result, opOffset);
+        if (!isRegionKind(kind)) {
+            return;
+        }
+        for (String name : REGION_COUNTS) {
+            JsonObject nested = Json.getObject(result, name);
+            if (nested == null) {
+                continue;
+            }
+            JsonObject sums = Json.getObject(totals, name);
+            if (sums == null) {
+                sums = new JsonObject();
+                totals.add(name, sums);
+            }
+            for (Map.Entry<String, JsonElement> entry : nested.entrySet()) {
+                JsonElement value = entry.getValue();
+                if (!value.isJsonPrimitive()) {
+                    continue;
+                }
+                if (value.getAsJsonPrimitive().isNumber()) {
+                    JsonElement before = sums.get(entry.getKey());
+                    double sum = (before == null || !before.isJsonPrimitive() ? 0.0D : before.getAsDouble())
+                        + value.getAsDouble();
+                    sums.add(entry.getKey(), sum == Math.rint(sum) ? new JsonPrimitive((long) sum)
+                        : new JsonPrimitive(sum));
+                }
+                else if (!sums.has(entry.getKey())) {
+                    // A backup's id: the same in every part.
+                    sums.add(entry.getKey(), value);
+                }
+            }
+        }
+        for (String name : REGION_LISTS) {
+            JsonArray list = Json.getArray(result, name);
+            if (list == null) {
+                continue;
+            }
+            for (JsonElement item : list) {
+                if (lists.size() >= MAX_LISTED) {
+                    return;
+                }
+                if (item.isJsonObject()) {
+                    JsonObject copy = copy(item.getAsJsonObject());
+                    copy.addProperty("list", name);
+                    lists.add(copy);
+                }
+            }
+        }
+        JsonObject backup = Json.getObject(result, "backup");
+        String id = backup == null ? null : Json.getString(backup, "id", null);
+        if (id != null && lists.size() < MAX_LISTED) {
+            for (JsonElement item : lists) {
+                if (item.isJsonObject() && id.equals(Json.getString(item.getAsJsonObject(), "undoPoint", null))) {
+                    return;
+                }
+            }
+            JsonObject undo = new JsonObject();
+            undo.addProperty("list", "undoPoints");
+            undo.addProperty("undoPoint", id);
+            lists.add(undo);
+        }
     }
 
     /** List fields of a part's result worth keeping across parts, at most this many items in all. */

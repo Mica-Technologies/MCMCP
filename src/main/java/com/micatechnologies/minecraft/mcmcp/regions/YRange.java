@@ -8,7 +8,8 @@ import javax.annotation.Nullable;
  * <p>Vanilla's is 0 to 255. A Cubic Chunks world's runs from its own bottom to its own top, a billion
  * blocks either way by default, so no tool may take 0-255 for granted: a read clamped there saw nothing
  * above or below it, and a write there was refused. Every tool asks its world for its range instead
- * ({@code tools/WorldHeight}) and clamps or refuses against that.
+ * ({@code tools/WorldHeight}) and clamps or refuses against that. Reads and writes reach all of it: cells
+ * are keyed by {@link CellKey}, which keeps every y (#253).
  *
  * <p>Pure: no Minecraft class.
  */
@@ -16,13 +17,6 @@ public final class YRange {
 
     /** A vanilla world's: sixteen sections of sixteen. */
     public static final YRange VANILLA = new YRange(0, 255);
-
-    /**
-     * The y a cell keeps when it is packed into one long as {@code BlockPos.toLong} packs it, in 12 bits:
-     * how undo points, targets and a write's own bookkeeping key cells. A write outside it would share a
-     * key with a cell 4,096 blocks away, so writes are held to it ({@link #writable}). Reads are not.
-     */
-    public static final YRange PACKED = new YRange(-2048, 2047);
 
     public final int min;
     public final int max;
@@ -42,19 +36,6 @@ public final class YRange {
     /** {@code y} moved into the range. */
     public int clamp(long y) {
         return (int) Math.max(min, Math.min(max, y));
-    }
-
-    /**
-     * The part of this range a write may reach: all of it in vanilla, and in a taller world the part
-     * inside {@link #PACKED}.
-     */
-    public YRange writable() {
-        int low = Math.max(min, PACKED.min);
-        int high = Math.min(max, PACKED.max);
-        if (low == min && high == max) {
-            return this;
-        }
-        return low > high ? new YRange(PACKED.min, PACKED.min) : new YRange(low, high);
     }
 
     /** Whether this is vanilla's 0 to 255, which is how most worlds are and what messages may assume. */

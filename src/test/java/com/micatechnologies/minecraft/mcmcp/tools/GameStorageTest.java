@@ -90,9 +90,30 @@ class GameStorageTest {
     void anEmptyGameFolderReportsNothingRatherThanFailing() throws IOException {
         File game = Files.createTempDirectory("mcmcp-storage").toFile();
         JsonArray rows = GameStorage.usage(game);
-        assertEquals(5, rows.size());
+        assertEquals(8, rows.size());
         assertEquals(0, row(rows, "dumps").get("items").getAsInt());
         assertFalse(row(rows, "dumps").has("oldestMs"));
+    }
+
+    @Test
+    void regionBackupsUploadsAndExportsCountAFolderAnItemAndExpireWhole() throws IOException {
+        File game = Files.createTempDirectory("mcmcp-storage").toFile();
+        file(new File(game, "world/mcmcp-undo-regions/r1/region"), "r.0.0.mca", 400, NOW - 10 * DAY);
+        file(new File(game, "world/mcmcp-undo-regions/r1"), "manifest.json", 100, NOW - 10 * DAY);
+        file(new File(game, "world/mcmcp-undo-regions/r2"), "manifest.json", 50, NOW - DAY);
+        file(new File(game, "mcmcp/inbox/local/regions-a"), "r.0.0.mca", 70, NOW - 10 * DAY);
+        file(new File(game, "mcmcp/export/e1/region"), "r.0.0.mca", 30, NOW - DAY);
+        JsonArray rows = GameStorage.usage(game);
+        assertEquals(2, row(rows, "regionUndo").get("items").getAsInt());
+        assertEquals(550, row(rows, "regionUndo").get("bytes").getAsLong());
+        assertEquals(1, row(rows, "inbox").get("items").getAsInt());
+        assertEquals(1, row(rows, "exports").get("items").getAsInt());
+
+        JsonObject expired = GameStorage.expire(game, "regionUndo", 5, NOW);
+        assertEquals(1, expired.get("removed").getAsLong());
+        assertEquals(500, expired.get("bytes").getAsLong());
+        assertFalse(new File(game, "world/mcmcp-undo-regions/r1").exists());
+        assertTrue(new File(game, "world/mcmcp-undo-regions/r2").exists());
     }
 
     @Test

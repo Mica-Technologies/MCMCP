@@ -623,7 +623,7 @@ public final class ServerBiomeTools {
      */
     @Nullable
     @SuppressWarnings("unchecked")
-    private static Map<ChunkPos, NBTTagCompound> pendingOf(ChunkProviderServer provider) {
+    static Map<ChunkPos, NBTTagCompound> pendingOf(ChunkProviderServer provider) {
         if (!(provider.chunkLoader instanceof AnvilChunkLoader) || !findSaverFields()) {
             return null;
         }
@@ -639,7 +639,7 @@ public final class ServerBiomeTools {
     /** The chunks the save thread is writing right now, or null. */
     @Nullable
     @SuppressWarnings("unchecked")
-    private static Set<ChunkPos> beingSavedOf(ChunkProviderServer provider) {
+    static Set<ChunkPos> beingSavedOf(ChunkProviderServer provider) {
         if (!(provider.chunkLoader instanceof AnvilChunkLoader) || !findSaverFields()) {
             return null;
         }
@@ -674,7 +674,7 @@ public final class ServerBiomeTools {
 
     /** A chunk NBT's {@code Level} biome ids, -1 unset, or null when it has none. */
     @Nullable
-    private static int[] nbtBiomes(NBTTagCompound level) {
+    static int[] nbtBiomes(NBTTagCompound level) {
         if (level.hasKey("Biomes", 11)) {
             return level.getIntArray("Biomes");
         }

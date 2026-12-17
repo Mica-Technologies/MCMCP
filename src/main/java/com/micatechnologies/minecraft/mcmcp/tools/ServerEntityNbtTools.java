@@ -253,7 +253,9 @@ public final class ServerEntityNbtTools {
         }
         final Set<Long> chunks = ChunkKeys.box((int) Math.floor(cx - radius), (int) Math.floor(cz - radius),
             (int) Math.floor(cx + radius), (int) Math.floor(cz + radius));
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+        // In a cubic world, load: true loads the cubes the search's sphere reaches: an entity is kept in its cube (#252).
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+            ServerChunkTools.cubesOfBox(context, (int) Math.floor(cy - radius), (int) Math.floor(cy + radius)), outcome -> {
             JsonObject json = context.onGameThread(() -> {
                 WorldServer world = ServerWorldTools.requireWorld(dimension);
                 AxisAlignedBB box = new AxisAlignedBB(cx - radius, cy - radius, cz - radius,

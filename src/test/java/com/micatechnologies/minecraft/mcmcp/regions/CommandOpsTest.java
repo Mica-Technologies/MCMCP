@@ -87,13 +87,39 @@ class CommandOpsTest {
         assertEquals(6, overlay.get(-1, 70, -1), "the last write wins");
         assertEquals(0, overlay.get(-1, 71, -1));
         List<int[]> seen = new ArrayList<>();
-        for (long key : overlay.sectionsBottomUp()) {
+        for (SectionKey key : overlay.sectionsBottomUp()) {
             overlay.visit(key, (x, y, z, v) -> seen.add(new int[] {x, y, z, v}));
         }
         assertEquals(3, seen.size());
         assertEquals(3, seen.get(0)[1], "the lowest section comes first");
         assertEquals(-300, seen.get(2)[0]);
         assertEquals(17, seen.get(2)[2], "negative and positive coordinates survive the section key");
+    }
+
+    @Test
+    void anOverlayKeepsTwoCellsApartHoweverFarApartInYTheyAre() {
+        // A packed section key kept 12 bits of section y; a cell key kept 12 bits of y. Neither does now (#253).
+        CellOverlay overlay = new CellOverlay();
+        overlay.set(5, 100, 5, 1);
+        overlay.set(5, 100 + 4096, 5, 2);
+        overlay.set(5, 100 + 65_536, 5, 3);
+        overlay.set(5, -70_000, 5, 4);
+        overlay.set(29_999_984, 1_000_000_000, -29_999_984, 5);
+        assertEquals(5, overlay.cells());
+        assertEquals(5, overlay.sectionCount());
+        assertEquals(1, overlay.get(5, 100, 5));
+        assertEquals(2, overlay.get(5, 100 + 4096, 5));
+        assertEquals(3, overlay.get(5, 100 + 65_536, 5));
+        assertEquals(4, overlay.get(5, -70_000, 5));
+        assertEquals(5, overlay.get(29_999_984, 1_000_000_000, -29_999_984));
+        List<int[]> seen = new ArrayList<>();
+        for (SectionKey key : overlay.sectionsBottomUp()) {
+            overlay.visit(key, (x, y, z, v) -> seen.add(new int[] {x, y, z, v}));
+        }
+        assertEquals(-70_000, seen.get(0)[1], "bottom up, the deepest first");
+        assertEquals(1_000_000_000, seen.get(4)[1]);
+        assertEquals(29_999_984, seen.get(4)[0]);
+        assertEquals(-29_999_984, seen.get(4)[2]);
     }
 
     @Test

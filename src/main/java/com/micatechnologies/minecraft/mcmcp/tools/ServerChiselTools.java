@@ -163,7 +163,7 @@ public final class ServerChiselTools {
                 args, defaultStart));
         }
         final int dimension = context.getInt("dimension", 0);
-        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension).writable();
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension);
         for (Job job : jobs) {
             if (!height.contains(job.pos.getY())) {
                 return ToolResult.error("y must be " + height.describe() + "; got " + job.pos.getY() + " at "
@@ -176,8 +176,14 @@ public final class ServerChiselTools {
         int minZ = Integer.MAX_VALUE;
         int maxX = Integer.MIN_VALUE;
         int maxZ = Integer.MIN_VALUE;
+        // In a cubic world, load: true loads the cubes the blocks are in (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder jobCubes =
+            ServerChunkTools.cubeBuilder(context);
         for (Job job : jobs) {
             chunks.add(ChunkKeys.ofBlock(job.pos.getX(), job.pos.getZ()));
+            if (jobCubes != null) {
+                jobCubes.cell(job.pos.getX(), job.pos.getY(), job.pos.getZ());
+            }
             minX = Math.min(minX, job.pos.getX());
             minZ = Math.min(minZ, job.pos.getZ());
             maxX = Math.max(maxX, job.pos.getX());
@@ -185,7 +191,8 @@ public final class ServerChiselTools {
         }
         final int[] area = UndoPoints.imageArea(minX, minZ, maxX, maxZ);
 
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+            ServerChunkTools.built(jobCubes), outcome -> {
             final UndoPoints.Recorder recorder = dryRun ? null : ServerUndoTools.start(context, jobs.size() == 1);
             final BufferedImage beforeImage = recorder == null ? null : ServerUndoTools.drawImage(context, dimension, area);
             JsonObject json = context.onGameThread(() -> {

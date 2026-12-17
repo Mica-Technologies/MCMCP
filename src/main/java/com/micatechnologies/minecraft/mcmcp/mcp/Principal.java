@@ -43,6 +43,12 @@ public final class Principal {
      * because the log holds what every player said and did, not only the caller.
      */
     public static final String CLASS_LOGS = "logs";
+    /**
+     * Whole-chunk work on region data: server_import_regions, server_export_regions,
+     * server_regen_chunks and game_put_file (#260). Its own class because one call replaces up to a
+     * region file of chunks, and nobody holds it until an operator grants it.
+     */
+    public static final String CLASS_REGIONS = "regions";
     /** Naming a player other than oneself in a tool that takes one. */
     public static final String CLASS_OTHERS = "others";
     /** Running a command with the server console's authority instead of one's own. */

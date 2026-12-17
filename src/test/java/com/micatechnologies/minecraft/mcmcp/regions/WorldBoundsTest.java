@@ -36,12 +36,15 @@ class WorldBoundsTest {
 
     @Test
     void aTallerWorldTakesItsOwnYAndStillRefusesPastIt() {
-        YRange tall = new YRange(-2048, 2047);
+        // A Cubic Chunks world's default range: every y in it is a cell's, written as well as read (#253).
+        YRange tall = new YRange(-(1 << 30), (1 << 30) - 1);
         assertNull(WorldBounds.refusal("Cell 1", 0, 256, 0, tall));
         assertNull(WorldBounds.refusal("Cell 1", 0, -700, 0, tall));
-        String refusal = WorldBounds.refusal("Cell 1", 0, 2048, 0, tall);
+        assertNull(WorldBounds.refusal("Cell 1", 0, 2048, 0, tall), "past the 12 bits of y a packed key kept");
+        assertNull(WorldBounds.refusal("Cell 1", 0, -70_000, 0, tall));
+        String refusal = WorldBounds.refusal("Cell 1", 0, 1L << 30, 0, tall);
         assertNotNull(refusal);
-        assertTrue(refusal.contains("-2048 to 2047"), refusal);
+        assertTrue(refusal.contains("-1073741824 to 1073741823"), refusal);
         // The horizontal check is the same in every world.
         assertNotNull(WorldBounds.refusal("Cell 1", WorldBounds.MAX_HORIZONTAL + 1L, 64, 0, tall));
     }

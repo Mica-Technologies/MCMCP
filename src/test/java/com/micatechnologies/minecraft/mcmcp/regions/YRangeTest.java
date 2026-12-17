@@ -5,7 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -32,11 +31,6 @@ class YRangeTest {
     }
 
     @Test
-    void aVanillaWorldCanBeWrittenWhereverItCanBeRead() {
-        assertSame(YRange.VANILLA, YRange.VANILLA.writable());
-    }
-
-    @Test
     void aCubicWorldTakesYFarAboveAndBelowVanilla() {
         assertFalse(CUBIC.isVanilla());
         assertTrue(CUBIC.contains(-5000));
@@ -49,15 +43,16 @@ class YRangeTest {
     }
 
     @Test
-    void aCubicWorldIsWrittenOnlyWhereAPackedCellKeyCanTellTwoYApart() {
-        // Undo points, targets and a write's own bookkeeping key a cell in BlockPos.toLong's 12 bits of y.
-        YRange writable = CUBIC.writable();
-        assertEquals(new YRange(-2048, 2047), writable);
-        assertTrue(writable.contains(-2048));
-        assertFalse(writable.contains(2048));
-        // A world taller than vanilla but inside the packed range is written whole.
-        YRange tall = new YRange(-64, 319);
-        assertSame(tall, tall.writable());
+    void aCubicWorldIsWrittenOverItsWholeRangeBecauseEveryCellKeyKeepsItsY() {
+        // Writes were once held to y -2,048 to 2,047, the 12 bits of y a packed cell key kept (#253).
+        // The range a write is checked against is now the world's own, and cells 4,096 apart stay apart.
+        assertNull(CUBIC.refusal("Cell 0", 2048));
+        assertNull(CUBIC.refusal("Cell 0", -70_000));
+        assertNull(CUBIC.refusal("Cell 0", CUBIC.max));
+        assertNull(CUBIC.refusal("Cell 0", CUBIC.min));
+        assertNotNull(CUBIC.refusal("Cell 0", (long) CUBIC.max + 1L));
+        assertFalse(CellKey.of(0, 100, 0).equals(CellKey.of(0, 100 + 4096, 0)));
+        assertFalse(CellKey.of(0, CUBIC.min, 0).equals(CellKey.of(0, CUBIC.max, 0)));
     }
 
     @Test

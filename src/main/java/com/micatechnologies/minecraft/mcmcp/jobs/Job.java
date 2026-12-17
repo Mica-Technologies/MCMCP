@@ -267,7 +267,7 @@ public final class Job {
             verdict = result;
         }
         else if (result != null) {
-            JobParts.fold(totals, lists, result, part.opOffset);
+            JobParts.fold(kind, totals, lists, result, part.opOffset);
             JsonElement warning = result.get("undoWarning");
             if (warning != null && warning.isJsonPrimitive()) {
                 undoWarning = warning.getAsString();

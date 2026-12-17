@@ -18,7 +18,8 @@ public final class StorageTools {
         McpRegistry.registerTool(McpTool.named("game_storage")
             .title("MCMCP's files in this game")
             .description("How much room MCMCP's own files take in this game's folder — dumps, the "
-                + "screenshots and maps it named, undo points, marks — and removing those older than "
+                + "screenshots and maps it named, undo points, marks, region import backups (regionUndo), "
+                + "files sent with game_put_file (inbox) and region exports (exports) — and removing those older than "
                 + "a number of days. The orchestrator app uses this for its Data tab.\n\n"
                 + "op 'usage' (default) lists each kind's size, count and oldest item. op 'expire' "
                 + "removes one kind's items older than older_than_days.")
@@ -42,7 +43,7 @@ public final class StorageTools {
                 }
                 String kind = context.getString("kind", null);
                 if (kind == null || !Arrays.asList(GameStorage.KINDS).contains(kind)) {
-                    return ToolResult.error("op 'expire' needs 'kind': dumps, screenshots, undo or marks.");
+                    return ToolResult.error("op 'expire' needs 'kind': " + String.join(", ", GameStorage.KINDS) + ".");
                 }
                 if (!context.has("older_than_days")) {
                     return ToolResult.error("op 'expire' needs 'older_than_days'.");

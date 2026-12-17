@@ -498,13 +498,20 @@ public final class ServerWatchTools {
         ChunkLoadGovernor.Outcome held = null;
         if (context.getBoolean("hold", false)) {
             Set<Long> chunks = new java.util.LinkedHashSet<>();
+            // In a cubic world, the cubes the watched blocks are in, held as long as their columns (#252).
+            com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder watchCubes =
+                ServerChunkTools.cubeBuilder(true);
             for (BlockPos pos : positions) {
                 chunks.add(ChunkKeys.ofBlock(pos.getX(), pos.getZ()));
+                if (watchCubes != null) {
+                    watchCubes.cell(pos.getX(), pos.getY(), pos.getZ());
+                }
             }
             // The span at 20 ticks a second, and two minutes of slack for a server running behind.
             long leaseMillis = Math.min(ticks / 20L + 120L, McmcpConfig.getChunkHoldLongestLeaseSeconds()) * 1000L;
             try {
-                held = ChunkLoadGovernor.acquire(context, dimension, chunks, false, leaseMillis, leaseMillis);
+                held = ChunkLoadGovernor.acquire(context, dimension, chunks, false, leaseMillis, leaseMillis,
+                    ServerChunkTools.built(watchCubes));
             }
             catch (ChunkLoadGovernor.Busy busy) {
                 return busy.toResult();

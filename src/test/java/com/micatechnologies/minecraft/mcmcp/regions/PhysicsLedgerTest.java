@@ -12,22 +12,42 @@ import org.junit.jupiter.api.Test;
 
 class PhysicsLedgerTest {
 
+    /** A Cubic Chunks world's default range. */
+    private static final YRange CUBIC = new YRange(-(1 << 30), (1 << 30) - 1);
+
     @Test
-    void packed_positions_come_back_as_they_went_in_including_negative_coordinates() {
-        int[][] cells = {{0, 0, 0}, {-9, 61, 130}, {29_999_999, 255, -29_999_999}, {-1, 1, -1}};
+    void changed_cells_come_back_as_they_went_in_including_negative_and_far_coordinates() {
+        PhysicsLedger<String> ledger = new PhysicsLedger<>(0, 0, 0, 1, 1, 1, CUBIC);
+        int[][] cells = {{0, 0, 0}, {-9, 61, 130}, {29_999_999, 255, -29_999_999}, {-1, 1, -1},
+            {29_999_984, 1_000_000_000, -29_999_984}, {-29_999_984, -1_000_000_000, 29_999_984}};
         for (int[] cell : cells) {
-            long packed = PhysicsLedger.pack(cell[0], cell[1], cell[2]);
-            assertEquals(cell[0], PhysicsLedger.x(packed));
-            assertEquals(cell[1], PhysicsLedger.y(packed));
-            assertEquals(cell[2], PhysicsLedger.z(packed));
+            ledger.changed(cell[0], cell[1], cell[2]);
+        }
+
+        int[] candidates = ledger.candidates();
+
+        assertEquals(3 * cells.length, candidates.length);
+        for (int i = 0; i < cells.length; i++) {
+            assertArrayEquals(cells[i], new int[] {candidates[3 * i], candidates[3 * i + 1], candidates[3 * i + 2]},
+                "in the order written");
         }
     }
 
     @Test
-    void positions_pack_the_way_block_pos_does_so_both_halves_name_the_same_cell() {
-        // BlockPos.toLong of (-9, 61, 130): x in the top 26 bits, then y in 12, then z in 26.
-        long expected = ((long) -9 & ((1L << 26) - 1)) << 38 | 61L << 26 | 130L;
-        assertEquals(expected, PhysicsLedger.pack(-9, 61, 130));
+    void cells_4096_apart_in_y_stay_two_cells_where_a_packed_long_made_them_one() {
+        // BlockPos.toLong keeps 12 bits of y: (5, 100, 5) and (5, 4196, 5) packed to the same long (#253).
+        PhysicsLedger<String> ledger = new PhysicsLedger<>(0, 0, 0, 9, 9, 9, CUBIC);
+        ledger.changed(5, 100, 5);
+        ledger.changed(5, 100 + 4096, 5);
+        ledger.changed(5, -70_000, 5);
+        ledger.hold(5, 100 + 4096, 5, "minecraft:sand", 1L, 0);
+        ledger.hold(5, 100, 5, "minecraft:sand", 1L, 0);
+
+        assertEquals(9, ledger.candidates().length, "three cells, each once");
+        assertEquals(2, ledger.heldCount(), "one tick at each cell, not a second for the same one");
+        assertTrue(ledger.mover(PhysicsLedger.Kind.GRAVITY, 5, 100, 5, "minecraft:sand"));
+        assertTrue(ledger.mover(PhysicsLedger.Kind.GRAVITY, 5, 100 + 4096, 5, "minecraft:sand"));
+        assertEquals(2, ledger.movers().size());
     }
 
     @Test
@@ -45,7 +65,7 @@ class PhysicsLedgerTest {
         PhysicsLedger<String> vanilla = new PhysicsLedger<>(0, 0, 0, 9, 255, 9, YRange.VANILLA);
         assertArrayEquals(new int[] {-1, 0, -1, 10, 255, 10}, vanilla.box());
 
-        PhysicsLedger<String> tall = new PhysicsLedger<>(0, 0, 0, 9, 255, 9, new YRange(-2048, 2047));
+        PhysicsLedger<String> tall = new PhysicsLedger<>(0, 0, 0, 9, 255, 9, CUBIC);
         assertArrayEquals(new int[] {-1, -1, -1, 10, 256, 10}, tall.box());
         assertTrue(tall.inBox(5, -1, 5));
     }
@@ -80,12 +100,10 @@ class PhysicsLedgerTest {
         ledger.hold(2, 61, 0, "minecraft:sand", 1L, 0);
         ledger.hold(3, 62, 0, "minecraft:gravel", 1L, 0);
 
-        long[] candidates = ledger.candidates();
+        int[] candidates = ledger.candidates();
 
-        assertEquals(6, candidates.length);
-        for (int i = 1; i < candidates.length; i++) {
-            assertTrue(candidates[i - 1] < candidates[i]);
-        }
+        // Five changed cells in the order first written, then the one held cell not among them.
+        assertArrayEquals(new int[] {0, 61, 0, 1, 61, 0, 2, 61, 0, 3, 61, 0, 4, 61, 0, 3, 62, 0}, candidates);
     }
 
     @Test
@@ -100,7 +118,7 @@ class PhysicsLedgerTest {
         assertEquals(1, json.get("gravityUnsupported").getAsInt());
         assertEquals(1, json.get("fluidsExposed").getAsInt());
         assertEquals("[[1,63,1,\"minecraft:sand\"],[0,61,2,\"minecraft:water\"]]", Json.write(json.get("sample")));
-        assertEquals(2, ledger.movers().length);
+        assertEquals(2, ledger.movers().size());
     }
 
     @Test

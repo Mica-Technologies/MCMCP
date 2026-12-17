@@ -43,7 +43,9 @@ public final class CoordinateBounds {
 
     /** Arguments that are one x or z. */
     private static final Set<String> HORIZONTAL = new HashSet<>(Arrays.asList(
-        "x", "z", "toX", "toZ", "centerX", "centerZ", "lookAtX", "lookAtZ"));
+        "x", "z", "toX", "toZ", "centerX", "centerZ", "lookAtX", "lookAtZ",
+        // A region import's 'only' mask (#260).
+        "minX", "maxX", "minZ", "maxZ"));
 
     /** Arguments that are one y. */
     private static final Set<String> VERTICAL = new HashSet<>(Arrays.asList(
@@ -52,7 +54,9 @@ public final class CoordinateBounds {
     /** Arguments every number inside which is a coordinate, an offset from one, or smaller still. */
     private static final Set<String> HOLDS_POSITIONS = new HashSet<>(Arrays.asList(
         "to", "from", "origin", "at", "look_at", "cells", "positions", "seeds", "box", "boxes", "skipBoxes",
-        "hold", "loadBoxes", "openZones", "probes", "openings", "doors", "floors", "columns", "line", "shell"));
+        "hold", "loadBoxes", "openZones", "probes", "openings", "doors", "floors", "columns", "line", "shell",
+        // A region file's [rx, rz] and lists of them (#260): far smaller than a block, so held to the same bound.
+        "region", "regions", "only"));
 
     /** Arguments whose contents are not this call's to read: block and entity data, passed through. */
     private static final Set<String> OPAQUE = new HashSet<>(Arrays.asList("nbt", "tag", "data", "vars", "expect"));

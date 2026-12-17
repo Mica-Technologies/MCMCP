@@ -12,7 +12,9 @@ import com.micatechnologies.minecraft.mcmcp.mcp.McpTool;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolContext;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolResult;
 import com.micatechnologies.minecraft.mcmcp.regions.BuildTarget;
+import com.micatechnologies.minecraft.mcmcp.regions.CellKey;
 import com.micatechnologies.minecraft.mcmcp.regions.CellOverlay;
+import com.micatechnologies.minecraft.mcmcp.regions.SectionKey;
 import com.micatechnologies.minecraft.mcmcp.regions.StateFilter;
 import com.micatechnologies.minecraft.mcmcp.regions.TargetDiff;
 import com.micatechnologies.minecraft.mcmcp.regions.TargetNbt;
@@ -102,18 +104,18 @@ public final class ServerTargetTools {
      * the ops gave is kept, never the whole tile entity: a target stays the size of what was asked for.
      *
      * @param stateAt the ops' state per cell value, or null to add no halves
-     * @param tags    the tile-entity data the ops left per cell, by {@code BlockPos.toLong}, or null
+     * @param tags    the tile-entity data the ops left per cell, or null
      */
     static JsonObject saveOverlay(String name, boolean replace, int dimension, CellOverlay overlay,
                                   IntFunction<String> stateOf, @Nullable IntFunction<IBlockState> stateAt,
-                                  @Nullable Map<Long, NBTTagCompound> tags)
+                                  @Nullable Map<CellKey, NBTTagCompound> tags)
         throws IOException {
         final BuildTarget target = new BuildTarget(dimension);
         final List<Object[]> firstHalves = new ArrayList<>();
         final int[] tooLarge = {0};
-        for (long key : overlay.sectionsBottomUp()) {
+        for (SectionKey key : overlay.sectionsBottomUp()) {
             overlay.visit(key, (x, y, z, value) -> {
-                NBTTagCompound tag = tags == null || tags.isEmpty() ? null : tags.get(new BlockPos(x, y, z).toLong());
+                NBTTagCompound tag = tags == null || tags.isEmpty() ? null : tags.get(CellKey.of(x, y, z));
                 byte[] nbt = tag == null || tag.isEmpty() ? null : TileEntityNbt.storedBytes(tag);
                 if (nbt != null && nbt.length > TargetNbt.MAX_CELL_BYTES) {
                     tooLarge[0]++;
@@ -131,7 +133,7 @@ public final class ServerTargetTools {
             IBlockState state = (IBlockState) half[1];
             BlockPos other = TwoPartBlocks.partnerPos(state, pos);
             String there = target.get(other.getX(), other.getY(), other.getZ());
-            if (WorldHeight.server(dimension).writable().contains(other.getY()) && (there == null || there.startsWith("minecraft:air"))) {
+            if (WorldHeight.server(dimension).contains(other.getY()) && (there == null || there.startsWith("minecraft:air"))) {
                 target.put(other.getX(), other.getY(), other.getZ(), TwoPartBlocks.derivedSecondHalf(state).toString());
             }
         }
@@ -288,7 +290,7 @@ public final class ServerTargetTools {
         final int z1 = context.requireInt("z");
         final int minX = Math.min(x1, context.getInt("toX", x1));
         final int maxX = Math.max(x1, context.getInt("toX", x1));
-        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0)).writable();
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0));
         final int minY = Math.max(height.min, Math.min(y1, context.getInt("toY", y1)));
         final int maxY = Math.min(height.max, Math.max(y1, context.getInt("toY", y1)));
         final int minZ = Math.min(z1, context.getInt("toZ", z1));
@@ -310,7 +312,9 @@ public final class ServerTargetTools {
         }
         final long[] nbtCounts = new long[3];
         final Set<Long> chunks = ChunkKeys.box(minX, minZ, maxX, maxZ);
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+        // In a cubic world, load: true loads the captured box's cubes (#252).
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+            ServerChunkTools.cubesOfBox(context, minY, maxY), outcome -> {
             final BuildTarget target = new BuildTarget(dimension);
             final long[] unloaded = {0L};
             final int[] cursor = {minY, minX};  // y, x: a column row at a time
@@ -396,7 +400,7 @@ public final class ServerTargetTools {
                 JsonArray c = item.getAsJsonArray();
                 try {
                     int y = c.get(1).getAsInt();
-                    com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0)).writable();
+                    com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(context.getInt("dimension", 0));
                     if (!height.contains(y)) {
                         return ToolResult.error("y must be " + height.describe() + "; got " + y + ".");
                     }
@@ -437,17 +441,27 @@ public final class ServerTargetTools {
                 + "; 'dimension' says " + context.getInt("dimension", 0) + ".");
         }
         final Set<Long> chunks = new LinkedHashSet<>();
+        // In a cubic world, load: true loads the cubes of the cells and of the source's sections (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder targetCubes =
+            ServerChunkTools.cubeBuilder(context);
         for (int[] c : cells) {
             chunks.add(ChunkKeys.of(c[0] >> 4, c[2] >> 4));
+            if (targetCubes != null) {
+                targetCubes.cell(c[0], c[1], c[2]);
+            }
         }
-        final List<Long> keys = source == null ? new ArrayList<Long>() : source.sectionKeys();
-        for (long key : keys) {
+        final List<SectionKey> keys = source == null ? new ArrayList<SectionKey>() : source.sectionKeys();
+        for (SectionKey key : keys) {
             int[] chunk = BuildTarget.chunkOf(key);
             chunks.add(ChunkKeys.of(chunk[0], chunk[1]));
         }
+        if (targetCubes != null) {
+            targetCubes.sections(keys);
+        }
         final TargetDiff diff = source == null ? null : new TargetDiff(normaliser(context, store), 0,
             new ArrayList<int[]>()).ignoringBlocks(ignoredBlocks(store.readDefaults(), context.getArguments()));
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+            ServerChunkTools.built(targetCubes), outcome -> {
             final BuildTarget accepted = new BuildTarget(dimension);
             final long[] unloaded = {0L};
             final long[] overCap = {0L};
@@ -828,12 +842,19 @@ public final class ServerTargetTools {
         final List<String> detail = new ArrayList<>();
 
         Set<Long> chunks = new LinkedHashSet<>();
-        for (long key : target.sectionKeys()) {
+        for (SectionKey key : target.sectionKeys()) {
             int[] chunk = BuildTarget.chunkOf(key);
             chunks.add(ChunkKeys.of(chunk[0], chunk[1]));
         }
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
-            final List<Long> keys = target.sectionKeys();
+        // In a cubic world, load: true loads the target's own sections, one cube each (#252).
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder sectionCubes =
+            ServerChunkTools.cubeBuilder(context);
+        if (sectionCubes != null) {
+            sectionCubes.sections(target.sectionKeys());
+        }
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+            ServerChunkTools.built(sectionCubes), outcome -> {
+            final List<SectionKey> keys = target.sectionKeys();
             final int[] cursor = {0};
             while (cursor[0] < keys.size()) {
                 context.onGameThread(() -> {

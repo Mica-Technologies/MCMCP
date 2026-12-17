@@ -179,8 +179,11 @@ A read of the tools then found the same family in a dozen places. The rules that
   The dispatcher's check keeps both out of reach; do not rely on a volume limit computed in `int`.
 - **A read never touches an unloaded chunk** (`isBlockLoaded` first): the read loads or generates it.
 - **No tool takes 0-255 for granted** (#248). The world's y is `WorldHeight.of(world)` /
-  `server(dim)` / `client()`, a pure `YRange`; a write is held to its `writable()` part, the 12 bits
-  of y a packed cell key keeps. In a Cubic Chunks world `chunk.getBlockState` and
+  `server(dim)` / `client()`, a pure `YRange`, and reads and writes both reach all of it. **A cell is
+  keyed by `CellKey` (a section by `SectionKey`), never packed into a `long`** (#253):
+  `BlockPos.toLong` keeps 12 bits of y, so two cells 4,096 apart shared a key and a write or its undo
+  landed on the wrong one. Only a mod's own packed position in NBT stays a long, and is left alone
+  where it cannot hold the y. In a Cubic Chunks world `chunk.getBlockState` and
   `getBlockStorageArray` load or miss the cube: read through `WorldHeight.section`, `forEachSection`
   or `loadedState`, which see loaded cubes only. Every vanilla path keeps its exact behaviour and
   messages; `YRange.VANILLA` is what the vanilla overloads pass.

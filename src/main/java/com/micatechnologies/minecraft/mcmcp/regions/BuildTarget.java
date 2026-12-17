@@ -36,10 +36,21 @@ import javax.annotation.Nullable;
 public final class BuildTarget {
 
     private static final int MAGIC = 0x4D435447;  // "MCTG"
-    /** A target with no tile-entity data: what every MCMCP before #238 reads, so it is still written. */
+    /**
+     * A target with no tile-entity data, each section's position packed in one long with 12 bits of
+     * section y. Read, no longer written.
+     */
     private static final int VERSION = 1;
-    /** {@link #VERSION}, then the tile-entity data: written only when a cell has some. */
+    /**
+     * {@link #VERSION}, then the tile-entity data, each cell's position packed in one long as
+     * {@code BlockPos.toLong} packs it (12 bits of y). Read, no longer written.
+     */
     private static final int VERSION_NBT = 2;
+    /**
+     * What is written (#253): every section's position and every tile-entity cell's as three ints, so a
+     * target holds any y a world has, then the tile-entity data always (empty when there is none).
+     */
+    private static final int VERSION_WIDE = 3;
 
     private final int dimension;
     private final List<String> palette = new ArrayList<>();
@@ -54,8 +65,8 @@ public final class BuildTarget {
      */
     private final List<byte[]> nbtPalette = new ArrayList<>();
     private final Map<String, Integer> nbtIndex = new HashMap<>();
-    /** {@link #nbtPalette} index per cell, by {@link #pack}. */
-    private final Map<Long, Integer> nbtAt = new HashMap<>();
+    /** {@link #nbtPalette} index per cell. */
+    private final Map<CellKey, Integer> nbtAt = new HashMap<>();
 
     /**
      * Marks a cell that must stay as it is, a person's hand edit most often: a check reports it apart and a
@@ -97,7 +108,7 @@ public final class BuildTarget {
             paletteIndex.put(state, index);
         }
         cells.set(x, y, z, (index + 1) | (protect ? PROTECTED : 0));
-        long at = pack(x, y, z);
+        CellKey at = CellKey.of(x, y, z);
         if (nbt == null) {
             if (!nbtAt.isEmpty()) {
                 nbtAt.remove(at);
@@ -120,7 +131,7 @@ public final class BuildTarget {
         if (nbtAt.isEmpty()) {
             return null;
         }
-        Integer index = nbtAt.get(pack(x, y, z));
+        Integer index = nbtAt.get(CellKey.of(x, y, z));
         return index == null ? null : nbtPalette.get(index);
     }
 
@@ -134,20 +145,21 @@ public final class BuildTarget {
         return nbtAt.size();
     }
 
-    /** A cell as one long: x and z 26 bits each, y 12, as {@code BlockPos.toLong} packs them. */
-    static long pack(int x, int y, int z) {
-        return ((long) x & 0x3FFFFFFL) << 38 | ((long) y & 0xFFFL) << 26 | ((long) z & 0x3FFFFFFL);
-    }
+    /*
+     * The layout versions 1 and 2 stored positions in: one long, x and z 26 bits each and y 12, as
+     * BlockPos.toLong packs them. A section's key used the same layout with section coordinates. Kept only
+     * to read those files; nothing is keyed this way any more (#253).
+     */
 
-    static int unpackX(long packed) {
+    static int legacyX(long packed) {
         return (int) (packed >> 38);
     }
 
-    static int unpackY(long packed) {
+    static int legacyY(long packed) {
         return (int) (packed << 26 >> 52);
     }
 
-    static int unpackZ(long packed) {
+    static int legacyZ(long packed) {
         return (int) (packed << 38 >> 38);
     }
 
@@ -204,24 +216,24 @@ public final class BuildTarget {
     }
 
     /** The 16-cube sections holding cells, bottom up: the unit a slice of game-thread work walks. */
-    public List<Long> sectionKeys() {
+    public List<SectionKey> sectionKeys() {
         return cells.sectionsBottomUp();
     }
 
     /** The chunk {x, z} a section key is in. */
-    public static int[] chunkOf(long sectionKey) {
-        return new int[] {CellOverlay.sectionX(sectionKey), CellOverlay.sectionZ(sectionKey)};
+    public static int[] chunkOf(SectionKey sectionKey) {
+        return new int[] {sectionKey.chunkX(), sectionKey.chunkZ()};
     }
 
     /** Visits one section's cells. */
-    public void forEachCellIn(long sectionKey, FlaggedVisitor visitor) {
+    public void forEachCellIn(SectionKey sectionKey, FlaggedVisitor visitor) {
         cells.visit(sectionKey, (x, y, z, value) -> visitor.visit(x, y, z, palette.get((value & INDEX) - 1),
             (value & PROTECTED) != 0));
     }
 
     /** {@link #forEach}, with the protected flag. */
     public void forEachCell(FlaggedVisitor visitor) {
-        for (long key : cells.sectionsBottomUp()) {
+        for (SectionKey key : cells.sectionsBottomUp()) {
             cells.visit(key, (x, y, z, value) -> visitor.visit(x, y, z, palette.get((value & INDEX) - 1),
                 (value & PROTECTED) != 0));
         }
@@ -251,16 +263,18 @@ public final class BuildTarget {
         GZIPOutputStream gzip = new GZIPOutputStream(out);
         DataOutputStream data = new DataOutputStream(gzip);
         data.writeInt(MAGIC);
-        data.writeInt(nbtAt.isEmpty() ? VERSION : VERSION_NBT);
+        data.writeInt(VERSION_WIDE);
         data.writeInt(dimension);
         data.writeInt(palette.size());
         for (String state : palette) {
             data.writeUTF(state);
         }
-        List<Long> keys = cells.sectionsBottomUp();
+        List<SectionKey> keys = cells.sectionsBottomUp();
         data.writeInt(keys.size());
-        for (long key : keys) {
-            data.writeLong(key);
+        for (SectionKey key : keys) {
+            data.writeInt(key.x);
+            data.writeInt(key.y);
+            data.writeInt(key.z);
             int[] values = cells.sectionArray(key);
             int i = 0;
             while (i < values.length) {
@@ -274,23 +288,22 @@ public final class BuildTarget {
                 i += run;
             }
         }
-        if (!nbtAt.isEmpty()) {
-            writeNbt(data);
-        }
+        // Always, so a reader of this version need not know whether there is any.
+        writeNbt(data);
         data.flush();
         gzip.finish();
     }
 
     /**
      * The tile-entity data, after the sections: the data in use, each once (a length and the bytes),
-     * then each cell's position and index into it. Data no cell uses any more is left out.
+     * then each cell's position (three ints) and index into it. Data no cell uses any more is left out.
      */
     private void writeNbt(DataOutputStream data) throws IOException {
         Map<Integer, Integer> renumbered = new HashMap<>();
         List<byte[]> used = new ArrayList<>();
-        List<Long> positions = new ArrayList<>(nbtAt.keySet());
+        List<CellKey> positions = new ArrayList<>(nbtAt.keySet());
         Collections.sort(positions);
-        for (long at : positions) {
+        for (CellKey at : positions) {
             int index = nbtAt.get(at);
             if (!renumbered.containsKey(index)) {
                 renumbered.put(index, used.size());
@@ -303,13 +316,16 @@ public final class BuildTarget {
             data.write(bytes);
         }
         data.writeInt(positions.size());
-        for (long at : positions) {
-            data.writeLong(at);
+        for (CellKey at : positions) {
+            data.writeInt(at.x);
+            data.writeInt(at.y);
+            data.writeInt(at.z);
             writeVarInt(data, renumbered.get(nbtAt.get(at)));
         }
     }
 
-    private static void readNbt(DataInputStream data, BuildTarget target) throws IOException {
+    /** @param wide whether positions are three ints ({@link #VERSION_WIDE}) or one packed long (before it) */
+    private static void readNbt(DataInputStream data, BuildTarget target, boolean wide) throws IOException {
         int distinct = data.readInt();
         if (distinct < 0) {
             throw new IOException("corrupt build target tile-entity data");
@@ -329,14 +345,24 @@ public final class BuildTarget {
             throw new IOException("corrupt build target tile-entity data");
         }
         for (int i = 0; i < cellsWithNbt; i++) {
-            long at = data.readLong();
+            int x;
+            int y;
+            int z;
+            if (wide) {
+                x = data.readInt();
+                y = data.readInt();
+                z = data.readInt();
+            }
+            else {
+                long at = data.readLong();
+                x = legacyX(at);
+                y = legacyY(at);
+                z = legacyZ(at);
+            }
             int index = readVarInt(data);
             if (index < 0 || index >= palette.size()) {
                 throw new IOException("corrupt build target tile-entity data");
             }
-            int x = unpackX(at);
-            int y = unpackY(at);
-            int z = unpackZ(at);
             String state = target.get(x, y, z);
             if (state == null) {
                 // Data for a cell the target does not want anything at: nothing to check it against.
@@ -352,10 +378,11 @@ public final class BuildTarget {
             throw new IOException("not a build target");
         }
         int version = data.readInt();
-        if (version != VERSION && version != VERSION_NBT) {
-            throw new IOException("build target version " + version + "; this MCMCP reads " + VERSION + " and "
-                + VERSION_NBT);
+        if (version != VERSION && version != VERSION_NBT && version != VERSION_WIDE) {
+            throw new IOException("build target version " + version + "; this MCMCP reads " + VERSION + " to "
+                + VERSION_WIDE);
         }
+        boolean wide = version == VERSION_WIDE;
         BuildTarget target = new BuildTarget(data.readInt());
         int paletteSize = data.readInt();
         for (int i = 0; i < paletteSize; i++) {
@@ -365,7 +392,14 @@ public final class BuildTarget {
         }
         int sections = data.readInt();
         for (int s = 0; s < sections; s++) {
-            long key = data.readLong();
+            SectionKey key;
+            if (wide) {
+                key = new SectionKey(data.readInt(), data.readInt(), data.readInt());
+            }
+            else {
+                long packed = data.readLong();
+                key = new SectionKey(legacyX(packed), legacyY(packed), legacyZ(packed));
+            }
             int[] values = new int[4096];
             int i = 0;
             while (i < values.length) {
@@ -381,8 +415,8 @@ public final class BuildTarget {
             }
             target.cells.putSection(key, values);
         }
-        if (version == VERSION_NBT) {
-            readNbt(data, target);
+        if (version == VERSION_NBT || wide) {
+            readNbt(data, target, wide);
         }
         return target;
     }

@@ -27,6 +27,9 @@ server_job_submit {"kind": "apply_ops", "label": "Castleton block 4",
 | `pregen` | [`server_pregen_chunks`](../reference/tools.md#server_pregen_chunks) | Squares of 16 × 16 chunks, rows in order. Chunks already generated are skipped, so submitting the same area again resumes an interrupted job |
 | `plan_view` | [`server_plan_view`](../reference/tools.md#server_plan_view) | Not split: one part, drawn at the server's pace with no call ceiling. The image is written to its file and the reply (`path`, legend, heights) is the status's `result` |
 | `surface` | [`server_get_blocks`](../reference/tools.md#server_get_blocks) with `mode: "surface"` | The box, in tiles, each a page. When it ends the tiles are merged into one file under `world/mcmcp-surveys/`, named by the status's `result.path` |
+| `import_regions` | [`server_import_regions`](../reference/tools.md#server_import_regions) | One region file a part, from `regions` `[[rx, rz], ...]`, or every region file of an `inbox`/`dir` source when that is left out. Every part adds to one backup, whose id is fixed when the job is submitted, so [`server_undo`](../reference/tools.md#server_undo) restores the whole job. A part that ends with chunks still waiting for players fails the job; submitting it again finishes them, since what was written reads as unchanged |
+| `export_regions` | [`server_export_regions`](../reference/tools.md#server_export_regions) | One region a part (`regions`, or the `chunks` box cut on the region grid). Every part writes into one export folder (`name`, fixed when submitted) |
+| `regen_chunks` | [`server_regen_chunks`](../reference/tools.md#server_regen_chunks) | Squares of 16 × 16 chunks, sharing one backup |
 
 `args` are the arguments the tool itself would take, and are checked against its schema when the job
 is submitted.

@@ -55,6 +55,7 @@ public class McmcpConfig {
     private static final String CATEGORY_CHUNKS = "chunks";
     private static final String CATEGORY_WRITES = "writes";
     private static final String CATEGORY_HEALTH = "health";
+    private static final String CATEGORY_REGIONS = "regions";
 
     /**
      * Dev-launch overrides injected by {@code addon.gradle}.
@@ -150,6 +151,7 @@ public class McmcpConfig {
     private static int chunkMaxHeldPerCaller = 512;
     private static int chunkMaxHeldPerPlayer = 0;
     private static int chunkReadTileChunks = 64;
+    private static int chunkMaxCubesPerCall = 4096;
     private static int chunkHoldIdleSeconds = 120;
     private static int chunkHoldMaxSeconds = 900;
     private static int chunkHoldLongestLeaseSeconds = 14400;
@@ -168,6 +170,12 @@ public class McmcpConfig {
     private static int healthHoldJobsBelowTps = 15;
     private static int healthRefuseWritesBelowTps = 8;
     private static int healthTickBudgetMs = 15;
+
+    // Region import and export (#260)
+    private static boolean regionImportEnabled = true;
+    private static int regionChunksPerTick = 4;
+    private static int regionMaxUploadFileMb = 64;
+    private static int regionMaxInboxMb = 4096;
 
     // Identity
     private static String instanceId = "";
@@ -489,6 +497,12 @@ public class McmcpConfig {
                 + "server_get_blocks surface and packed) loads, reads and gives back a piece of at most this\n"
                 + "many chunks at a time, so a long survey never holds more than one piece. 64 chunks is\n"
                 + "about 128 x 128 blocks.");
+        chunkMaxCubesPerCall = configuration.getInt("maxCubesPerCall", CATEGORY_CHUNKS, 4096, 16, 65536,
+            "Cubic Chunks worlds only: the most saved cubes (16 x 16 x 16 blocks) one call's load: true, or one\n"
+                + "server_keep_loaded hold, loads at once. A call over it is refused before anything loads. A tiled\n"
+                + "read counts each piece apart, and cuts a tall box into smaller pieces to stay within it. Cubes\n"
+                + "ride on their column's hold and count toward no maxHeldChunks cap. 4096 is 64 chunks by 1,024\n"
+                + "blocks of height.");
         chunkHoldIdleSeconds = configuration.getInt("holdIdleSeconds", CATEGORY_CHUNKS, 120, 10, 3600,
             "A hold nothing has read from or written to for this long is released.");
         chunkHoldMaxSeconds = configuration.getInt("holdMaxSeconds", CATEGORY_CHUNKS, 900, 60, 3600,
@@ -544,6 +558,21 @@ public class McmcpConfig {
         healthAlertIntervalSeconds = configuration.getInt("alertIntervalSeconds", CATEGORY_HEALTH, 60, 10, 3600,
             "At most one chat alert per health state in this many seconds, so a server hovering at a "
                 + "threshold does not flood chat.");
+
+        // Region import and export (#260)
+        configuration.setCategoryComment(CATEGORY_REGIONS, "Whole-chunk import, export and regeneration of Anvil "
+            + "region data on a running server\n(server_import_regions, server_export_regions, server_regen_chunks, "
+            + "game_put_file). All read live.");
+        regionImportEnabled = configuration.getBoolean("enableRegionImport", CATEGORY_REGIONS, true,
+            "Allow server_import_regions and server_regen_chunks to replace chunks. Endpoint callers also need\n"
+                + "permissions.allowWorldEdits; companion callers need the mcmcp.companion.regions node.");
+        regionChunksPerTick = configuration.getInt("chunksPerTick", CATEGORY_REGIONS, 4, 1, 32,
+            "Most chunks an import or regeneration replaces in one server tick.");
+        regionMaxUploadFileMb = configuration.getInt("maxUploadFileMB", CATEGORY_REGIONS, 64, 1, 1024,
+            "Largest single file game_put_file accepts, in megabytes. A region file is at most a few.");
+        regionMaxInboxMb = configuration.getInt("maxInboxMB", CATEGORY_REGIONS, 4096, 1, 1_048_576,
+            "Most one caller's upload inbox (mcmcp/inbox/<caller>/ under the game folder) may hold, in megabytes.\n"
+                + "game_storage expires old uploads; game_put_file with delete: true removes a group.");
 
         // Orchestrator link
         orchestratorEnabled = configuration.getBoolean("enableOrchestratorLink", CATEGORY_ORCHESTRATOR,
@@ -1084,6 +1113,11 @@ public class McmcpConfig {
         return chunkReadTileChunks;
     }
 
+    /** Cubic Chunks worlds: the most cubes one call loads at once (#252). */
+    public static int getChunkMaxCubesPerCall() {
+        return chunkMaxCubesPerCall;
+    }
+
     public static int getChunkHoldIdleSeconds() {
         return chunkHoldIdleSeconds;
     }
@@ -1147,6 +1181,22 @@ public class McmcpConfig {
 
     public static int getHealthTickBudgetMs() {
         return healthTickBudgetMs;
+    }
+
+    public static boolean isRegionImportEnabled() {
+        return regionImportEnabled;
+    }
+
+    public static int getRegionChunksPerTick() {
+        return regionChunksPerTick;
+    }
+
+    public static long getRegionMaxUploadFileBytes() {
+        return regionMaxUploadFileMb * 1024L * 1024L;
+    }
+
+    public static long getRegionMaxInboxBytes() {
+        return regionMaxInboxMb * 1024L * 1024L;
     }
 
     public static boolean isJournalEnabled() {

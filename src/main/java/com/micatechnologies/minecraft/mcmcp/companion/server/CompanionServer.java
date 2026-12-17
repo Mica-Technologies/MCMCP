@@ -170,6 +170,12 @@ public final class CompanionServer {
         node(Principal.CLASS_LOGS, DefaultPermissionLevel.OP,
             "Read the server's log through the MCMCP companion (game_read_log), with network addresses "
                 + "masked. The log holds every player's chat and commands.");
+        // NONE, not OP: an import replaces whole chunks a region file at a time, so even an operator has
+        // it only once it is granted on purpose (#260).
+        node(Principal.CLASS_REGIONS, DefaultPermissionLevel.NONE,
+            "Import, export and regenerate whole chunks through the MCMCP companion (server_import_regions, "
+                + "server_export_regions, server_regen_chunks, game_put_file). An import replaces up to a region "
+                + "file of chunks a call, with a backup server_undo restores.");
         node(Principal.CLASS_OTHERS, DefaultPermissionLevel.OP,
             "Name players other than yourself in MCMCP companion tools (state, inventory, teleport, asPlayer).");
         node(Principal.CLASS_CONSOLE, DefaultPermissionLevel.NONE,
@@ -832,6 +838,13 @@ public final class CompanionServer {
         if ("server_undo".equals(tool)
             && !"restore".equals(Json.getString(Json.getObjectOrEmpty(params, "arguments"), "op", "list"))) {
             // Listing undo points changes nothing.
+            return;
+        }
+        // An upload piece, an export and a dry run change nothing in the world, and a region job sends
+        // hundreds of the first (#260): only an applied import or regeneration is worth an operator's line.
+        if ("game_put_file".equals(tool) || "server_export_regions".equals(tool)
+            || (("server_import_regions".equals(tool) || "server_regen_chunks".equals(tool))
+                && !"apply".equals(Json.getString(Json.getObjectOrEmpty(params, "arguments"), "mode", "dryRun")))) {
             return;
         }
         JsonObject result = Json.getObject(response, "result");

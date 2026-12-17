@@ -19,25 +19,9 @@ import java.util.Map;
  */
 public final class CellOverlay {
 
-    private final Map<Long, int[]> sections = new HashMap<>();
+    /** By section x, y and z in full (#253): a packed long kept 12 bits of section y. */
+    private final Map<SectionKey, int[]> sections = new HashMap<>();
     private long cells;
-
-    /** A section's key: section x, y and z packed like a position. */
-    static long sectionKey(int sx, int sy, int sz) {
-        return ((long) (sx & 0x3FFFFFF) << 38) | ((long) (sy & 0xFFF) << 26) | (sz & 0x3FFFFFF);
-    }
-
-    static int sectionX(long key) {
-        return (int) (key >> 38);
-    }
-
-    static int sectionY(long key) {
-        return (int) (key << 26 >> 52);
-    }
-
-    static int sectionZ(long key) {
-        return (int) (key << 38 >> 38);
-    }
 
     private static int index(int x, int y, int z) {
         return ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
@@ -45,7 +29,7 @@ public final class CellOverlay {
 
     /** The value at a cell, or 0 if no op touched it. */
     public int get(int x, int y, int z) {
-        int[] section = sections.get(sectionKey(x >> 4, y >> 4, z >> 4));
+        int[] section = sections.get(SectionKey.ofCell(x, y, z));
         return section == null ? 0 : section[index(x, y, z)];
     }
 
@@ -54,7 +38,7 @@ public final class CellOverlay {
 
     /** Sets a cell's value; {@code value} must not be 0. */
     public void set(int x, int y, int z, int value) {
-        long key = sectionKey(x >> 4, y >> 4, z >> 4);
+        SectionKey key = SectionKey.ofCell(x, y, z);
         int[] section = sections.get(key);
         if (section == null) {
             // 16 KB each: a line of cells 4 million long is under any cell limit and a quarter of a
@@ -91,26 +75,20 @@ public final class CellOverlay {
      * The sections in the order to write them: bottom up, so a torch or a door is written after the
      * floor it stands on, then by x and z for a fixed order.
      */
-    public List<Long> sectionsBottomUp() {
-        List<Long> keys = new ArrayList<>(sections.keySet());
-        Collections.sort(keys, (a, b) -> {
-            int c = Integer.compare(sectionY(a), sectionY(b));
-            if (c != 0) {
-                return c;
-            }
-            c = Integer.compare(sectionX(a), sectionX(b));
-            return c != 0 ? c : Integer.compare(sectionZ(a), sectionZ(b));
-        });
+    public List<SectionKey> sectionsBottomUp() {
+        List<SectionKey> keys = new ArrayList<>(sections.keySet());
+        // SectionKey's own order: y, then x, then z.
+        Collections.sort(keys);
         return keys;
     }
 
     /** A section's 4096 values, for a codec in this package; null if it was never written. */
-    int[] sectionArray(long key) {
+    int[] sectionArray(SectionKey key) {
         return sections.get(key);
     }
 
     /** Puts a whole section back, as a codec read it. */
-    void putSection(long key, int[] values) {
+    void putSection(SectionKey key, int[] values) {
         int[] previous = sections.put(key, values);
         if (previous != null) {
             for (int value : previous) {
@@ -127,14 +105,14 @@ public final class CellOverlay {
     }
 
     /** Visits one section's touched cells, bottom layer first. */
-    public void visit(long sectionKey, Visitor visitor) {
+    public void visit(SectionKey sectionKey, Visitor visitor) {
         int[] section = sections.get(sectionKey);
         if (section == null) {
             return;
         }
-        int baseX = sectionX(sectionKey) << 4;
-        int baseY = sectionY(sectionKey) << 4;
-        int baseZ = sectionZ(sectionKey) << 4;
+        int baseX = sectionKey.x << 4;
+        int baseY = sectionKey.y << 4;
+        int baseZ = sectionKey.z << 4;
         for (int i = 0; i < 4096; i++) {
             if (section[i] != 0) {
                 visitor.visit(baseX + (i & 15), baseY + (i >> 8), baseZ + ((i >> 4) & 15), section[i]);

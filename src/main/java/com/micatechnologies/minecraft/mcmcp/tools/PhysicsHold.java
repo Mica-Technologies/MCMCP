@@ -39,7 +39,8 @@ final class PhysicsHold {
 
     private final PhysicsLedger<Block> ledger;
     private final boolean wake;
-    private long[] candidates;
+    /** x, y and z in turn ({@link PhysicsLedger#candidates}); {@link #cursor} steps by three. */
+    private int[] candidates;
     private int cursor;
     private boolean released;
     /** Whether a change since the last capture was at or next to a gravity block or fluid. */
@@ -201,13 +202,14 @@ final class PhysicsHold {
         long started = System.nanoTime();
         BlockPos.MutableBlockPos at = new BlockPos.MutableBlockPos();
         while (cursor < candidates.length) {
-            if ((cursor & 255) == 0 && System.nanoTime() - started >= SLICE_NANOS) {
+            // Every 256 cells, three ints each.
+            if (cursor % 768 == 0 && System.nanoTime() - started >= SLICE_NANOS) {
                 return false;
             }
-            long key = candidates[cursor++];
-            int x = PhysicsLedger.x(key);
-            int y = PhysicsLedger.y(key);
-            int z = PhysicsLedger.z(key);
+            int x = candidates[cursor];
+            int y = candidates[cursor + 1];
+            int z = candidates[cursor + 2];
+            cursor += 3;
             check(world, at.setPos(x, y, z));
             for (EnumFacing facing : EnumFacing.VALUES) {
                 check(world, at.setPos(x + facing.getXOffset(), y + facing.getYOffset(), z + facing.getZOffset()));
@@ -260,8 +262,8 @@ final class PhysicsHold {
      */
     private int wakeMovers(WorldServer world) {
         int woken = 0;
-        for (long key : ledger.movers()) {
-            BlockPos pos = new BlockPos(PhysicsLedger.x(key), PhysicsLedger.y(key), PhysicsLedger.z(key));
+        for (com.micatechnologies.minecraft.mcmcp.regions.CellKey key : ledger.movers()) {
+            BlockPos pos = new BlockPos(key.x, key.y, key.z);
             if (!world.isBlockLoaded(pos)) {
                 continue;
             }

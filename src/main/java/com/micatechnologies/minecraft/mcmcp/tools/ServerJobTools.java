@@ -51,14 +51,19 @@ public final class ServerJobTools {
                 + "arguments; its verdict is in server_job_status), or 'pregen' (server_pregen_chunks' "
                 + "arguments over an area of any size; submit it again to resume), 'plan_view' (server_plan_view's "
                 + "arguments, for a plan too wide to draw in one call; the image goes to the file named in the "
-                + "status's result.path), or 'build' (server_build's spec of any "
-                + "size, expanded on submit and replayed as ops). The server splits it into "
+                + "status's result.path), 'build' (server_build's spec of any "
+                + "size, expanded on submit and replayed as ops), 'import_regions' (server_import_regions' "
+                + "arguments with 'regions' [[rx, rz], ...], or every region file of the source when left out; a "
+                + "part a region, all sharing one backup), 'export_regions' (server_export_regions' arguments of "
+                + "any size; a part a region) or 'regen_chunks' (server_regen_chunks' arguments of any size). "
+                + "The server splits it into "
                 + "ordinary calls and works through them at its own pace, pausing while it struggles. Poll "
                 + "server_job_status; the job survives your script or client restarting, and its chunk holds are "
                 + "its own.")
             .schema(JsonSchema.object()
                 .enumeration("kind", "What to run.", "apply_ops", "set_blocks", "get_blocks", "find_blocks",
-                    "count_blocks", "surface", "relight", "test", "pregen", "plan_view", "build")
+                    "count_blocks", "surface", "relight", "test", "pregen", "plan_view", "build", "import_regions",
+                    "export_regions", "regen_chunks")
                 .property("args", Json.obj("type", "object"))
                 .string("label", "A name to know it by in lists and the orchestrator.")
                 .integer("waitForSlot", "Seconds to wait for a free job slot (4 per agent, 8 per player, 16 per "
@@ -215,6 +220,26 @@ public final class ServerJobTools {
         String unknown = ArgumentNames.describeUnknown(toolName, tool.getInputSchema(), args);
         if (unknown != null) {
             return ToolResult.error(unknown);
+        }
+        if ("export_regions".equals(kind) && !args.has("name")) {
+            // Every part adds to one export folder.
+            args = JobParts.copy(args);
+            args.addProperty("name", "export-" + System.currentTimeMillis());
+        }
+        if ("import_regions".equals(kind) || "regen_chunks".equals(kind)) {
+            // Settled once here, since splitting is pure: every part adds to one backup, which server_undo
+            // restores as a whole, and an import with no 'regions' takes every region file its source holds.
+            args = JobParts.copy(args);
+            if ("import_regions".equals(kind) && !args.has("regions")) {
+                String listing = ServerRegionImportTools.listSourceRegions(context, args);
+                if (listing != null) {
+                    return ToolResult.error(listing);
+                }
+            }
+            if ("apply".equals(Json.getString(args, "mode", "dryRun")) && Json.getBoolean(args, "backup", true)
+                && !args.has("backupId")) {
+                args.addProperty("backupId", RegionFiles.newBackupId());
+            }
         }
         int maxWrite = McmcpConfig.getMaxWriteCells();
         int volume = McmcpConfig.getMaxBlockVolume();

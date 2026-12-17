@@ -218,7 +218,8 @@ public final class ServerAreaTools {
         // Progress by the clock, not by the slice or the box's size (#220): one report a slice floods the
         // link, and a small box of slow chunks said nothing at all.
         final long[] lastReport = {System.nanoTime()};
-        return ServerChunkTools.walk(context, dimension, box.minX, box.minZ, box.maxX, box.maxZ, 0, tile -> {
+        return ServerChunkTools.walk(context, dimension, box.minX, box.minZ, box.maxX, box.maxZ, 0, false,
+            ServerChunkTools.cubesOfY(context, "y", box.minY, box.maxY), tile -> {
             int done = tile.firstChunk;
             int end = tile.lastChunk + 1;
             while (done < end) {
@@ -275,7 +276,7 @@ public final class ServerAreaTools {
             }
             json.add("blocks", blocks);
             json.add("chunks", chunksBlock);
-            cubicNote(json, box.height, "counted");
+            cubicNote(json, box.height, "counted", chunksBlock);
             // A bare 0 read as "none here" when it meant "not looked at" or "that filter names nothing"
             // (#208): say which.
             JsonArray unmatched = filtersMatchingNoBlock(include);
@@ -294,12 +295,30 @@ public final class ServerAreaTools {
 
     /**
      * In a world that is not 0-255 (#248), says what the box was clamped to and that only loaded cubes
-     * were read: a cube not loaded is neither counted nor air.
+     * were read: a cube not loaded is neither counted nor air. With load: true, how many cubes the call
+     * loaded and how many are not saved (#252), from the {@code chunks} block's {@code cubes}.
      */
-    static void cubicNote(JsonObject json, YRange height, String verb) {
-        if (!height.isVanilla()) {
-            json.addProperty("worldY", height.describe());
-            json.addProperty("cubic", "Only loaded cubes are " + verb + "; load a cube by going near it.");
+    static void cubicNote(JsonObject json, YRange height, String verb, @javax.annotation.Nullable JsonObject chunks) {
+        if (height.isVanilla()) {
+            return;
+        }
+        json.addProperty("worldY", height.describe());
+        JsonObject cubes = chunks != null && chunks.has("cubes") && chunks.get("cubes").isJsonObject()
+            ? chunks.getAsJsonObject("cubes") : null;
+        if (cubes == null) {
+            json.addProperty("cubic", "Only loaded cubes are " + verb + ". Pass load: true with y (and toY) to "
+                + "load the saved cubes between them.");
+        }
+        else if (!cubes.has("loaded")) {
+            json.addProperty("cubic", "Only loaded cubes are " + verb + ": this call gave no y, so load: true "
+                + "loaded no cube. Pass y (and toY) to load the saved cubes between them.");
+        }
+        else {
+            int notSaved = Json.getInt(cubes, "notSaved", 0);
+            json.addProperty("cubic", "Loaded cubes are " + verb + ": " + Json.getInt(cubes, "loaded", 0)
+                + " loaded for this call, " + Json.getInt(cubes, "alreadyLoaded", 0) + " already loaded"
+                + (notSaved > 0 ? ", " + notSaved + " not saved (never generated, so not loaded or " + verb + ")" : "")
+                + ".");
         }
     }
 
@@ -546,8 +565,11 @@ public final class ServerAreaTools {
         final long[] at = {start};
         // Progress by the clock, as the count's.
         final long[] lastReport = {System.nanoTime()};
+        // In a cubic world, the cubes of the box's y and of 'near''s reach above and below it (#252).
+        final int reach = near == null ? 0 : near.radius();
         return ServerChunkTools.walk(context, dimension, box.minX, box.minZ, box.maxX, box.maxZ,
-            near == null ? 0 : near.radius(), new ServerChunkTools.TileReader() {
+            reach, false, ServerChunkTools.cubesOfY(context, "y", box.minY - reach, box.maxY + reach),
+            new ServerChunkTools.TileReader() {
             @Override
             public boolean needs(ReadTiles.Tile tile) {
                 return at[0] < end && finder.matches.size() < limit && at[0] / stride <= tile.lastChunk;
@@ -626,7 +648,7 @@ public final class ServerAreaTools {
                 json.addProperty("note", "More matches may follow: call again with the same box and this cursor.");
             }
             json.add("chunks", chunksBlock);
-            cubicNote(json, box.height, "searched");
+            cubicNote(json, box.height, "searched", chunksBlock);
             return ToolResult.structured(json);
         });
     }
@@ -1002,7 +1024,9 @@ public final class ServerAreaTools {
         // Vanilla's checkLight does nothing at a cell unless everything within 16 blocks is loaded,
         // so the box's own chunks leave its edges unrelit (#82). A one-chunk margin covers that.
         final Set<Long> chunks = ChunkKeys.box(box.minX - 16, box.minZ - 16, box.maxX + 16, box.maxZ + 16);
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+        // In a cubic world, the cubes of the box's y and 16 blocks round it, when y is given (#252).
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+            context.has("y") ? ServerChunkTools.cubesOfBox(context, box.minY - 16, box.maxY + 16) : null, outcome -> {
             final List<Long> pending = new ArrayList<>(box.chunks());
             // cells checked, cells whose light changed, chunks resent, cells skipped for unloaded
             // neighbours, column heights corrected, open-sky cells raised to 15

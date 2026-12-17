@@ -175,8 +175,11 @@ public final class ServerSpaceTools {
                 return ToolResult.error("No target '" + name + "' with any cells in this world.");
             }
             int margin = context.getBoundedInt("margin", 2, 0, 32);
-            box = new int[] {bounds[0] - margin, Math.max(0, bounds[1] - margin), bounds[2] - margin,
-                bounds[3] + margin, Math.min(255, bounds[4] + margin), bounds[5] + margin};
+            // Clamped to the world's own height, not 0-255: a target can sit anywhere in a tall world
+            // (#253), and a box clamped to 255 from above it was upside down.
+            com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(target.dimension());
+            box = new int[] {bounds[0] - margin, height.clamp((long) bounds[1] - margin), bounds[2] - margin,
+                bounds[3] + margin, height.clamp((long) bounds[4] + margin), bounds[5] + margin};
             dimension = target.dimension();
         }
         else {
@@ -208,7 +211,9 @@ public final class ServerSpaceTools {
         }
         final boolean separate = context.getBoolean("separate", false);
 
-        return ServerChunkTools.withChunks(context, dimension, ChunkKeys.box(box[0], box[2], box[3], box[5]), outcome -> {
+        // In a cubic world, load: true loads the box's cubes (#252).
+        return ServerChunkTools.withChunks(context, dimension, ChunkKeys.box(box[0], box[2], box[3], box[5]),
+            context.getBoolean("load", false), false, ServerChunkTools.cubesOfBox(context, box[1], box[4]), outcome -> {
             VoxelGrid grid = new VoxelGrid(box[0], box[1], box[2], box[3], box[4], box[5]);
             long unloaded = read(context, dimension, grid, passable);
 

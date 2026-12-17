@@ -29,8 +29,17 @@ public final class GameStorage {
     public static final String UNDO = "undo";
     public static final String MARKS = "marks";
     public static final String JOURNAL = "journal";
+    /** Whole-chunk import backups (#260): {@code <world>/mcmcp-undo-regions/<id>/}, one item a backup. */
+    public static final String REGION_UNDO = "regionUndo";
+    /** Files sent with game_put_file: {@code mcmcp/inbox/<owner>/<group>/}, one item a group. */
+    public static final String INBOX = "inbox";
+    /** server_export_regions' output: {@code mcmcp/export/<name>/}, one item an export. */
+    public static final String EXPORTS = "exports";
 
-    public static final String[] KINDS = {DUMPS, SCREENSHOTS, UNDO, MARKS};
+    public static final String[] KINDS = {DUMPS, SCREENSHOTS, UNDO, MARKS, REGION_UNDO, INBOX, EXPORTS};
+
+    /** The folder a world keeps its region import backups in. */
+    static final String REGION_UNDO_FOLDER = "mcmcp-undo-regions";
 
     private static final long DAY_MILLIS = 86_400_000L;
 
@@ -70,6 +79,9 @@ public final class GameStorage {
         rows.add(screenshots(game).toJson(SCREENSHOTS, "Screenshots and maps MCMCP named"));
         rows.add(undo(game).toJson(UNDO, "Undo points"));
         rows.add(marks(game).toJson(MARKS, "Marks"));
+        rows.add(folders(regionBackups(game)).toJson(REGION_UNDO, "Region import backups (never removed on their own)"));
+        rows.add(folders(inboxGroups(game)).toJson(INBOX, "Files sent to the game (game_put_file)"));
+        rows.add(folders(directories(new File(game, "mcmcp/export"))).toJson(EXPORTS, "Region exports"));
         // Reported, not expirable: the journal rotates itself by size and keeps a fixed number of
         // files, like the orchestrator's own logs, and it is the record a crash is read from.
         JsonObject journal = journal(game).toJson(JOURNAL, "Request journal");
@@ -115,9 +127,18 @@ public final class GameStorage {
                     expireMarks(file, cutoff, removed);
                 }
                 break;
+            case REGION_UNDO:
+                expireFolders(regionBackups(game), cutoff, removed);
+                break;
+            case INBOX:
+                expireFolders(inboxGroups(game), cutoff, removed);
+                break;
+            case EXPORTS:
+                expireFolders(directories(new File(game, "mcmcp/export")), cutoff, removed);
+                break;
             default:
-                throw new IllegalArgumentException("Unknown kind '" + kind + "'; use dumps, screenshots, "
-                    + "undo or marks.");
+                throw new IllegalArgumentException("Unknown kind '" + kind + "'; use " + String.join(", ", KINDS)
+                    + ".");
         }
         JsonObject json = new JsonObject();
         json.addProperty("kind", kind);
@@ -208,6 +229,88 @@ public final class GameStorage {
             }
         }
         return folders;
+    }
+
+    /** Each world's region import backups, a folder each. */
+    static List<File> regionBackups(File game) {
+        List<File> found = new ArrayList<>();
+        for (File parent : new File[] {game, new File(game, "saves")}) {
+            for (File world : directories(parent)) {
+                found.addAll(directories(new File(world, REGION_UNDO_FOLDER)));
+            }
+        }
+        return found;
+    }
+
+    /** Every owner's inbox groups, a folder each. */
+    static List<File> inboxGroups(File game) {
+        List<File> found = new ArrayList<>();
+        for (File owner : directories(new File(game, "mcmcp/inbox"))) {
+            found.addAll(directories(owner));
+        }
+        return found;
+    }
+
+    /** Folders as items: each one's whole size, dated by its newest file. */
+    private static Usage folders(List<File> folders) {
+        Usage usage = new Usage();
+        for (File folder : folders) {
+            long[] sizeAndNewest = new long[2];
+            walk(folder, sizeAndNewest, 0);
+            usage.add(sizeAndNewest[0], sizeAndNewest[1] > 0 ? sizeAndNewest[1] : folder.lastModified());
+        }
+        return usage;
+    }
+
+    /** Removes each folder whose newest file is older than the cutoff, whole. */
+    private static void expireFolders(List<File> folders, long cutoff, long[] removed) {
+        for (File folder : folders) {
+            long[] sizeAndNewest = new long[2];
+            walk(folder, sizeAndNewest, 0);
+            long at = sizeAndNewest[1] > 0 ? sizeAndNewest[1] : folder.lastModified();
+            if (at >= cutoff) {
+                continue;
+            }
+            if (deleteTree(folder, 0)) {
+                removed[0]++;
+                removed[1] += sizeAndNewest[0];
+            }
+        }
+    }
+
+    /** Adds a folder's bytes and its newest file's time; never follows a link out of it. */
+    private static void walk(File folder, long[] sizeAndNewest, int depth) {
+        File[] entries = folder.listFiles();
+        if (entries == null || depth > 8) {
+            return;
+        }
+        for (File entry : entries) {
+            if (java.nio.file.Files.isSymbolicLink(entry.toPath())) {
+                continue;
+            }
+            if (entry.isDirectory()) {
+                walk(entry, sizeAndNewest, depth + 1);
+            }
+            else {
+                sizeAndNewest[0] += entry.length();
+                sizeAndNewest[1] = Math.max(sizeAndNewest[1], entry.lastModified());
+            }
+        }
+    }
+
+    private static boolean deleteTree(File folder, int depth) {
+        File[] entries = folder.listFiles();
+        if (entries != null && depth <= 8) {
+            for (File entry : entries) {
+                if (entry.isDirectory() && !java.nio.file.Files.isSymbolicLink(entry.toPath())) {
+                    deleteTree(entry, depth + 1);
+                }
+                else if (!entry.delete()) {
+                    return false;
+                }
+            }
+        }
+        return folder.delete();
     }
 
     static List<File> markFiles(File game) {

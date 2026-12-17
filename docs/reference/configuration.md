@@ -551,6 +551,7 @@ read live.
 | `maxHeldChunksPerCaller` | 512 | 0–65536 | Chunks one caller keeps loaded (512 is about 360 × 360 blocks), so one agent cannot take all of `maxHeldChunks`. A caller is one agent, on the endpoint or of a companion player (each agent through the orchestrator counts apart), or one background job; other callers' holds never count toward it. 0 for no per-caller limit. |
 | `maxHeldChunksPerPlayer` | 0 | 0–65536 | Chunks every agent of one companion player keeps loaded together, so one player's agents cannot take all of `maxHeldChunks` from other players. 0 for none but `maxHeldChunks`. |
 | `readTileChunks` | 64 | 16–4096 | The most a `load: true` read over a large box holds at once: it loads, reads and gives back a piece of this many chunks at a time. |
+| `maxCubesPerCall` | 4096 | 16–65536 | Cubic Chunks worlds only: the most saved cubes (16 × 16 × 16 blocks) one call's `load: true`, or one `server_keep_loaded` hold, loads at once. Over it, the call is refused before anything loads. A tiled read counts each piece apart and cuts a tall box into smaller pieces to stay within it. Cubes ride on their column's hold and count toward none of the `maxHeldChunks` caps. 4096 is 64 chunks by 1,024 blocks of height. |
 | `holdIdleSeconds` | 120 | 10–3600 | A hold unused for this long is released. |
 | `holdMaxSeconds` | 900 | 60–3600 | The lease a hold gets when it asks for none. |
 | `holdLongestLeaseSeconds` | 14400 | 60–86400 | The longest lease a hold may ask for with `maxSeconds`. The idle release still applies. |
@@ -564,6 +565,20 @@ Calls waiting for loads take turns, one chunk each in rotation, so several calls
 all make progress rather than the first starving the rest. A chunk already in memory costs no load.
 Loading slows or stops at once when the server gets worse, and only resumes after 10 seconds of
 recovery. Every change of state is logged with the tick time, heap and MCMCP's held count.
+
+## `regions`
+
+Whole chunks as Anvil region files: [`server_import_regions`](tools.md#server_import_regions),
+[`server_export_regions`](tools.md#server_export_regions),
+[`server_regen_chunks`](tools.md#server_regen_chunks) and the uploads they read,
+[`game_put_file`](tools.md#game_put_file). Every key here is read live.
+
+| Key | Default | Range | What it bounds |
+| --- | --- | --- | --- |
+| `enableRegionImport` | true | | Whether chunks may be replaced whole (an import or a regeneration with `mode: "apply"`, and restoring their backups). Off, dry runs and exports still work. An endpoint caller needs `permissions.allowWorldEdits` as well; a companion player needs `mcmcp.companion.regions`. |
+| `chunksPerTick` | 4 | 1–32 | Chunks an import or a regeneration writes in one server tick. It also waits while the server's health is not ok. |
+| `maxUploadFileMB` | 64 | 1–1024 | The largest file one `game_put_file` upload may be. |
+| `maxInboxMB` | 4096 | 1–1048576 | What one caller's inbox (`<game>/mcmcp/inbox/<owner>/`) may hold in all. Expire old uploads with `game_storage` kind `inbox`. |
 
 ## `health`
 

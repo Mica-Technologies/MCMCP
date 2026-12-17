@@ -44,7 +44,10 @@ public final class ServerUndoTools {
                 + "shows them newest first, with the tool, time, block count and area. op 'restore' "
                 + "puts the old blocks and their tile-entity data back. It refuses when any of those "
                 + "blocks has changed since the write, naming where, unless 'force' is true. A "
-                + "restore leaves an undo point of its own, so it can be undone too.\n\n"
+                + "restore leaves an undo point of its own, so it can be undone too. server_set_biomes "
+                + "leaves points of kind 'biomes', restored the same way. server_import_regions and "
+                + "server_regen_chunks leave backups of kind 'regions' (ids 'r...'): a restore imports the "
+                + "chunks back whole, leaving a backup of its own; chunks the import created are left.\n\n"
                 + "Each writer (a companion player, or an agent connection) keeps its own newest "
                 + "undo.maxUndoPoints, so other agents' writes do not push yours out; op 'list' filters "
                 + "with by ('me', or part of a writer's name), since (epoch ms) and a box (x, z, toX, toZ).")
@@ -87,7 +90,13 @@ public final class ServerUndoTools {
                 int toZ = context.getInt("toZ", z);
                 box = new int[] {Math.min(x, toX), Math.min(z, toZ), Math.max(x, toX), Math.max(z, toZ)};
             }
-            List<JsonObject> points = UndoPoints.list(folder);
+            List<JsonObject> points = new java.util.ArrayList<>(UndoPoints.list(folder));
+            // Whole-chunk region imports' backups (#260): kind 'regions', in a folder of their own.
+            List<JsonObject> regionBackups = ServerRegionImportTools.listBackups(folder.getParentFile());
+            if (!regionBackups.isEmpty()) {
+                points.addAll(regionBackups);
+                points.sort((a, b) -> Long.compare(Json.getLong(b, "at", 0L), Json.getLong(a, "at", 0L)));
+            }
             JsonArray array = new JsonArray();
             int matched = 0;
             for (JsonObject point : points) {
@@ -119,6 +128,12 @@ public final class ServerUndoTools {
         if (!"restore".equals(op)) {
             return ToolResult.error("Unknown op '" + op + "'; use list or restore.");
         }
+        String regionId = context.getString("id", null);
+        if (ServerRegionImportTools.isRegionBackup(folder.getParentFile(), regionId)) {
+            // A region import's backup (#260): restored by importing it back, under the import's own access
+            // rules (the 'regions' class through the companion), not the block writes'.
+            return ServerRegionImportTools.restoreBackup(context, regionId);
+        }
         String denied = context.refusal(Capability.WORLD_EDITS, McmcpConfig.isAllowWorldEdits(),
             "Restoring writes to the world, which is disabled by "
                 + "permissions.allowWorldEdits in the MCMCP config.");
@@ -131,6 +146,10 @@ public final class ServerUndoTools {
             return ToolResult.error("There is no undo point '" + id + "' in this world. op 'list' "
                 + "shows the ones there are.");
         }
+        if (com.micatechnologies.minecraft.mcmcp.regions.BiomeWrite.UNDO_KIND.equals(Json.getString(point, "kind", null))) {
+            // A biome write's point (#258): its own record, and its own chunks held, not its bounding box's.
+            return ServerBiomeWriteTools.restorePoint(context, folder, point, context.getBoolean("force", false));
+        }
         final File pointFolder = folder;
         final JsonObject found = point;
         JsonObject from = Json.getObject(point, "from");
@@ -140,12 +159,19 @@ public final class ServerUndoTools {
         }
         java.util.Set<Long> chunks = com.micatechnologies.minecraft.mcmcp.chunkload.ChunkKeys.box(
             Json.getInt(from, "x", 0), Json.getInt(from, "z", 0), Json.getInt(to, "x", 0), Json.getInt(to, "z", 0));
+        // In a cubic world, load: true loads the cubes of the point's box (#252).
+        com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest pointCubes = from.has("y") && to.has("y")
+            ? ServerChunkTools.cubesOfBox(context, Json.getInt(from, "y", 0), Json.getInt(to, "y", 0)) : null;
         return ServerChunkTools.withChunks(context, Json.getInt(point, "dimension", 0), chunks,
+            context.getBoolean("load", false), false, pointCubes,
             outcome -> restore(context, pointFolder, found, context.getBoolean("force", false)));
     }
 
     private static ToolResult restore(ToolContext context, File folder, JsonObject point, boolean force)
-        throws IOException {
+        throws Exception {
+        if (com.micatechnologies.minecraft.mcmcp.regions.BiomeWrite.UNDO_KIND.equals(Json.getString(point, "kind", null))) {
+            return ServerBiomeWriteTools.restorePoint(context, folder, point, force);
+        }
         final String id = Json.getString(point, "id", "");
         final int dimension = Json.getInt(point, "dimension", 0);
         final NBTTagCompound record = UndoPoints.read(folder, id);
@@ -367,14 +393,35 @@ public final class ServerUndoTools {
         if (recorder.count() == 0) {
             return null;
         }
+        return saveRecord(context, tool, dimension, recorder.count(), null, () -> {
+            WorldServer world = ServerWorldTools.requireWorld(dimension);
+            return new Object[] {UndoPoints.folder(world), recorder.toNbt(), recorder.bounds()};
+        }, area, beforeImage, result, undoes);
+    }
+
+    /**
+     * The tail every undo point shares, whatever it records: its id, its listing (who made it, which
+     * the per-writer and per-client counts go by, #95 and #256), the save and the prune, and the note
+     * in the write's result. A biome write's point ({@code server_set_biomes}) comes through here too.
+     *
+     * @param blocks the listing's block count
+     * @param extra  more listing fields, such as a {@code kind}; null for none
+     * @param take   on the game thread, as a follow-up: {folder, record NBT, bounds JSON or null}
+     */
+    @Nullable
+    static String saveRecord(ToolContext context, String tool, int dimension, int blocks, @Nullable JsonObject extra,
+                             java.util.concurrent.Callable<Object[]> take, @Nullable int[] area,
+                             @Nullable BufferedImage beforeImage, JsonObject result, @Nullable String undoes) {
         final String id = UndoPoints.newId();
         try {
-            Object[] taken = context.onGameThreadFollowUp(() -> {
-                WorldServer world = ServerWorldTools.requireWorld(dimension);
-                return new Object[] {UndoPoints.folder(world), recorder.toNbt(), recorder.bounds()};
-            });
+            Object[] taken = context.onGameThreadFollowUp(take);
             File folder = (File) taken[0];
-            JsonObject meta = UndoPoints.meta(id, tool, dimension, recorder.count(), (JsonObject) taken[2]);
+            JsonObject meta = UndoPoints.meta(id, tool, dimension, blocks, (JsonObject) taken[2]);
+            if (extra != null) {
+                for (Map.Entry<String, com.google.gson.JsonElement> entry : extra.entrySet()) {
+                    meta.add(entry.getKey(), entry.getValue());
+                }
+            }
             if (undoes != null) {
                 meta.addProperty("undoes", undoes);
             }

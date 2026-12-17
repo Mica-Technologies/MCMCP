@@ -113,7 +113,7 @@ public final class ServerItemUseBatch {
                 .stringArray("stopOnMessage", "Stop at the first use whose messages to the player contain one of "
                     + "these texts (ignoring case), e.g. a mod's refusal. The uses then run one at a time.")
                 .bool("load", "Load the chunks the uses need for this call: each clicked block's, and the one "
-                    + "its clicked face opens onto.")
+                    + "its clicked face opens onto. Chunks never generated are not loaded: see server_pregen_chunks.")
                 .string(ServerPlayerLeaseTools.LEASE_TOKEN, ServerPlayerLeaseTools.LEASE_TOKEN_DESCRIPTION)
                 .required("player", "uses")
                 .build())
@@ -205,6 +205,8 @@ public final class ServerItemUseBatch {
         }
         final List<Use> uses = new ArrayList<>();
         final Set<Long> chunks = new LinkedHashSet<>();
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder useCubes =
+            ServerChunkTools.cubeBuilder(context);
         for (int i = 0; i < rawUses.size(); i++) {
             JsonElement element = rawUses.get(i);
             if (!element.isJsonObject()) {
@@ -235,6 +237,14 @@ public final class ServerItemUseBatch {
             // And the chunk the clicked face opens onto, where the item places (#220): unheld, the use
             // itself loaded or generated it. A door's upper half is in the same column.
             chunks.add(ChunkKeys.ofBlock(pos.getX() + face.getXOffset(), pos.getZ() + face.getZOffset()));
+            // In a cubic world, load: true loads the clicked cell's cube, and the cubes of the cell on its
+            // face and the one above that, a door's upper half (#252).
+            if (useCubes != null) {
+                BlockPos beside = pos.offset(face);
+                useCubes.cell(pos.getX(), pos.getY(), pos.getZ());
+                useCubes.box(beside.getX(), beside.getY(), beside.getZ(), beside.getX(), beside.getY() + 1,
+                    beside.getZ());
+            }
         }
         final boolean readBack = context.getBoolean("readBack", false);
         final List<String> readBackKeys = Json.getStringList(context.getArguments(), "readBackKeys");
@@ -258,10 +268,13 @@ public final class ServerItemUseBatch {
             return player.dimension;
         });
 
-        return ServerChunkTools.withChunks(context, dimension, chunks, outcome -> {
+        return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), false,
+            ServerChunkTools.built(useCubes), outcome -> {
             final UndoPoints.Recorder recorder = ServerUndoTools.start(context, true);
             final JsonArray results = new JsonArray();
-            final int[] counts = new int[5];  // succeeded, changed, failed, refused, refused for an unloaded chunk
+            // succeeded, changed, failed, refused, refused for an unloaded chunk, refused for one never generated
+            final int[] counts = new int[6];
+            final boolean loadAsked = context.getBoolean("load", false);
             final boolean[] stopped = {false};
             final String[] stopReason = {null};
             // A cancel, a timeout or a throw between two tasks leaves the earlier clicks in the world;
@@ -299,7 +312,8 @@ public final class ServerItemUseBatch {
                         if (result.has("refused")) {
                             counts[3]++;
                             if (result.has("chunk")) {
-                                counts[4]++;
+                                counts[com.micatechnologies.minecraft.mcmcp.chunkload.UnloadedChunk.isUngenerated(
+                                    result.get("refused").getAsString()) ? 5 : 4]++;
                             }
                         }
                         else if ("success".equals(state)) {
@@ -347,12 +361,17 @@ public final class ServerItemUseBatch {
             json.addProperty("changed", counts[1]);
             json.addProperty("failed", counts[2]);
             json.addProperty("refused", counts[3]);
-            if (counts[4] > 0) {
-                // Said once, not on each of a thousand entries: those carry the code and the chunk.
-                json.addProperty("unloadedHint", "A use refused as 'unloaded' or 'unloadedNeighbour' names a "
-                    + "chunk that is not loaded: the clicked block's, or the one its clicked face opens onto, "
-                    + "where the item could place a block unseen. Nothing was clicked there. Pass load: true, "
-                    + "or hold the area with server_keep_loaded, and run those uses again.");
+            // Said once, not on each of a thousand entries: those carry the code and the chunk. A chunk
+            // never generated is told apart (#257): load: true does not help there, and saying it did
+            // sent a builder round the same refusal.
+            String unloadedHint = com.micatechnologies.minecraft.mcmcp.chunkload.UnloadedChunk.batchHint(counts[4], counts[5], loadAsked);
+            if (unloadedHint != null) {
+                json.addProperty("unloadedHint", unloadedHint);
+            }
+            // As a write's reply has it: which chunks were loaded for the call, and which could not be
+            // because they were never generated.
+            if (outcome != null) {
+                json.add("chunks", ServerChunkTools.describeChunks(context, dimension, chunks, outcome, true));
             }
             if (stopped[0]) {
                 json.addProperty("stoppedAt", results.size() - 1);
@@ -395,7 +414,8 @@ public final class ServerItemUseBatch {
         // goes on (#220).
         if (!world.isBlockLoaded(use.pos)) {
             result.addProperty("result", "refused");
-            result.addProperty("refused", "unloaded");
+            result.addProperty("refused", com.micatechnologies.minecraft.mcmcp.chunkload.UnloadedChunk.code(
+                ServerInteractTools.isGenerated(world, use.pos), false));
             result.add("chunk", ServerInteractTools.chunkOf(use.pos));
             return result;
         }
@@ -414,7 +434,8 @@ public final class ServerItemUseBatch {
         if ((item != null || !own.isEmpty()) && ServerInteractTools.reachesUnloaded(world, use.pos, use.face,
             item != null ? item.item : own.getItem())) {
             result.addProperty("result", "refused");
-            result.addProperty("refused", "unloadedNeighbour");
+            result.addProperty("refused", com.micatechnologies.minecraft.mcmcp.chunkload.UnloadedChunk.code(
+                ServerInteractTools.isGenerated(world, beside), true));
             result.add("chunk", ServerInteractTools.chunkOf(beside));
             return result;
         }
