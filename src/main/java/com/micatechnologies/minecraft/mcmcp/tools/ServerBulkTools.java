@@ -387,10 +387,13 @@ public final class ServerBulkTools {
             final boolean[] suspectEntry = new boolean[palette.size()];
             boolean anyTwoPart = false;
             boolean anySuspect = false;
+            // With pairing off no cell is a pair's: each goes the way of any other cell below (#262). Sent
+            // to the pair writer, which declines them, they were counted as refused and never written.
+            final boolean pairing = context.getBoolean("pairTwoPart", true);
             for (int p = 0; p < palette.size(); p++) {
                 IBlockState state = palette.get(p).state;
                 TwoPartRule.Verdict verdict = state == null ? TwoPartRule.Verdict.SINGLE : TwoPartBlocks.verdict(state);
-                twoPartEntry[p] = verdict == TwoPartRule.Verdict.PAIR;
+                twoPartEntry[p] = pairing && verdict == TwoPartRule.Verdict.PAIR;
                 suspectEntry[p] = verdict == TwoPartRule.Verdict.SUSPECTED;
                 anyTwoPart |= twoPartEntry[p];
                 anySuspect |= suspectEntry[p];
@@ -398,7 +401,7 @@ public final class ServerBulkTools {
             final java.util.Map<com.micatechnologies.minecraft.mcmcp.regions.CellKey, IBlockState> twoPart =
                 new java.util.HashMap<>();
             final TwoPartBlocks.Writer pairs = new TwoPartBlocks.Writer(twoPart, flags);
-            pairs.pairing = context.getBoolean("pairTwoPart", true);
+            pairs.pairing = pairing;
             if (anyTwoPart || anySuspect) {
                 for (int i = 0; i < count; i++) {
                     if (twoPartEntry[values[i]]) {

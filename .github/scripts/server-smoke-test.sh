@@ -934,6 +934,15 @@ case "$ABOVE_BODY" in
   *) echo "    pairTwoPart:false wrote the one cell given and nothing above it" ;;
 esac
 
+# Palette mode with pairing off counted every two-part cell as refused and wrote none of them (#262).
+PALETTE_ALONE_BODY="$(mcp_call 594 server_set_blocks "{\"mode\":\"palette\",\"pairTwoPart\":false,\"neighbourUpdates\":false,\"palette\":[\"minecraft:iron_door:1\"],\"origin\":{\"x\":$((DX + 2)),\"y\":$((DY + 1)),\"z\":${DZ}},\"cells\":[0,0,0,0]}")" \
+  || mcp_failure "palette write with pairTwoPart:false failed: ${PALETTE_ALONE_BODY}"
+PALETTE_ALONE_READ="$(mcp_call 595 server_get_block "{\"x\":$((DX + 2)),\"y\":$((DY + 1)),\"z\":${DZ}}")"
+case "$PALETTE_ALONE_READ" in
+  *'iron_door'*) echo "    palette mode with pairTwoPart:false wrote its cell as given" ;;
+  *) mcp_failure "palette mode with pairTwoPart:false did not write its cell: ${PALETTE_ALONE_BODY} / ${PALETTE_ALONE_READ}" ;;
+esac
+
 echo "==> Replaying fill and setblock lines on the server, writing only the difference"
 AX=$((SPAWN_X + 20)); AY=$((UNDO_Y + 10)); AZ=$((SPAWN_Z + 20))
 OPS="[\"fill ${AX} ${AY} ${AZ} $((AX + 2)) ${AY} $((AZ + 2)) minecraft:stone\",\"setblock $((AX + 1)) $((AY + 1)) $((AZ + 1)) minecraft:wooden_door 0\",\"setblock $((AX + 1)) $((AY + 2)) $((AZ + 1)) minecraft:wooden_door 8\",\"fill ${AX} ${AY} ${AZ} $((AX + 2)) ${AY} $((AZ + 2)) minecraft:planks 0 replace minecraft:stone\",\"setblock ${AX} $((AY + 1)) ${AZ} minecraft:glass\",\"say not a build op\"]"

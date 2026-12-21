@@ -35,16 +35,17 @@ import net.minecraft.world.World;
  * next to it changes. So both halves are set with no neighbour updates, and neighbours are told only
  * once both exist.
  *
- * <p>Two-part means a block state with a {@code half} property whose values include {@code lower}
+ * <p>Two-part means a block state with a stored {@code half} property whose values include {@code lower}
  * and {@code upper} (every {@code BlockDoor} and {@code BlockDoublePlant}, and mods' blocks built on
  * them); a bed; or a stored boolean {@code upper} or {@code top} with evidence that it really is a
  * half (CSM's tall furniture, LBE's casino cabinets, #85). {@link TwoPartRule} says what counts as
  * evidence: the flag alone does not, since CSM's cable trays use {@code top} for a one-cell tray
  * (#130). The first half is the lower one, or a bed's foot.
  *
- * <p>The boolean counts only when it is stored in the metadata. A pipe's "connected on top" is a
+ * <p>Either property counts only when it is stored in the metadata. A pipe's "connected on top" is a
  * boolean called {@code top} too, but it is worked out in {@code getActualState} and never stored, so
- * it is not mistaken for a half and nothing is written above it.
+ * it is not mistaken for a half and nothing is written above it. The same goes for a {@code half} that
+ * only says which part of a pattern to draw, as CSM's {@code crane_mast_large} has (#262).
  *
  * <p>Game thread only.
  */
@@ -393,6 +394,7 @@ final class TwoPartBlocks {
         }
     }
 
+    /** A stored {@code half} property with {@code lower} and {@code upper}, or null. */
     @Nullable
     private static IProperty<?> halfProperty(IBlockState state) {
         for (IProperty<?> property : state.getPropertyKeys()) {
@@ -404,7 +406,8 @@ final class TwoPartBlocks {
                     lower |= "lower".equals(name);
                     upper |= "upper".equals(name);
                 }
-                if (lower && upper) {
+                if (lower && upper && isStored(state, withValue(state, property, "lower"),
+                    withValue(state, property, "upper"))) {
                     return property;
                 }
             }
@@ -436,7 +439,6 @@ final class TwoPartBlocks {
      * with it set differs from the state with it clear.
      */
     @Nullable
-    @SuppressWarnings("deprecation")
     static PropertyBool upperFlag(IBlockState state) {
         for (IProperty<?> property : state.getPropertyKeys()) {
             if (!(property instanceof PropertyBool)
@@ -444,19 +446,24 @@ final class TwoPartBlocks {
                 continue;
             }
             PropertyBool flag = (PropertyBool) property;
-            Block block = state.getBlock();
-            try {
-                if (block.getMetaFromState(state.withProperty(flag, true))
-                    != block.getMetaFromState(state.withProperty(flag, false))) {
-                    return flag;
-                }
-            }
-            catch (RuntimeException e) {
-                // A mod's getMetaFromState that throws on a state it does not expect: not a pair.
-                return null;
+            if (isStored(state, state.withProperty(flag, true), state.withProperty(flag, false))) {
+                return flag;
             }
         }
         return null;
+    }
+
+    /** Whether the metadata tells {@code one} from {@code other}, two states of {@code state}'s block. */
+    @SuppressWarnings("deprecation")
+    private static boolean isStored(IBlockState state, IBlockState one, IBlockState other) {
+        Block block = state.getBlock();
+        try {
+            return block.getMetaFromState(one) != block.getMetaFromState(other);
+        }
+        catch (RuntimeException e) {
+            // A mod's getMetaFromState that throws on a state it does not expect: not a pair.
+            return false;
+        }
     }
 
     /** A position as a map key: its ints in full, never {@code BlockPos.toLong}'s 12 bits of y (#253). */
