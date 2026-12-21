@@ -88,8 +88,20 @@ public final class ServerCameraChunkTools {
                 .build())
             .serverOnly()
             .readOnly()
-            .handler(context -> "drop".equals(context.getString("op", "stream")) ? drop(context) : stream(context))
+            .handler(ServerCameraChunkTools::run)
             .build());
+    }
+
+    private static ToolResult run(final ToolContext context) throws Exception {
+        final String name = context.requireString("player");
+        Boolean cubic = context.onGameThread(() -> {
+            EntityPlayerMP player = playerNamed(name);
+            return player != null && WorldHeight.isCubic(player.getServerWorld());
+        });
+        if (cubic) {
+            return ToolResult.error(ServerChunkRefreshTools.CUBIC_REFUSAL);
+        }
+        return "drop".equals(context.getString("op", "stream")) ? drop(context) : stream(context);
     }
 
     /** chunkList's schema, its bound published. */

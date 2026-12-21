@@ -359,12 +359,14 @@ round-robin and the budget, eight to one load (`CubeRequest.CUBES_PER_LOAD`).
 - **Bounded per call, not by the caps.** `chunks.maxCubesPerCall` is checked in `admit` before
   anything is held, and a tiled read shrinks its pieces to stay within it.
 - A world that is not cubic never builds a cube queue, and its replies carry no `cubes` block.
-- **In a cubic world the governor does not ask whether a column was generated; it loads and sees.**
-  `isChunkGeneratedAt` there answered false for columns that were in the save after a restart, so
-  every saved cube read as never generated. `loadChunk` reads the save and returns null for a
-  column that is not in it, without generating, so the load itself is the answer. Tools that only
-  word a refusal (`server_use_item_on_block`, `server_pregen_chunks`' `existing` count) still ask,
-  and can call a saved column ungenerated in a cubic world.
+- **Whether a column or cube is saved is asked of `CubeLoader`, never of `isChunkGeneratedAt`**
+  (`columnExists`, `columnSaved`, `isSaved`; #261). Cubic Chunks' own answers come only from region
+  files it has already open: for any other, regionlib looks for the file under a path with its name in
+  it twice and says "not there", so after a restart every saved column and cube read as never
+  generated. `CubeLoader.SaveProbe` looks for the region file and, if there is one, reads the entry,
+  which opens it. A never-generated column is thus told without a queued load, as in a vanilla world.
+  Where the save is in another storage format the answer is null, and the load itself decides:
+  `loadChunk` reads the save and returns null for a column that is not in it, without generating.
 
 ### Hold caps: one model
 

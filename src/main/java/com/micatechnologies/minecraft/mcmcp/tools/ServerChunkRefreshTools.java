@@ -46,6 +46,11 @@ public final class ServerChunkRefreshTools {
     /** Most chunks one call covers: 11 x 11, a detached view's subject and the ground before it. */
     public static final int MAX_CHUNKS = com.micatechnologies.minecraft.mcmcp.chunkload.ViewRefresh.MAX_CHUNKS;
 
+    /** What the tools that send vanilla chunk packets say in a Cubic Chunks world (#261). */
+    static final String CUBIC_REFUSAL = "This is a Cubic Chunks world, whose blocks travel in cubes by its own packets: "
+        + "a chunk packet carries none of them, and would blank the client's column. Nothing was sent. "
+        + "Bring the player near instead (server_teleport_player, or bringPlayer on client_screenshot).";
+
     private ServerChunkRefreshTools() {
     }
 
@@ -86,12 +91,26 @@ public final class ServerChunkRefreshTools {
                 + ". Send it in pieces.");
         }
         final Set<Long> chunks = ChunkKeys.box(x1, z1, x2, z2);
+        final int[] stale = {0};
         final Integer dimension = context.onGameThread(() -> {
             EntityPlayerMP player = playerNamed(name);
+            if (player != null && WorldHeight.isCubic(player.getServerWorld())) {
+                PlayerChunkMap watching = player.getServerWorld().getPlayerChunkMap();
+                for (long key : chunks) {
+                    if (!watching.isPlayerWatchingChunk(player, ChunkKeys.x(key), ChunkKeys.z(key))) {
+                        stale[0]++;
+                    }
+                }
+            }
             return player == null ? null : player.dimension;
         });
         if (dimension == null) {
             return ToolResult.error("No player named '" + name + "' is connected.");
+        }
+        // Chunks the player is being sent anyway are current in a cubic world too, so only the others refuse.
+        if (stale[0] > 0) {
+            return ToolResult.error(stale[0] + " of those " + chunks.size() + " chunks are not being sent to '" + name
+                + "' now, and cannot be resent. " + CUBIC_REFUSAL);
         }
         // Lingering: a screenshot's view refreshes where an earlier view of its sheet streamed (ChunkLinger).
         return ServerChunkTools.withChunks(context, dimension, chunks, context.getBoolean("load", false), true,

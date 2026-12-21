@@ -1031,12 +1031,14 @@ public final class ServerAreaTools {
             // cells checked, cells whose light changed, chunks resent, cells skipped for unloaded
             // neighbours, column heights corrected, open-sky cells raised to 15
             final long[] totals = {0L, 0L, 0L, 0L, 0L, 0L};
+            final boolean[] cubic = {false};
             long startedAt = System.nanoTime();
             // The cursor: which chunk, and how far through it; minY - 1 is the sky pass before the first layer.
             final int[] cursor = {0, box.minY - 1};
             while (cursor[0] < pending.size()) {
                 context.onGameThread(() -> {
                     WorldServer world = ServerWorldTools.requireWorld(dimension);
+                    cubic[0] = WorldHeight.isCubic(world);
                     long started = System.nanoTime();
                     while (cursor[0] < pending.size() && System.nanoTime() - started < SLICE_NANOS) {
                         long key = pending.get(cursor[0]);
@@ -1049,7 +1051,7 @@ public final class ServerAreaTools {
                         if (cursor[1] < box.minY) {
                             // Cubic Chunks keeps its own heights and sky light, in its cubes (#248): the
                             // vanilla column pass would only write the chunk's unused sections.
-                            if (!WorldHeight.isCubic(world)) {
+                            if (!cubic[0]) {
                                 relightSky(chunk, box, totals);
                             }
                         }
@@ -1058,8 +1060,12 @@ public final class ServerAreaTools {
                         }
                         if (++cursor[1] > box.maxY) {
                             chunk.markDirty();
-                            resend(world, chunk);
-                            totals[2]++;
+                            // A cubic world's client keeps its blocks in cubes, sent by Cubic Chunks' own
+                            // packets: vanilla's chunk packet puts a blank column in place of them (#261).
+                            if (!cubic[0]) {
+                                resend(world, chunk);
+                                totals[2]++;
+                            }
                             cursor[0]++;
                             cursor[1] = box.minY - 1;
                         }
@@ -1076,7 +1082,13 @@ public final class ServerAreaTools {
             json.addProperty("cells", totals[0]);
             json.addProperty("lightChanged", totals[1]);
             json.addProperty("chunksResent", totals[2]);
-            json.addProperty("openSkyRaised", totals[5]);
+            if (cubic[0]) {
+                json.addProperty("cubic", "This is a Cubic Chunks world, which keeps its own sky light and heights: "
+                    + "only the box's cells were relit, no open sky was raised, and no chunk was resent.");
+            }
+            else {
+                json.addProperty("openSkyRaised", totals[5]);
+            }
             if (totals[4] > 0) {
                 json.addProperty("heightsCorrected", totals[4]);
             }
@@ -1095,7 +1107,8 @@ public final class ServerAreaTools {
      * Game thread: before any layer of a chunk, corrects the height of the box's columns in it and
      * sets every cell of those columns that sees the sky to 15, from the ground to the top of the
      * world, above the box as well as in it. Vanilla's relight trusts both, and spreads darkness
-     * from a cell that wrongly reads 0 (#82); after this, no open-sky cell can come out dark.
+     * from a cell that wrongly reads 0 (#82); after this, no open-sky cell can come out dark. Never for
+     * a cubic world, whose light is in its cubes.
      */
     private static void relightSky(Chunk chunk, Box box, long[] totals) {
         int baseX = chunk.x << 4;
@@ -1105,7 +1118,8 @@ public final class ServerAreaTools {
         int fromZ = Math.max(box.minZ, baseZ) - baseZ;
         int toZ = Math.min(box.maxZ, baseZ + 15) - baseZ;
         totals[4] += SkyLight.heights(chunk, fromX, toX, fromZ, toZ);
-        totals[5] += SkyLight.openSky(chunk, fromX, toX, fromZ, toZ, 0, 255);
+        com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.of(chunk.getWorld());
+        totals[5] += SkyLight.openSky(chunk, fromX, toX, fromZ, toZ, height.min, height.max);
     }
 
     /** Game thread: relights one y layer of one chunk's share of the box. */

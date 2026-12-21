@@ -228,7 +228,8 @@ public final class ServerInteractTools {
                         refused.addProperty("message", "Nothing was clicked: the cell on the clicked face is in "
                             + "a chunk that is not loaded, and an item used here could place a block there unseen. "
                             + com.micatechnologies.minecraft.mcmcp.chunkload.UnloadedChunk.advice(
-                                ChunkKeys.describe(ChunkKeys.ofBlock(unloaded.getX(), unloaded.getZ())), generated, load));
+                                ChunkKeys.describe(ChunkKeys.ofBlock(unloaded.getX(), unloaded.getZ())), generated, load,
+                                cubeOf(world, unloaded)));
                         return refused;
                     }
 
@@ -663,11 +664,16 @@ public final class ServerInteractTools {
                             EnumFacing face, boolean loadAsked) {
         if (!world.isBlockLoaded(pos)) {
             return "Nothing was clicked. " + com.micatechnologies.minecraft.mcmcp.chunkload.UnloadedChunk.advice(
-                ChunkKeys.describe(ChunkKeys.ofBlock(pos.getX(), pos.getZ())), isGenerated(world, pos), loadAsked);
+                ChunkKeys.describe(ChunkKeys.ofBlock(pos.getX(), pos.getZ())), isGenerated(world, pos), loadAsked,
+                cubeOf(world, pos));
         }
         int buildLimit = server.getBuildLimit();
         if (!(pos.getY() < buildLimit - 1 || face != EnumFacing.UP && pos.getY() < buildLimit)) {
-            return "That is above the build limit.";
+            // Cubic Chunks raises only the default, so a server.properties written before it still says 256 (#261).
+            return "That is above the build limit" + (WorldHeight.isCubic(world)
+                ? ", " + buildLimit + " on this server for a player's clicks too, though the world is taller: raise or "
+                    + "remove max-build-height in server.properties and restart. server_set_blocks is not bound by it."
+                : ".");
         }
         if (server.isBlockProtected(world, pos, player)) {
             return "That block is inside spawn protection, which this player may not change.";
@@ -700,7 +706,8 @@ public final class ServerInteractTools {
      * header, and it never loads or generates. Game thread.
      */
     static boolean isGenerated(WorldServer world, BlockPos pos) {
-        boolean column = world.getChunkProvider().isChunkGeneratedAt(pos.getX() >> 4, pos.getZ() >> 4);
+        boolean column = com.micatechnologies.minecraft.mcmcp.chunkload.CubeLoader.columnExists(world, pos.getX() >> 4,
+            pos.getZ() >> 4);
         // In a Cubic Chunks world a generated column can still lack the cube (#252), and load: true never
         // generates one, so "pass load: true" would be advice the caller has already followed.
         if (column && WorldHeight.isCubic(world)) {
@@ -709,6 +716,12 @@ public final class ServerInteractTools {
             return cube == null || cube;
         }
         return column;
+    }
+
+    /** The cube {@code pos} is in, {@code y >> 4}, for a refusal's words; null in a world without cubes. */
+    @javax.annotation.Nullable
+    static Integer cubeOf(WorldServer world, BlockPos pos) {
+        return WorldHeight.isCubic(world) ? Integer.valueOf(pos.getY() >> 4) : null;
     }
 
     /** The stack a use from {@code slot} would hold, the selected slot when it is negative. Game thread. */

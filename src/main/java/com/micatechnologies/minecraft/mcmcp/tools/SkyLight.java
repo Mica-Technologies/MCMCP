@@ -138,7 +138,7 @@ final class SkyLight {
         for (int z = fromZ; z <= toZ; z++) {
             for (int x = fromX; x <= toX; x++) {
                 int y = Math.max(fromY, Math.max(0, heights[z << 4 | x]));
-                while (y <= toY && y <= 255) {
+                while (y <= toY && y >> 4 < sections.length) {
                     ExtendedBlockStorage storage = sections[y >> 4];
                     if (storage == Chunk.NULL_BLOCK_STORAGE) {
                         y = (y | 15) + 1;

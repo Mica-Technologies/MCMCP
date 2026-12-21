@@ -607,6 +607,24 @@ public final class ServerBulkTools {
     }
 
     /**
+     * Adds a {@code [x0, y0, z0, x1, y1, z1]} box, corners either way round, to the chunks a call holds
+     * and, in a server with Cubic Chunks, its cubes to {@code cubes} (#261).
+     */
+    static void addHeldBox(JsonArray box, Set<Long> chunks,
+                           @Nullable com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder cubes) {
+        int x0 = box.get(0).getAsInt();
+        int y0 = box.get(1).getAsInt();
+        int z0 = box.get(2).getAsInt();
+        int x1 = box.get(3).getAsInt();
+        int y1 = box.get(4).getAsInt();
+        int z1 = box.get(5).getAsInt();
+        chunks.addAll(ChunkKeys.box(Math.min(x0, x1), Math.min(z0, z1), Math.max(x0, x1), Math.max(z0, z1)));
+        if (cubes != null) {
+            cubes.box(x0, y0, z0, x1, y1, z1);
+        }
+    }
+
+    /**
      * The budget step a write takes before it asks for its chunks to be held; its other half is
      * {@link #chargeWritesInHold}, the first thing inside the hold.
      *
@@ -865,7 +883,8 @@ public final class ServerBulkTools {
                     + "Vanilla build commands are read exactly; another mod's command by the shape of its "
                     + "numbers: two in a row an x z column, six a box, three a point.")
                 .array("loadBoxes", "Also load these, for coordinates no command spells out: each "
-                    + "[x0, z0, x1, z1], or [x, z, radius]. Implies load.", Json.obj("type", "array"))
+                    + "[x0, z0, x1, z1], [x, z, radius], or [x0, y0, z0, x1, y1, z1], whose y a Cubic "
+                    + "Chunks world loads the saved cubes of. Implies load.", Json.obj("type", "array"))
                 .object("profile", CommandProfiling.DESCRIPTION, CommandProfiling.schema())
                 .integer("loadMargin", "Blocks to grow every command's load box by on x and z, for a command "
                     + "whose effect reaches past the coordinates it names (one that builds around the column "
@@ -974,15 +993,16 @@ public final class ServerBulkTools {
             return new int[] {spawn.getX(), spawn.getY(), spawn.getZ(), 0};
         });
         final Set<Long> chunks = new LinkedHashSet<>();
-        // In a cubic world, the cubes of the boxes the commands name (#252). loadBoxes give no y: columns only.
+        // In a cubic world, the cubes of the boxes the commands name (#252), and of the loadBoxes that give a y (#261).
         final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder commandCubes =
             ServerChunkTools.cubeBuilder(true);
+        final com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(base[3]);
         int unread = 0;
         for (CommandBatch.Entry entry : entries) {
             // A command run at a position of its own resolves ~ against it, and its player stands
             // there: that chunk is loaded as a command's coordinates are (#127).
             int[] from = entry.at == null ? base : CommandBatch.blockOf(entry.at);
-            List<int[]> boxes = new ArrayList<>(CommandTargets.loadBoxes(entry.command, from));
+            List<int[]> boxes = new ArrayList<>(CommandTargets.loadBoxes(entry.command, from, height));
             if (boxes.isEmpty()) {
                 unread++;
             }
@@ -1001,12 +1021,16 @@ public final class ServerBulkTools {
         JsonArray extra = Json.getArray(context.getArguments(), "loadBoxes");
         if (extra != null) {
             for (com.google.gson.JsonElement element : extra) {
-                if (!element.isJsonArray() || element.getAsJsonArray().size() < 3
-                    || element.getAsJsonArray().size() > 4) {
-                    return ToolResult.error("Each loadBoxes entry is [x0, z0, x1, z1] or [x, z, radius]; got "
-                        + element + ".");
+                int size = element.isJsonArray() ? element.getAsJsonArray().size() : 0;
+                if (size != 3 && size != 4 && size != 6) {
+                    return ToolResult.error("Each loadBoxes entry is [x0, z0, x1, z1], [x, z, radius] or "
+                        + "[x0, y0, z0, x1, y1, z1]; got " + element + ".");
                 }
                 JsonArray box = element.getAsJsonArray();
+                if (size == 6) {
+                    addHeldBox(box, chunks, commandCubes);
+                    continue;
+                }
                 int a = box.get(0).getAsInt();
                 int b = box.get(1).getAsInt();
                 if (box.size() == 3) {
@@ -1024,8 +1048,8 @@ public final class ServerBulkTools {
         final boolean load = context.getBoolean("load", true) || extra != null && extra.size() > 0;
         final int unreadCommands = unread;
 
-        // The boxes are read from the commands' numbers, some of them guessed (an x z pair stands for y 0 to
-        // 255), and load is on by default: a batch whose guesses reach more cubes than one call may load
+        // The boxes are read from the commands' numbers, some of them guessed (an x z pair stands for a
+        // whole column), and load is on by default: a batch whose guesses reach more cubes than one call may load
         // keeps the columns-only loading it had before, and its reply's note says no cubes were loaded.
         com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest commandRequest = ServerChunkTools.built(commandCubes);
         if (commandRequest != null && commandRequest.count(chunks) > McmcpConfig.getChunkMaxCubesPerCall()) {

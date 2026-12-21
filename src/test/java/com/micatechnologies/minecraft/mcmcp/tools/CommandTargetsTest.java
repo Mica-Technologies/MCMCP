@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.micatechnologies.minecraft.mcmcp.regions.YRange;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -50,6 +51,31 @@ class CommandTargetsTest {
         List<int[]> boxes = CommandTargets.loadBoxes("/elevator floors 171 -6227 east 63:L 75:2 210:R replace", PLAYER);
         assertEquals(1, boxes.size());
         assertArrayEquals(new int[]{167, 0, -6231, 175, 255, -6223}, boxes.get(0));
+    }
+
+    @Test
+    void anXZPairInATallWorldReachesVanillasColumnAndTheSendersHeight() {
+        YRange cubic = new YRange(-1_073_741_824, 1_073_741_823);
+        List<int[]> low = CommandTargets.loadBoxes("/elevator install 171 -6227 facing", PLAYER, cubic);
+        assertEquals(1, low.size());
+        assertArrayEquals(new int[]{167, -64, -6231, 175, 255, -6223}, low.get(0));
+        List<int[]> high = CommandTargets.loadBoxes("/elevator install 171 -6227 facing", new int[]{0, 3000, 0}, cubic);
+        assertEquals(2, high.size());
+        assertArrayEquals(new int[]{167, 0, -6231, 175, 255, -6223}, high.get(0));
+        assertArrayEquals(new int[]{167, 2872, -6231, 175, 3128, -6223}, high.get(1));
+    }
+
+    @Test
+    void aColumnNeverReachesOutsideTheWorldOrPastItsInts() {
+        YRange tall = new YRange(-1024, 1023);
+        for (int[] span : CommandTargets.columnSpans(1020, tall)) {
+            assertTrue(span[0] >= -1024 && span[1] <= 1023 && span[0] <= span[1]);
+        }
+        YRange whole = new YRange(Integer.MIN_VALUE, Integer.MAX_VALUE);
+        for (int[] span : CommandTargets.columnSpans(Integer.MAX_VALUE, whole)) {
+            assertTrue(span[0] <= span[1]);
+        }
+        assertArrayEquals(new int[]{0, 127}, CommandTargets.columnSpans(64, new YRange(0, 127)).get(0));
     }
 
     @Test

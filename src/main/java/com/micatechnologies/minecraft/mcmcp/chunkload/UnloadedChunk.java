@@ -1,5 +1,7 @@
 package com.micatechnologies.minecraft.mcmcp.chunkload;
 
+import javax.annotation.Nullable;
+
 /**
  * Why a use or write could not reach a chunk, and what to do about it (#257).
  *
@@ -12,6 +14,10 @@ package com.micatechnologies.minecraft.mcmcp.chunkload;
  * <p>Pure: no Minecraft class.
  */
 public final class UnloadedChunk {
+
+    /** How a cube comes to be: server_pregen_chunks makes only the columns, which hold no blocks. */
+    private static final String CUBIC_GENERATE = "Cubic Chunks generates it when a player comes near "
+        + "(server_pregen_chunks makes columns, not cubes)";
 
     private UnloadedChunk() {
     }
@@ -41,6 +47,25 @@ public final class UnloadedChunk {
      * @param loadAsked whether the call passed {@code load: true}
      */
     public static String advice(String chunk, boolean generated, boolean loadAsked) {
+        return advice(chunk, generated, loadAsked, null);
+    }
+
+    /**
+     * As above, for a cell of a Cubic Chunks world, where a chunk that exists can lack the cube (#261).
+     *
+     * @param cubeY the cell's cube, {@code y >> 4}; null in a world that is not cubic
+     */
+    public static String advice(String chunk, boolean generated, boolean loadAsked, @Nullable Integer cubeY) {
+        if (cubeY != null) {
+            String cube = "The cube of chunk " + chunk + " from y " + (cubeY << 4) + " to " + ((cubeY << 4) + 15);
+            if (!generated) {
+                return cube + " has never been generated, and load: true and holds never generate. "
+                    + CUBIC_GENERATE + ", then try again.";
+            }
+            return cube + " is not loaded" + (loadAsked ? " although load: true was passed: it unloaded while the "
+                + "call ran. Hold the area with server_keep_loaded, giving y and toY, and try again."
+                : ". Pass load: true, or hold the area with server_keep_loaded, giving y and toY.");
+        }
         if (!generated) {
             return "Chunk " + chunk + " has never been generated, and load: true and holds never generate. "
                 + "Generate it with server_pregen_chunks, or bring a player within view distance of it, then "
@@ -61,6 +86,11 @@ public final class UnloadedChunk {
      * @return the hint, or null when no use was refused for its chunk
      */
     public static String batchHint(int unloaded, int ungenerated, boolean loadAsked) {
+        return batchHint(unloaded, ungenerated, loadAsked, false);
+    }
+
+    /** As above; {@code cubic} for a Cubic Chunks world, whose cubes no tool generates (#261). */
+    public static String batchHint(int unloaded, int ungenerated, boolean loadAsked, boolean cubic) {
         if (unloaded == 0 && ungenerated == 0) {
             return null;
         }
@@ -68,8 +98,10 @@ public final class UnloadedChunk {
         if (ungenerated > 0) {
             hint.append(ungenerated).append(" use(s) are 'ungenerated' or 'ungeneratedNeighbour': the chunk "
                 + "named (the clicked block's, or the one its clicked face opens onto) has never been "
-                + "generated, and load: true and holds never generate. Generate those chunks with "
-                + "server_pregen_chunks, or bring a player within view distance, then run those uses again. ");
+                + "generated" + (cubic ? " at that y" : "") + ", and load: true and holds never generate. "
+                + (cubic ? CUBIC_GENERATE + "; then run those uses again. "
+                    : "Generate those chunks with server_pregen_chunks, or bring a player within view distance, "
+                        + "then run those uses again. "));
         }
         if (unloaded > 0) {
             hint.append(unloaded).append(" use(s) are 'unloaded' or 'unloadedNeighbour': the chunk named exists "

@@ -514,6 +514,7 @@ public final class ServerWorldTools {
                             // Writing would load the chunk, or generate it; never this tool's call.
                             JsonObject refused = new JsonObject();
                             refused.addProperty("unloaded", true);
+                            refused.addProperty("cubic", WorldHeight.isCubic(world));
                             return refused;
                         }
                         JsonObject previous = GameJson.block(world, pos);
@@ -551,6 +552,13 @@ public final class ServerWorldTools {
                 if (recorder != null) {
                     ServerUndoTools.finish(context, recorder, "server_set_block", dimension, null, null,
                         result, null);
+                }
+                if (result.has("unloaded") && result.get("cubic").getAsBoolean()) {
+                    // A column held without a y holds no cube, so that advice is not enough here (#261).
+                    return ToolResult.error("x=" + x + ", y=" + y + ", z=" + z + " is in a cube that is not loaded, "
+                        + "so nothing was written. In a Cubic Chunks world holding the column is not enough: "
+                        + "give server_keep_loaded a y (and toY) as well, or write with server_set_blocks and "
+                        + "load: true. A cube never generated is loaded by neither; a player has to come near.");
                 }
                 if (result.has("unloaded")) {
                     return ToolResult.error("x=" + x + ", z=" + z + " is in a chunk that is not loaded, so nothing "

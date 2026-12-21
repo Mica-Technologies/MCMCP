@@ -134,7 +134,8 @@ public final class ServerTestTools {
                     + "early, passed is false and finallyStopped says why.", Json.obj("type", "object"))
                 .property("vars", Json.obj("type", "object"))
                 .property("defs", Json.obj("type", "object"))
-                .array("hold", "Chunk areas to keep loaded for the whole run, each [x0, z0, x1, z1].",
+                .array("hold", "Chunk areas to keep loaded for the whole run, each [x0, z0, x1, z1], or "
+                    + "[x0, y0, z0, x1, y1, z1], whose y a Cubic Chunks world loads the saved cubes of.",
                     Json.obj("type", "array"))
                 .integer("dimension", "Dimension of 'hold'. Default 0.")
                 .integer("maxSeconds", "Stop after this long, restoring as usual. Default " + DEFAULT_SECONDS
@@ -261,12 +262,20 @@ public final class ServerTestTools {
         } catch (IllegalArgumentException e) {
             return ToolResult.error("'hold': " + e.getMessage());
         }
+        final com.micatechnologies.minecraft.mcmcp.chunkload.CubeRequest.Builder holdCubes =
+            ServerChunkTools.cubeBuilder(true);
         if (hold != null) {
             for (JsonElement area : hold) {
-                if (!area.isJsonArray() || area.getAsJsonArray().size() != 4) {
-                    return ToolResult.error("Each 'hold' entry is [x0, z0, x1, z1]; got " + area + ".");
+                int size = area.isJsonArray() ? area.getAsJsonArray().size() : 0;
+                if (size != 4 && size != 6) {
+                    return ToolResult.error("Each 'hold' entry is [x0, z0, x1, z1] or [x0, y0, z0, x1, y1, z1]; got "
+                        + area + ".");
                 }
                 JsonArray box = area.getAsJsonArray();
+                if (size == 6) {
+                    ServerBulkTools.addHeldBox(box, chunks, holdCubes);
+                    continue;
+                }
                 int x0 = box.get(0).getAsInt();
                 int z0 = box.get(1).getAsInt();
                 int x1 = box.get(2).getAsInt();
@@ -275,7 +284,8 @@ public final class ServerTestTools {
             }
         }
         final long started = System.currentTimeMillis();
-        return ServerChunkTools.withChunks(context, context.getInt("dimension", 0), chunks, !chunks.isEmpty(), outcome -> {
+        return ServerChunkTools.withChunks(context, context.getInt("dimension", 0), chunks, !chunks.isEmpty(), false,
+            ServerChunkTools.built(holdCubes), outcome -> {
             String stopped = null;
             try {
                 runSteps(run, steps);

@@ -193,10 +193,16 @@ public final class ServerSpaceTools {
             if (raw.size() != 6) {
                 return ToolResult.error("Give 'box' as [x1, y1, z1, x2, y2, z2], or a 'target'.");
             }
-            box = new int[] {Math.min(raw.get(0), raw.get(3)), Math.max(0, Math.min(raw.get(1), raw.get(4))),
-                Math.min(raw.get(2), raw.get(5)), Math.max(raw.get(0), raw.get(3)), Math.min(255, Math.max(raw.get(1), raw.get(4))),
-                Math.max(raw.get(2), raw.get(5))};
             dimension = context.getInt("dimension", 0);
+            // The world's own height here too (#261): as 0-255, a box in a tall world was cut or upside down.
+            com.micatechnologies.minecraft.mcmcp.regions.YRange height = WorldHeight.server(dimension);
+            int bottom = Math.max(height.min, Math.min(raw.get(1), raw.get(4)));
+            int top = Math.min(height.max, Math.max(raw.get(1), raw.get(4)));
+            if (top < bottom) {
+                return ToolResult.error("That box is outside the world: y must be " + height.describe() + ".");
+            }
+            box = new int[] {Math.min(raw.get(0), raw.get(3)), bottom, Math.min(raw.get(2), raw.get(5)),
+                Math.max(raw.get(0), raw.get(3)), top, Math.max(raw.get(2), raw.get(5))};
         }
         long volume = VoxelGrid.volume(box[0], box[1], box[2], box[3], box[4], box[5]);
         if (volume > MAX_CELLS) {

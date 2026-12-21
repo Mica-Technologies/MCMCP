@@ -36,6 +36,18 @@ class UnloadedChunkTest {
     }
 
     @Test
+    void aCubeNeverGeneratedIsNotPointedAtPregenWhichMakesNoCubes() {
+        String advice = UnloadedChunk.advice("[4,5]", false, true, -1);
+        assertTrue(advice.contains("from y -16 to -1") && advice.contains("a player comes near"), advice);
+        assertFalse(advice.contains("Generate it with server_pregen_chunks"), advice);
+        String unloaded = UnloadedChunk.advice("[4,5]", true, false, 20);
+        assertTrue(unloaded.contains("from y 320 to 335") && unloaded.contains("giving y and toY"), unloaded);
+        String batch = UnloadedChunk.batchHint(0, 2, true, true);
+        assertTrue(batch.contains("a player comes near"), batch);
+        assertFalse(batch.contains("Generate those chunks with"), batch);
+    }
+
+    @Test
     void aBatchHearsOnceOfEachKindItMetAndNothingWhenItMetNeither() {
         assertNull(UnloadedChunk.batchHint(0, 0, true));
         String both = UnloadedChunk.batchHint(2, 5, false);

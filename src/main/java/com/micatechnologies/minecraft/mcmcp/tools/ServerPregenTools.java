@@ -49,7 +49,7 @@ public final class ServerPregenTools {
                 + "world as a whole. It waits while the server is struggling or the world holds more than "
                 + "maxLoadedChunks. At most " + MAX_CHUNKS + " chunks a call: for more, use server_job_submit "
                 + "kind 'pregen' with these arguments, which runs in the background and survives restarts "
-                + "(submit it again to resume).")
+                + "(submit it again to resume). In a Cubic Chunks world it makes empty columns only, no cubes, and none are kept.")
             .schema(JsonSchema.object()
                 .integer("x", "X of one corner, in blocks.")
                 .integer("z", "Z of one corner, in blocks.")
@@ -87,8 +87,10 @@ public final class ServerPregenTools {
         final int dimension = context.getInt("dimension", 0);
         final int perTick = context.getBoundedInt("chunksPerTick", 1, 1, MAX_PER_TICK);
 
+        final boolean[] cubic = {false};
         final Object[] setup = context.onGameThread(() -> {
             WorldServer world = ServerWorldTools.requireWorld(dimension);
+            cubic[0] = WorldHeight.isCubic(world);
             if (world.disableLevelSaving) {
                 return new Object[] {"Saving is off in dimension " + dimension + " (save-off), so no chunk the pass "
                     + "loads could be unloaded again. Turn saving on (save-on) and try again."};
@@ -183,6 +185,11 @@ public final class ServerPregenTools {
         json.addProperty("millis", millis);
         if (totals[0] > 0 && millis > 0) {
             json.addProperty("chunksPerSecond", Math.round(totals[0] * 10_000.0D / millis) / 10.0D);
+        }
+        if (cubic[0]) {
+            json.addProperty("cubic", "This is a Cubic Chunks world: the counts are columns (biomes and heights), "
+                + "which hold no blocks. No cube was generated; Cubic Chunks does that when a player comes "
+                + "near, and drops an empty column unsaved, so nothing here is kept.");
         }
         if (totals[4] + totals[5] > 0) {
             json.addProperty("waitsForHealth", totals[4]);

@@ -303,7 +303,23 @@ public final class ServerChunkTools {
     static void noteUngenerated(JsonObject json) {
         JsonObject chunks = Json.getObject(json, "chunks");
         int ungenerated = chunks == null ? 0 : Json.getInt(chunks, "ungenerated", 0);
-        if (ungenerated == 0 || Json.getInt(json, "unloaded", 0) == 0) {
+        if (Json.getInt(json, "unloaded", 0) == 0) {
+            return;
+        }
+        // Pregenerating makes a cubic world's columns, which hold no blocks: only a player's coming near
+        // makes its cubes (#261).
+        if (WorldHeight.cubicChunksInstalled() && !WorldHeight.server(Json.getInt(json, "dimension", 0)).isVanilla()) {
+            JsonObject cubes = chunks == null ? null : Json.getObject(chunks, "cubes");
+            int notSaved = cubes == null ? 0 : Json.getInt(cubes, "notSaved", 0);
+            if (ungenerated > 0 || notSaved > 0) {
+                json.addProperty("ungeneratedNote", Json.getInt(json, "unloaded", 0) + " cell(s) were NOT written: "
+                    + "cubes this call reaches have never been generated, and load: true and holds never generate. "
+                    + "Cubic Chunks generates them when a player comes near (server_pregen_chunks makes columns, "
+                    + "not cubes); then write those cells again.");
+            }
+            return;
+        }
+        if (ungenerated == 0) {
             return;
         }
         json.addProperty("ungeneratedNote", Json.getInt(json, "unloaded", 0) + " cell(s) were NOT written: "

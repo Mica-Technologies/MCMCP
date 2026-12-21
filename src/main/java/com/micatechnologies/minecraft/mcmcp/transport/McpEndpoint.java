@@ -329,7 +329,7 @@ public class McpEndpoint implements McpRegistry.ChangeListener {
         text.append("Conventions used by every tool here:\n")
             .append("- Block positions are integers (x, y, z). Entity and player positions are doubles and ")
             .append("are not the same thing as the block they stand in.\n")
-            .append("- Y is vertical. The world runs from y=0 to y=255 in 1.12.2.\n")
+            .append("- Y is vertical. The world runs from y=0 to y=255, or further in a Cubic Chunks world.\n")
             .append("- Yaw is degrees clockwise from south; pitch is degrees down from horizontal, in ")
             .append("[-90, 90].\n")
             .append("- Actions take game time. Movement and interaction tools apply input for a number of ")

@@ -276,6 +276,7 @@ public final class ServerItemUseBatch {
             final int[] counts = new int[6];
             final boolean loadAsked = context.getBoolean("load", false);
             final boolean[] stopped = {false};
+            final boolean[] cubic = {false};
             final String[] stopReason = {null};
             // A cancel, a timeout or a throw between two tasks leaves the earlier clicks in the world;
             // what they changed still gets its undo point on the way out (#219).
@@ -291,6 +292,7 @@ public final class ServerItemUseBatch {
                 context.onGameThread(() -> {
                     EntityPlayerMP player = requirePlayer(playerName);
                     WorldServer world = player.getServerWorld();
+                    cubic[0] = WorldHeight.isCubic(world);
                     PlayerChatCapture capture = PlayerChatCapture.attach(player);
                     try {
                     for (int i = start; i < end && !stopped[0]; i++) {
@@ -364,7 +366,8 @@ public final class ServerItemUseBatch {
             // Said once, not on each of a thousand entries: those carry the code and the chunk. A chunk
             // never generated is told apart (#257): load: true does not help there, and saying it did
             // sent a builder round the same refusal.
-            String unloadedHint = com.micatechnologies.minecraft.mcmcp.chunkload.UnloadedChunk.batchHint(counts[4], counts[5], loadAsked);
+            String unloadedHint = com.micatechnologies.minecraft.mcmcp.chunkload.UnloadedChunk.batchHint(counts[4], counts[5], loadAsked,
+                cubic[0]);
             if (unloadedHint != null) {
                 json.addProperty("unloadedHint", unloadedHint);
             }

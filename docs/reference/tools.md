@@ -63,19 +63,30 @@ not 0-255. In a cubic world:
   - `server_run_commands` the boxes its commands name, and `server_run_command` with `at` the
     cubes the player stands in.
 
+  - `server_run_commands`' `loadBoxes` and `server_run_test`'s `hold`, for an entry of six numbers,
+    `[x0, y0, z0, x1, y1, z1]`.
+
   Calls that name no `y` load columns only, and their `chunks.cubes` has a `note` saying so:
-  `server_run_commands`' `loadBoxes`, `server_run_test`'s `hold`, `server_refresh_chunks` and
-  `server_camera_chunks`. So does a `server_run_commands` batch whose commands' boxes (some read from
-  bare numbers: an `x z` pair stands for `y` 0 to 255) reach more than `chunks.maxCubesPerCall`
-  cubes: it keeps loading columns only rather than being refused.
+  `loadBoxes` and `hold` entries of the shorter forms among them. So does a `server_run_commands`
+  batch whose commands' boxes reach more than `chunks.maxCubesPerCall` cubes: it keeps loading
+  columns only rather than being refused. Some of those boxes are read from bare numbers: an `x z`
+  pair stands for `y` 0 to 255 and for the 128 blocks above and below the sender (or the command's
+  `at`).
 
   A cube never generated is never loaded, so a write or use whose cell is in one is still refused as
   unloaded with `load: true`: Cubic Chunks generates it when a player comes near.
+  `server_pregen_chunks` generates only empty columns there, which Cubic Chunks does not even save,
+  and its reply says so.
+- **Vanilla chunk packets carry no cubes**, so `server_camera_chunks`, and `server_refresh_chunks` for
+  any chunk the player is not being sent already, send nothing and say why, and `client_screenshot`'s
+  remote camera reports the same reason. Bring the player near instead (`bringPlayer`).
 - Writes reach the world's whole range, as reads do, up to the ±30,000,000 any position argument
   takes: undo points and build targets keep every cell's `y` in full. A `server_copy_structure` into
   a `y` outside -2,048 to 2,047 leaves alone any position a mod packs into one NBT `long`, since
   that form keeps only 12 bits of `y`.
-- Light is left to Cubic Chunks' own engine: `server_relight` relights block light only.
+- Sky light and column heights are left to Cubic Chunks' own engine: `server_relight` relights the
+  box's cells, raises no open sky and resends no chunk, and its reply has a `cubic` line saying so in
+  place of `openSkyRaised`.
 
 !!! tip "Try them live"
 
@@ -1863,7 +1874,8 @@ type, so `"y": "${c.y + 1}"` is a number. Expressions take paths (`c.y`, `r.posi
 comparisons, `&& || !`, `'strings'`, and the functions `len abs floor round min max sort unique
 slice concat minBy maxBy meta`. `slice` is Python's (`slice(ys, 1)`), so a rotation is
 `concat(slice(ys, 1), slice(ys, 0, 1))`; `minBy(list, 'distance')` is the nearest; `meta('mod:block:3')`
-is 3. `hold` boxes, `sleep` and `save` names are templated too.
+is 3. `hold` boxes, `sleep` and `save` names are templated too. A `hold` box is `[x0, z0, x1, z1]`, or
+`[x0, y0, z0, x1, y1, z1]` to hold a Cubic Chunks world's saved cubes from `y0` to `y1` as well.
 
 **Result shapes.** `server_find_blocks` in a box gives `positions` as `[x, y, z, palette index]`
 arrays, with the palette's `block` as `id:meta`; around a point it gives `{x, y, z, metadata,
@@ -2478,8 +2490,9 @@ place.
 - A different door already in either cell is replaced, and its other half is removed, so no orphan
   half is left behind.
 - The response's `pairs` object counts `byPartner`, `partnersAdded` (second halves the write did not
-  list) and `oldHalvesCleared`. Any type with a `half` property of `lower`/`upper` counts as a
-  two-part block, which includes mods' doors built on `BlockDoor`. A boolean `upper` or `top` stored
+  list) and `oldHalvesCleared`. Any type with a `half` property of `lower`/`upper` stored in its
+  metadata counts as a two-part block, which includes mods' doors built on `BlockDoor`. A `half` that
+  is only drawn, such as the lacing of CSM's 2x2 crane mast, does not. A boolean `upper` or `top` stored
   in its metadata counts only with a second sign that it is a half: the half with it set drops
   nothing while the half with it clear drops an item, as CSM's closets, coolers and vending machines
   and LBE's cabinets do, or the block is named in
@@ -2491,8 +2504,8 @@ place.
   [`writes.notPairedBlocks`](configuration.md#notpairedblocks) (by default LBE's one-cell tables, which
   share the cabinets' class, flag and drops) never count.
 - `pairs.derivedAt` names, by position, up to 32 second halves the write made up rather than was
-  given. `pairTwoPart: false` turns pairing off for the call (here and in `server_apply_ops`): every
-  cell is written exactly as given, and nothing is derived.
+  given. `pairTwoPart: false` turns pairing off for the call (in every mode, and in
+  `server_apply_ops`): every cell is written exactly as given, and nothing is derived.
 - In palette mode, a two-part cell's `expectPalette` entry is checked against the world as the call
   found it. The lower half's write replaces the upper before the upper's own turn, and swapping a
   cooler's lower half would otherwise find its old upper gone and report a conflict.
@@ -3155,8 +3168,9 @@ result:
   Runs continue across commas (`x,y,z;x,y,z`), and each box grows by 4 blocks. Vanilla commands whose
   numbers are counts (`/give`, `/effect`, `/xp` and the like) load nothing. `noCoordinatesRead`
   counts the commands nothing was read from.
-- **`loadBoxes`** names more to load, each `[x0, z0, x1, z1]` or `[x, z, radius]`, for coordinates no
-  command spells out. It implies `load`.
+- **`loadBoxes`** names more to load, each `[x0, z0, x1, z1]`, `[x, z, radius]` or
+  `[x0, y0, z0, x1, y1, z1]`, for coordinates no command spells out. It implies `load`. The `y` of the
+  last form matters only in a Cubic Chunks world, where it also loads the saved cubes of that range.
 - **`loadMargin`** (0-64 blocks, default 0) grows every command's load box on x and z, for a command
   whose effect reaches past the coordinates it names. LDME's `/elevator install x z ...` names the
   controller column and builds doorways and call panels on the cab's front, which can be in the next

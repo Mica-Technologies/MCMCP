@@ -1,5 +1,6 @@
 package com.micatechnologies.minecraft.mcmcp.tools;
 
+import com.micatechnologies.minecraft.mcmcp.regions.YRange;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -90,6 +91,20 @@ public final class CommandTargets {
      * command fail, or report success for a write it skipped.
      */
     public static List<int[]> loadBoxes(String command, int[] base) {
+        return loadBoxes(command, base, YRange.VANILLA);
+    }
+
+    /** The blocks above and below the sender an {@code x z} pair reaches in a world too tall to load whole. */
+    static final int COLUMN_REACH = 128;
+
+    /**
+     * As above, in a world {@code height} tall: what an {@code x z} pair, which names a column and no y,
+     * stands for (#261). In a world no taller than vanilla's that is the whole column. A Cubic Chunks
+     * world's column is up to millions of blocks, which no call could load, so there it is vanilla's 0 to
+     * 255 and {@value #COLUMN_REACH} blocks either side of the sender, where a command run up or down
+     * there most likely builds; both within the world.
+     */
+    public static List<int[]> loadBoxes(String command, int[] base, YRange height) {
         List<int[]> known = boxes(command, base);
         if (!known.isEmpty()) {
             return known;
@@ -115,18 +130,20 @@ public final class CommandTargets {
                     run.add(value);
                 }
                 else if (!bare.isEmpty()) {
-                    flush(run, boxes);
+                    flush(run, boxes, base[1], height);
                 }
             }
-            flush(run, boxes);
+            flush(run, boxes, base[1], height);
         }
         return boxes;
     }
 
-    private static void flush(List<Integer> run, List<int[]> boxes) {
+    private static void flush(List<Integer> run, List<int[]> boxes, int senderY, YRange height) {
         int n = run.size();
         if (n == 2) {
-            boxes.add(grow(new int[] {run.get(0), 0, run.get(1), run.get(0), 255, run.get(1)}));
+            for (int[] ys : columnSpans(senderY, height)) {
+                boxes.add(grow(new int[] {run.get(0), ys[0], run.get(1), run.get(0), ys[1], run.get(1)}));
+            }
         }
         else if (n == 6 && Math.abs(run.get(3) - run.get(0)) <= MAX_BOX_SPAN
             && Math.abs(run.get(5) - run.get(2)) <= MAX_BOX_SPAN) {
@@ -140,6 +157,23 @@ public final class CommandTargets {
             }
         }
         run.clear();
+    }
+
+    /** The y spans, {@code {min, max}}, an {@code x z} pair stands for: one, or two that do not touch. */
+    static List<int[]> columnSpans(int senderY, YRange height) {
+        if ((long) height.max - height.min <= YRange.VANILLA.max - YRange.VANILLA.min) {
+            return Collections.singletonList(new int[] {height.min, height.max});
+        }
+        int[] vanilla = {height.clamp(YRange.VANILLA.min), height.clamp(YRange.VANILLA.max)};
+        int[] near = {height.clamp((long) senderY - COLUMN_REACH), height.clamp((long) senderY + COLUMN_REACH)};
+        if (near[0] <= vanilla[1] + 1L && near[1] >= vanilla[0] - 1L) {
+            return Collections.singletonList(
+                new int[] {Math.min(vanilla[0], near[0]), Math.max(vanilla[1], near[1])});
+        }
+        List<int[]> spans = new ArrayList<>();
+        spans.add(vanilla);
+        spans.add(near);
+        return spans;
     }
 
     private static int[] grow(int[] box) {

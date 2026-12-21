@@ -953,11 +953,12 @@ public final class ChunkLoadGovernor {
                 force(world, place);
                 request.columnReady(chunk);
             }
-            // Not asked in a cubic world: Cubic Chunks answers "not there" for a column, and for a cube,
-            // whose region file it has not opened yet, so after a restart every saved column read as
-            // never generated (seen live). There the load itself decides: it reads the save, opening the
-            // file, and gives null for a column that is not in it, without generating.
-            else if (!cubic && !provider.isChunkGeneratedAt(cx, cz)) {
+            // A cubic world is asked through CubeLoader: Cubic Chunks' own answer is "not there" for a
+            // column whose region file it has not opened yet, so after a restart every saved column read
+            // as never generated (seen live). Where that cannot tell, the load itself decides: it gives
+            // null for a column not in the save, without generating, at the price of a load (#261).
+            else if (cubic ? Boolean.FALSE.equals(CubeLoader.columnSaved(world, cx, cz))
+                : !provider.isChunkGeneratedAt(cx, cz)) {
                 ungenerated(outcome, chunk);
                 request.columnMissing(chunk);
             }
@@ -1705,10 +1706,8 @@ public final class ChunkLoadGovernor {
      */
     public static JsonObject describeUnloaded(WorldServer world, Set<Long> chunks) {
         Unloaded counted = new Unloaded();
-        ChunkProviderServer provider = world.getChunkProvider();
-        int dimension = world.provider.getDimension();
         for (long chunk : chunks) {
-            counted.add(provider, dimension, chunk);
+            counted.add(world, chunk);
         }
         return counted.toJson(world, chunks);
     }
@@ -1731,23 +1730,21 @@ public final class ChunkLoadGovernor {
 
         /** Counts {@code chunks[from..to)}. */
         public void add(WorldServer world, long[] chunks, int from, int to) {
-            ChunkProviderServer provider = world.getChunkProvider();
-            int dimension = world.provider.getDimension();
             for (int i = from; i < to; i++) {
-                add(provider, dimension, chunks[i]);
+                add(world, chunks[i]);
             }
         }
 
-        void add(ChunkProviderServer provider, int dimension, long chunk) {
+        void add(WorldServer world, long chunk) {
             int cx = ChunkKeys.x(chunk);
             int cz = ChunkKeys.z(chunk);
-            if (provider.chunkExists(cx, cz)) {
+            if (world.getChunkProvider().chunkExists(cx, cz)) {
                 loaded++;
-                if (LEDGER.isHeld(dimension, chunk)) {
+                if (LEDGER.isHeld(world.provider.getDimension(), chunk)) {
                     held++;
                 }
             }
-            else if (provider.isChunkGeneratedAt(cx, cz)) {
+            else if (CubeLoader.columnExists(world, cx, cz)) {
                 unloaded++;
                 if (missing.size() < MAX_LISTED) {
                     missing.add(chunk);

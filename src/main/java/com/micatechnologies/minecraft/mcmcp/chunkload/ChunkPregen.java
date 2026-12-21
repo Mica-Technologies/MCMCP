@@ -29,9 +29,9 @@ public final class ChunkPregen {
     private ChunkPregen() {
     }
 
-    /** Whether a chunk exists, loaded or on disk. Reads the region file header; loads nothing. */
+    /** Whether a chunk exists, loaded or on disk, in a cubic world too (#261). Loads nothing. */
     public static boolean exists(WorldServer world, int chunkX, int chunkZ) {
-        return world.getChunkProvider().isChunkGeneratedAt(chunkX, chunkZ);
+        return CubeLoader.columnExists(world, chunkX, chunkZ);
     }
 
     /**
