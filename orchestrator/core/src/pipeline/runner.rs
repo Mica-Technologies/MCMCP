@@ -2370,7 +2370,7 @@ impl Exec {
                         step.id
                     ),
                 };
-                let pace = pace.as_ref().map(&expand).transpose()?;
+                let pace = pace.as_ref().map(expand).transpose()?;
                 self.run_job(step, ctx, kind, arguments, instance.as_deref(), ops, &label, pace)
                     .await
             }
