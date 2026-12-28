@@ -109,6 +109,8 @@ pub enum Kind {
         /// A local file of ops, one per line, sent as the job's `ops`.
         ops_file: Option<String>,
         label: Option<String>,
+        /// How gently to run, as `server_job_submit` takes it; checked by the server.
+        pace: Option<Value>,
     },
     Run {
         argv: Vec<String>,
@@ -193,6 +195,7 @@ const STEP_FIELDS: &[&str] = &[
     "job",
     "opsFile",
     "jobLabel",
+    "pace",
     "run",
     "cwd",
     "env",
@@ -550,6 +553,15 @@ fn step_of(value: &Value, index: usize, parent: &str, parsing: &mut Parsing) -> 
                 instance,
                 ops_file,
                 label: string(map, "jobLabel").map_err(named)?,
+                pace: match map.get("pace") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Object(pace)) => Some(Value::Object(pace.clone())),
+                    Some(_) => {
+                        return Err(named(
+                            "'pace' is an object: {minTps, aloneMinTps?, ignorePlayers?}.".into(),
+                        ));
+                    }
+                },
             }
         }
         "run" => {

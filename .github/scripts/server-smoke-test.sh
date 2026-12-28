@@ -1962,6 +1962,127 @@ for VKIND in surface plan_view; do
   esac
 done
 
+# Light, long NBT values, halves, pace and exports, one session, each on a spot of its own. The light at a
+# chunk border needs chunks that exist and are not loaded: the square the pregen job made.
+echo "==> light at unloaded borders, dark cells, long values, door halves, paced jobs, export removal"
+MCP_PORT="$MCP_PORT" MCP_TOKEN="$TOKEN" MCP_SESSION="$SESSION_ID" "$PYTHON_BIN" -c '
+import json, os, sys, time, urllib.request
+
+port, token, session = os.environ["MCP_PORT"], os.environ["MCP_TOKEN"], os.environ["MCP_SESSION"]
+lx, ly, lz, gx, gz = (int(v) for v in sys.argv[1:6])
+counter = [9000]
+
+def call(name, args):
+    counter[0] += 1
+    body = json.dumps({"jsonrpc": "2.0", "id": counter[0], "method": "tools/call",
+                       "params": {"name": name, "arguments": args}}).encode("utf-8")
+    request = urllib.request.Request("http://127.0.0.1:%s/mcp" % port, data=body, headers={
+        "Authorization": "Bearer " + token, "Mcp-Session-Id": session,
+        "Content-Type": "application/json", "Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=300) as response:
+        return json.loads(response.read().decode("utf-8"))["result"]
+
+def ok(result, what):
+    assert not result.get("isError"), (what, result)
+    return result["structuredContent"]
+
+def lights(cells):
+    found = ok(call("server_find_dark", {"positions": cells, "standable": False, "below": 15, "load": True}), "light")
+    assert found["cellsChecked"] == len(cells), found
+    return {tuple(row[:3]): row[3] for row in found["dark"]["rows"]}
+
+# 1. A lamp on a chunk edge, its neighbours not loaded (#266). First without load: the write says so.
+edge = ((gx + 1000) >> 4 << 4) + 15
+z = (gz >> 4 << 4) + 8
+hold = ok(call("server_keep_loaded", {"x": edge, "z": z, "toX": edge, "toZ": z}), "hold")
+lamp = {"x": edge, "y": 200, "z": z, "block": "minecraft:glowstone"}
+cut = ok(call("server_set_blocks", {"mode": "list", "blocks": [lamp]}), "lamp")
+assert cut["light"]["cutAtUnloaded"] >= 1 and cut["light"]["chunks"] == [[edge >> 4, z >> 4]], cut
+beyond = [[edge + 1, 200, z], [edge + 3, 200, z], [edge - 3, 200, z]]
+before = lights(beyond)
+assert before[(edge + 3, 200, z)] == 0, before
+ok(call("server_set_blocks", {"mode": "list", "blocks": [dict(lamp, block="minecraft:air")], "load": True}), "off")
+# With load, ten chunks away: the chunks the last write lit linger a minute, where the game lights by itself.
+z += 160
+lamp["z"] = z
+beyond = [[edge + 1, 200, z], [edge + 3, 200, z], [edge - 3, 200, z]]
+for _ in range(90):
+    if not any(ok(call("server_get_block", {"x": bx, "y": 200, "z": z}), "loaded")["loaded"] for bx in (edge, edge + 1)):
+        break
+    time.sleep(1)
+lit = ok(call("server_set_blocks", {"mode": "list", "blocks": [lamp], "load": True}), "lamp with load")
+assert lit["light"]["settled"] >= 1 and "cutAtUnloaded" not in lit["light"], lit
+after = lights(beyond)
+assert after == {(edge + 1, 200, z): 14, (edge + 3, 200, z): 12, (edge - 3, 200, z): 12}, after
+gone = ok(call("server_set_blocks", {"mode": "list", "blocks": [dict(lamp, block="minecraft:air")], "load": True}), "off")
+assert set(lights(beyond).values()) == {0}, (gone, lights(beyond))
+ok(call("server_release_loaded", {"id": hold["id"]}), "release")
+
+# 2. A sealed corridor 20 long with one torch (#267).
+x, y, zz = lx + 60, ly, lz + 60
+ok(call("server_set_blocks", {"mode": "fill", "block": "minecraft:stone", "x": x - 1, "y": y - 1, "z": zz - 1,
+                              "toX": x + 20, "toY": y + 2, "toZ": zz + 1}), "shell")
+ok(call("server_set_blocks", {"mode": "fill", "block": "minecraft:air", "x": x, "y": y, "z": zz,
+                              "toX": x + 19, "toY": y + 1, "toZ": zz}), "inside")
+ok(call("server_set_blocks", {"mode": "list", "blocks": [
+    {"x": x, "y": y, "z": zz, "block": "minecraft:torch", "metadata": 5}]}), "torch")
+box = {"x": x - 1, "y": y - 1, "z": zz - 1, "toX": x + 20, "toY": y + 1, "toZ": zz + 1}
+dark = ok(call("server_find_dark", box), "dark")
+# Light 14 at the torch, one less a cell: 8 at x + 6, and 7 at x + 7 is the first dark cell.
+assert dark["cellsChecked"] == 20 and dark["darkCells"] == 13, dark
+assert dark["dark"]["rows"][0][:4] == [x + 7, y, zz, 7] and sum(dark["histogram"]) == 20, dark
+assert dark["lowest"]["blockLight"] == 0 and "unsettledChunks" not in dark, dark
+paged = ok(call("server_find_dark", dict(box, limit=10)), "page one")
+rest = ok(call("server_find_dark", dict(box, limit=10, cursor=paged["next"])), "page two")
+assert len(paged["dark"]["rows"]) == 10 and len(rest["dark"]["rows"]) == 3 and "next" not in rest, rest
+
+# 3. A value longer than one reply gives whole is named, and read in pages (#268).
+text = "".join("%d," % i for i in range(9000))
+ok(call("server_set_blocks", {"mode": "list", "blocks": [
+    {"x": x, "y": y + 4, "z": zz, "block": "minecraft:chest", "metadata": 2, "nbt": {"CustomName": text}}]}), "chest")
+at = [{"x": x, "y": y + 4, "z": zz}]
+whole = ok(call("server_get_tile_entities", {"positions": at, "keys": ["CustomName"], "maxChars": 65536}), "read")
+entry = whole["tileEntities"][0]
+assert entry["truncatedValues"]["CustomName"]["total"] == len(text), str(entry)[-400:]
+got, offset = "", 0
+while offset is not None:
+    page = ok(call("server_get_tile_entities", {"positions": at, "page": {"key": "CustomName", "offset": offset}}),
+              "page")["tileEntities"][0]["page"]
+    got += page["value"]
+    offset = page.get("nextOffset")
+assert got == text, (len(got), len(text))
+
+# 4. The halves of a door in two calls keep the hinge, and a half on its own is reported (#271).
+door = {"x": x + 4, "y": y + 3, "z": zz, "block": "minecraft:wooden_door"}
+lone = ok(call("server_set_blocks", {"mode": "list", "blocks": [dict(door, y=y + 4, metadata=9)]}), "upper")
+assert lone["pairs"]["loneSecondHalves"] == 1, lone
+ok(call("server_set_blocks", {"mode": "list", "blocks": [dict(door, metadata=1)]}), "lower")
+assert ok(call("server_get_block", {"x": x + 4, "y": y + 4, "z": zz}), "hinge")["metadata"] == 9
+
+# 5. A paced job runs, and a pace that cannot be meant is refused (#270).
+stones = [{"x": x + i, "y": y + 8, "z": zz, "block": "minecraft:stone"} for i in range(15)]
+job = ok(call("server_job_submit", {"kind": "set_blocks", "args": {"mode": "list", "blocks": stones},
+                                    "pace": {"minTps": 2, "aloneMinTps": 1, "ignorePlayers": ["Nobody"]}}), "pace")
+state = ok(call("server_job_status", {"id": job["id"], "wait": 60}), "status")
+if state["state"] in ("queued", "running"):
+    state = ok(call("server_job_status", {"id": job["id"], "wait": 60}), "status")
+assert state["state"] == "done", state
+bad = call("server_job_submit", {"kind": "set_blocks", "args": {"mode": "list", "blocks": stones}, "pace": {"minTps": 20}})
+assert bad.get("isError"), bad
+
+# 6. The export made earlier is listed and removed by name (#264); what tick stats and health now add.
+names = [row["name"] for row in ok(call("server_list_exports", {"prefix": "smoke-"}), "exports")["exports"]]
+assert "smoke-export" in names, names
+removed = ok(call("server_remove_export", {"name": "smoke-export"}), "remove")
+assert removed["files"] >= 3 and removed["bytes"] > 0, removed
+assert call("server_remove_export", {"name": "smoke-export"}).get("isError")
+stats = ok(call("server_tick_stats", {}), "stats")
+assert "tileEntities" in stats, stats
+health = ok(call("game_health", {}), "health")
+assert health["mcmcpFiles"]["totalBytes"] > 0, health.get("mcmcpFiles")
+print("    a lamp lit across a border it could not reach, 13 dark cells of 20, %d characters in pages" % len(text))
+' "$LX" "$LY" "$LZ" "$GX" "$GZ" || mcp_failure "one of the light, long value, door, pace or export checks failed"
+
 echo "==> Emergency stop: an agent can set it, and then nothing writes"
 ESTOP_BODY="$(mcp_call 65 server_estop '{"reason":"smoke test"}')" || mcp_failure "server_estop failed: ${ESTOP_BODY}"
 STOPPED_BODY="$(mcp_call 66 server_set_block "{\"x\":${BX},\"y\":$((BY + 2)),\"z\":${BZ},\"block\":\"minecraft:stone\"}")" \

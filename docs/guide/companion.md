@@ -73,14 +73,14 @@ A player needs **both**:
 
 | Node | Unlocks | Default |
 | --- | --- | --- |
-| `mcmcp.companion.read` | `server_get_block(s)`, `server_changes_since`, `server_watch_blocks`, `server_wait_tick`, `server_get_tile_entities`, `server_count_blocks`, `server_find_blocks`, `server_find_voids`, `server_nearby_entities`, `server_get_entity_nbt`, `server_world_info`, `server_list_players`, `server_player_state`, `server_player_inventory`, `server_tick_stats`, `mcmcp_endpoint_info`, `game_list_mods`, `game_health`, `game_block_states`, `game_fetch_file` (only files handed to the same player), `server_refresh_chunks`, `server_camera_chunks`, `server_run_test` (each step needs its own tool's class), the job tools (a job also needs the class of the tool it runs), `server_estop` | operators |
+| `mcmcp.companion.read` | `server_get_block(s)`, `server_changes_since`, `server_watch_blocks`, `server_wait_tick`, `server_get_tile_entities`, `server_count_blocks`, `server_find_blocks`, `server_find_voids`, `server_find_dark`, `server_nearby_entities`, `server_get_entity_nbt`, `server_world_info`, `server_list_players`, `server_player_state`, `server_player_inventory`, `server_tick_stats`, `mcmcp_endpoint_info`, `game_list_mods`, `game_health`, `game_block_states`, `game_fetch_file` (only files handed to the same player), `server_refresh_chunks`, `server_camera_chunks`, `server_run_test` (each step needs its own tool's class), the job tools (a job also needs the class of the tool it runs), `server_estop` | operators |
 | `mcmcp.companion.write` | `server_set_block(s)`, `server_set_biomes`, `server_copy_structure`, `server_undo`, `server_relight`, `server_apply_ops`, `server_teleport_player`, `server_remove_entities`, `server_chisel_block`, `server_set_entity_nbt` | operators |
 | `mcmcp.companion.command` | `server_run_command` and `server_run_commands` as yourself, `server_tell_player` | operators |
 | `mcmcp.companion.use` | `server_use_item_on_block`, `server_use_item_on_blocks`, `server_activate_block` (as yourself, any distance; protection mods still apply) | operators |
 | `mcmcp.companion.load` | `server_keep_loaded`, `server_release_loaded`, and `load: true` on reads and writes | operators |
 | `mcmcp.companion.profile` | `game_cpu_sample` (the server thread), `server_profile_ticking`, `server_profile_sections`, `server_census`. Their own node because a profile costs the server tick time while it runs | operators |
 | `mcmcp.companion.logs` | `game_read_log` on the server's `logs/` files, with network addresses masked. Its own node because the log holds every player's chat and commands | operators |
-| `mcmcp.companion.regions` | Whole chunks: `server_import_regions`, `server_export_regions`, `server_regen_chunks`, and `game_put_file` to send them files. Restoring a region backup through `server_undo` needs it too (as well as `write`). Its own node because one call replaces up to a region file's 1,024 chunks; a `dir` source on the server's disk is refused through the companion, so an import reads only what the same player uploaded | **nobody**, until the permission is granted or the player is named by `/mcmcp companion regions allow <player>` |
+| `mcmcp.companion.regions` | Whole chunks: `server_import_regions`, `server_export_regions`, `server_regen_chunks`, and `game_put_file` to send them files; `server_list_exports` and `server_remove_export` for the player's own exports only. Restoring a region backup through `server_undo` needs it too (as well as `write`). Its own node because one call replaces up to a region file's 1,024 chunks; a `dir` source on the server's disk is refused through the companion, so an import reads only what the same player uploaded | **nobody**, until the permission is granted or the player is named by `/mcmcp companion regions allow <player>` |
 | `mcmcp.companion.others` | naming a player other than yourself in those tools | operators |
 | `mcmcp.companion.command.console` | `server_run_command` with the console's authority | **nobody** |
 
@@ -131,7 +131,11 @@ player's `tools/list` shows only the tools their grants unlock.
   put something back or stop something (`server_teleport_player`, `server_player_lease`,
   `server_release_loaded`, `server_estop`, `server_job_cancel`, `server_job_pause`) are counted apart,
   with an allowance of the same size, so a full set of long calls cannot leave a player stranded
-  at a screenshot's camera or keep a stop out.
+  at a screenshot's camera or keep a stop out. Calls that spend their time waiting and do next to no
+  work meanwhile take no slot either: `server_keep_loaded`, `server_wait_tick`, `server_job_submit`
+  with `waitForSlot` and `server_job_status` with `wait`. They have an allowance of their own, of the
+  same size, and threads of their own, so an agent waiting a minute for chunks does not keep another
+  from writing.
 
 ## What is recorded
 

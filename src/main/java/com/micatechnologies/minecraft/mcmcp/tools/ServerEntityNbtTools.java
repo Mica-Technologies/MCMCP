@@ -341,9 +341,12 @@ public final class ServerEntityNbtTools {
             return;
         }
         if (patch == null) {
-            JsonElement tag = NbtJson.toJson(before);
-            JsonObject nbt = tag.isJsonObject() ? tag.getAsJsonObject() : new JsonObject();
-            JsonObject shown = keys.isEmpty() ? nbt : NbtProjection.project(nbt, keys);
+            NbtJson.Read read = NbtJson.read(before);
+            JsonObject shown = keys.isEmpty() ? read.object() : NbtProjection.project(read.object(), keys);
+            JsonObject cutValues = read.truncatedIn(keys);
+            if (cutValues != null) {
+                result.add(NbtJson.TRUNCATED_VALUES, cutValues);
+            }
             int size = Json.write(shown).length();
             if (summary || size > maxChars) {
                 if (!summary) {
@@ -471,12 +474,16 @@ public final class ServerEntityNbtTools {
         if (tag == null) {
             return com.google.gson.JsonNull.INSTANCE;
         }
-        JsonElement json = NbtJson.toJson(tag);
+        NbtJson.Read read = NbtJson.read(tag);
+        JsonElement json = read.json;
         int size = Json.write(json).length();
-        if (size <= maxChars) {
+        if (size <= maxChars && read.truncated == null) {
             return json;
         }
         JsonObject cut = new JsonObject();
+        if (read.truncated != null) {
+            cut.add(NbtJson.TRUNCATED_VALUES, read.truncated);
+        }
         cut.addProperty("truncated", true);
         cut.add("summary", NbtProjection.summary(json, 2));
         return cut;

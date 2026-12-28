@@ -320,6 +320,10 @@ the parts that matter when changing it:
   call time, it holds the tool-to-class table (an allowlist), and it pins player-naming arguments.
   Tools ask `ToolContext.refusal(Capability, ...)`: the config switch for an endpoint caller, the
   grants for a companion one.
+- **Lanes.** Only calls that work take one of a player's slots and one of the four workers. Event
+  waits, probes, control calls and calls that only wait (`CompanionPolicy.isWaitCall`, `isProbeCall`,
+  `isControlCall`, `isIdleCall`) are counted apart, and all but control calls have threads of their
+  own. A new tool that can sleep for long belongs in `isIdleCall`: on a worker it holds up every player.
 - **Ordering.** Notifications and replies are handled in arrival order on the reading thread, on the
   companion and the orchestrator link alike. On a worker pool, an `initialized` could be overtaken
   by the request behind it.
@@ -413,6 +417,26 @@ waiter it yielded to (#192).
 **Tiled reads use fixed pieces** of `chunks.readTileChunks`. Sizing them to the room left, as
 before, let one agent's back-to-back reads take a whole cap and keep it for forty minutes.
 
+## After a write
+
+`tools/AfterCall` runs once per server call, or per part of a job, when the handler has returned
+(`ToolContext.finishWrite`). It does what belongs to no single tool:
+
+- **Light at unloaded borders (#266).** Vanilla's `checkLightFor` does nothing unless every chunk within
+  16 blocks is loaded, and says so to nobody. `SkyLight.setBlockState` notes such cells in the call's
+  `LightEdges`, and `LightSettle` afterwards loads the chunks round them, a group at a time, and spreads
+  the light, or reports them when the call may not load. No write tool has any code of its own for it.
+- **Storage warnings (#273).** `StorageWatch` walks MCMCP's folders every ten minutes on the
+  housekeeping thread, never the server's, and `AfterCall` adds the warning to calls that add files.
+
+## Tile entity lists and hitches
+
+`game/TileEntityLists` puts a `perf/IndexedList` in place of each server world's `loadedTileEntityList`
+as the world loads (#269). It replaces a list and patches no method, so there is still no mixin. The list
+must answer exactly as `ArrayList` would, so its set is dropped at any change it does not know to be an
+addition. `perf/HitchLog` records ticks over half a second with what they were doing; the health level
+for calls leaves out one that stands alone, and chunk loading's own health does not.
+
 ## Change tracking
 
 `regions/ChangeTracker` puts an `IWorldEventListener` on every server world. It sees every
@@ -434,6 +458,10 @@ Java. The Forge half is `tools/RegionChunks` and `tools/ServerRegionImportTools`
 
 Things that are easy to get wrong:
 
+- **An export has an owner** (`RegionExports`, #264), written into its folder by the call that made it,
+  from the connection. Only that player and the operator may add to, see or remove it, and an unreadable
+  owner counts as none, which is the operator's. Its tools are separate from `game_storage` because the
+  companion's allowlist goes by tool name and `game_storage`'s `expire` takes everyone's files.
 - **One digest for both sides.** A source chunk's states are canonicalised (`BLOCK_STATE_IDS`, so a
   meta the block folds into another state hashes as that state) before hashing; a chunk the server
   saved is hashed as saved, since the server only ever writes canonical ids. An absent section and a

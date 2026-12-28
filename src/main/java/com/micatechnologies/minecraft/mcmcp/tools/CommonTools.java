@@ -68,6 +68,7 @@ public final class CommonTools {
         ServerComponentTools.registerBuild();
         ServerPlanTools.register();
         ServerVoidTools.register();
+        ServerLightTools.register();
         ServerComponentTools.registerStair();
         ServerTileEntityReloadTools.register();
         ServerWireTools.register();

@@ -677,13 +677,14 @@ public final class ServerBuildTools {
                     // world; what they changed still gets its undo point on the way out (#219).
                     boolean undoSaved = false;
                     try {
-                    runInBatches(context, placements.size(), batchLimit, new Batch() {
+                    runInBatches(context, dimension, placements.size(), batchLimit, new WriteSlices.Step() {
                         @Override
-                        public void run(int from, int to) {
-                            WorldServer world = ServerWorldTools.requireWorld(dimension);
+                        public int write(WorldServer world, int from, int to, WriteSlices.Clock clock) {
                             TwoPartBlocks.Recorder undo = TwoPartBlocks.undo(world, recorder);
-                            try {
                             for (int i = from; i < to; i++) {
+                                if (i > from && clock.up()) {
+                                    return i;
+                                }
                                 Placement placement = placements.get(i);
                                 IBlockState state;
                                 try {
@@ -709,14 +710,9 @@ public final class ServerBuildTools {
                                         BlockWriteFaults.reason(e, placement.pos, placement.blockId));
                                 }
                             }
-                            }
-                            finally {
-                                if (deferred != null) {
-                                    deferred.flush(world);
-                                }
-                            }
+                            return to;
                         }
-                    }, tally);
+                    }, deferred, tally);
                     tally.partners = pairs.partnersWritten;
                     tally.oldHalves = pairs.oldPartnersCleared;
                     JsonObject json = tally.toJson(dimension, placements.size(), replaceOnlyId);
@@ -809,14 +805,16 @@ public final class ServerBuildTools {
                 // point (#219).
                 boolean undoSaved = false;
                 try {
-                runInBatches(context, (int) volume, batchLimit, new Batch() {
+                runInBatches(context, dimension, (int) volume, batchLimit, new WriteSlices.Step() {
                     @Override
-                    public void run(int from, int to) {
-                        WorldServer world = ServerWorldTools.requireWorld(dimension);
+                    public int write(WorldServer world, int from, int to, WriteSlices.Clock clock) {
                         // Linear index, x fastest then z then y, the order server_get_blocks uses:
                         // layer by layer from the bottom, so a batch boundary never leaves a column
                         // half-filled above an unfilled one.
                         for (int i = from; i < to; i++) {
+                            if (i > from && clock.up()) {
+                                return i;
+                            }
                             int x = minX + i % sizeX;
                             int z = minZ + (i / sizeX) % sizeZ;
                             int y = minY + i / (sizeX * sizeZ);
@@ -828,8 +826,9 @@ public final class ServerBuildTools {
                                 tally.refused(pos, blockId, BlockWriteFaults.reason(e, pos, blockId));
                             }
                         }
+                        return to;
                     }
-                }, tally);
+                }, null, tally);
                 JsonObject json = tally.toJson(dimension, (int) volume, replaceOnlyId);
                 json.addProperty("block", blockId);
                 json.add("from", GameJson.blockPos(new BlockPos(minX, minY, minZ)));
@@ -1006,41 +1005,18 @@ public final class ServerBuildTools {
         return UndoPoints.imageArea(minX, minZ, maxX, maxZ);
     }
 
-    /** One game-thread task's share of a bulk write, over indices {@code [from, to)}. */
-    private interface Batch {
-        void run(int from, int to);
-    }
-
-    /**
-     * Runs {@code total} writes in game-thread tasks of at most {@code batchSize} each, one after
-     * another. Each is its own task, so the tick loop runs between them and a large clear costs
-     * several short stalls instead of one long one.
-     */
+    /** Runs {@code total} writes as {@link WriteSlices} does, counting its tasks and reporting progress. */
     private static void runInBatches(final com.micatechnologies.minecraft.mcmcp.mcp.ToolContext context,
-                                     int total, int batchSize, final Batch batch, Tally tally) {
-        for (int from = 0; from < total; from += batchSize) {
-            final int start = from;
-            final int end = Math.min(total, from + batchSize);
-            context.noteWriteProgress(from, total);
-            context.onGameThread(new Callable<Void>() {
-                @Override
-                public Void call() {
-                    WriteDrops.Tally previous = WriteDrops.count(tally.drops);
-                    try {
-                        batch.run(start, end);
-                    }
-                    finally {
-                        WriteDrops.count(previous);
-                    }
-                    return null;
-                }
-            });
+                                     int dimension, int total, int batchSize, WriteSlices.Step step,
+                                     @Nullable DeferredNeighbours deferred, Tally tally) {
+        context.noteWriteProgress(0, total);
+        WriteSlices.run(context, dimension, total, batchSize, step, deferred, tally.drops, null, done -> {
             tally.batches++;
-            context.noteWriteProgress(end, total);
-            if (total > batchSize) {
-                context.reportProgress(end, total, "Wrote " + end + " of " + total + " blocks");
+            context.noteWriteProgress(done, total);
+            if (done < total) {
+                context.reportProgress(done, total, "Wrote " + done + " of " + total + " blocks");
             }
-        }
+        });
     }
 
     /** What a bulk write did. Written on the game thread, read after the last batch. */

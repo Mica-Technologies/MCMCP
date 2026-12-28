@@ -51,18 +51,20 @@ class NbtJsonTest {
     }
 
     @Test
-    void an_oversized_list_keeps_its_head_and_counts_the_rest() {
+    void an_oversized_list_keeps_its_head_and_the_cut_is_reported_beside_it() {
         NBTTagList list = new NBTTagList();
         for (int i = 0; i < NbtJson.MAX_ELEMENTS + 10; i++) {
             list.appendTag(new NBTTagString("entry" + i));
         }
 
-        JsonArray json = NbtJson.toJson(list).getAsJsonArray();
+        net.minecraft.nbt.NBTTagCompound tag = new net.minecraft.nbt.NBTTagCompound();
+        tag.setTag("list", list);
+        NbtJson.Read read = NbtJson.read(tag);
 
-        assertEquals(NbtJson.MAX_ELEMENTS + 1, json.size());
+        JsonArray json = read.json.getAsJsonObject().getAsJsonArray("list");
+        assertEquals(NbtJson.MAX_ELEMENTS, json.size(), "no made-up element among the real ones");
         assertEquals("entry0", json.get(0).getAsString());
-        JsonObject marker = json.get(NbtJson.MAX_ELEMENTS).getAsJsonObject();
-        assertEquals(NbtJson.MAX_ELEMENTS + 10, marker.get("length").getAsInt());
+        org.junit.jupiter.api.Assertions.assertTrue(read.truncated != null && read.truncated.has("list"));
     }
 
     @Test

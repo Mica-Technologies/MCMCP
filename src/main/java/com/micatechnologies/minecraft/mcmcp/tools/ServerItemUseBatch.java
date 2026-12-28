@@ -517,9 +517,11 @@ public final class ServerItemUseBatch {
             if (!readBackKeys.isEmpty()) {
                 TileEntity tile = world.getTileEntity(use.pos);
                 if (tile != null) {
-                    JsonElement tag = NbtJson.toJson(tile.writeToNBT(new NBTTagCompound()));
-                    if (tag.isJsonObject()) {
-                        result.add("nbt", NbtProjection.project(tag.getAsJsonObject(), readBackKeys));
+                    NbtJson.Read tag = NbtJson.read(tile.writeToNBT(new NBTTagCompound()));
+                    result.add("nbt", NbtProjection.project(tag.object(), readBackKeys));
+                    JsonObject cut = tag.truncatedIn(readBackKeys);
+                    if (cut != null) {
+                        result.add(NbtJson.TRUNCATED_VALUES, cut);
                     }
                 }
             }

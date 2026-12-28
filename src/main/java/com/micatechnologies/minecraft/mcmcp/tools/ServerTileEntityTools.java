@@ -50,6 +50,9 @@ public final class ServerTileEntityTools {
     /** A long read says how far it is this often, so the orchestrator's no-progress limit does not end it. */
     private static final long REPORT_NANOS = 2_000_000_000L;
 
+    /** Most positions one paged read of a value takes: each may be a page of hundreds of KB. */
+    private static final int MAX_PAGED = 8;
+
     private ServerTileEntityTools() {
     }
 
@@ -64,7 +67,9 @@ public final class ServerTileEntityTools {
                 + "summary of its keys and sizes; summary: true asks for that up front. Paged: when 'next' "
                 + "is present, call again with cursor = next. Unloaded chunks are listed in the 'chunks' "
                 + "block; pass load: true to read them. groupBy: [keys] returns groups of identical values "
-                + "with a count and sample positions instead of every entity.")
+                + "with a count and sample positions instead of every entity. A string, list or array too "
+                + "long to give whole is cut and named in 'truncatedValues' ({key: {total, returned}}): read "
+                + "the rest with 'positions' and 'page'.")
             .schema(JsonSchema.object()
                 .integer("x", "X of one corner.")
                 .integer("y", "Y of one corner. Defaults to 0.")
@@ -91,6 +96,16 @@ public final class ServerTileEntityTools {
                     + "identical values, each with a count and sample positions, not each entity. Not paged; "
                     + "'limit' caps the groups listed. Reads at most " + MAX_GROUP_CANDIDATES + " tile entities, "
                     + "and says 'truncated' when it stopped there.", Json.obj("type", "string"))
+                .property("page", JsonSchema.object()
+                    .string("key", "The value's path, as in 'keys'.")
+                    .integer("offset", "First character, or element of a list or array. Default 0.", 0, Integer.MAX_VALUE)
+                    .integer("limit", "Characters (default " + NbtPages.DEFAULT_CHARS + ", at most " + NbtPages.MAX_CHARS
+                        + ") or elements (default " + NbtPages.DEFAULT_ELEMENTS + ", at most " + NbtPages.MAX_ELEMENTS
+                        + ").", 1, NbtPages.MAX_CHARS)
+                    .required("key")
+                    .describe("With 'positions' (at most " + MAX_PAGED + "): part of one long value instead of the "
+                        + "tag, as page {total, offset, returned, nextOffset, value}. nextOffset is absent at the end.")
+                    .build())
                 .integer("samples", "With groupBy: sample positions per group. Default 3.", 0, 20)
                 .build())
             .alias("include", "blocks")
@@ -103,6 +118,9 @@ public final class ServerTileEntityTools {
                 final boolean summary = context.getBoolean("summary", false);
                 if (context.getArguments().has("positions")) {
                     return readPositions(context, keys, maxChars, summary);
+                }
+                if (context.getArguments().has("page")) {
+                    return ToolResult.error("'page' reads one value of named blocks: give them in 'positions'.");
                 }
                 if (!context.getArguments().has("x") || !context.getArguments().has("z")) {
                     return ToolResult.error("Pass a box (x, z, and optionally y, toX, toY, toZ) or 'positions'.");
@@ -292,9 +310,13 @@ public final class ServerTileEntityTools {
                         ResourceLocation name = world.getBlockState(pos).getBlock().getRegistryName();
                         JsonObject value;
                         try {
-                            JsonElement tag = NbtJson.toJson(tile.writeToNBT(new NBTTagCompound()));
-                            value = NbtProjection.project(tag.isJsonObject() ? tag.getAsJsonObject() : new JsonObject(),
-                                groupBy);
+                            NbtJson.Read tag = NbtJson.read(tile.writeToNBT(new NBTTagCompound()));
+                            value = NbtProjection.project(tag.object(), groupBy);
+                            // Two long values alike as far as they were read are not known to be the same.
+                            JsonObject cut = tag.truncatedIn(groupBy);
+                            if (cut != null) {
+                                value.add(NbtJson.TRUNCATED_KEY, cut);
+                            }
                         }
                         catch (RuntimeException e) {
                             counts[1]++;
@@ -339,6 +361,19 @@ public final class ServerTileEntityTools {
         if (named.size() == 0 || named.size() > MAX_POSITIONS) {
             return ToolResult.error("'positions' takes 1 to " + MAX_POSITIONS + " entries; it had " + named.size() + ".");
         }
+        final JsonObject page = Json.getObject(context.getArguments(), "page");
+        final String pageKey = page == null ? null : Json.getString(page, "key", "");
+        if (context.getArguments().has("page")) {
+            if (page == null || pageKey.trim().isEmpty()) {
+                return ToolResult.error("'page' is an object {key, offset, limit}, key naming one value.");
+            }
+            if (named.size() > MAX_PAGED) {
+                return ToolResult.error("'page' reads at most " + MAX_PAGED + " positions at once; it had "
+                    + named.size() + ".");
+            }
+        }
+        final int pageOffset = page == null ? 0 : Math.max(0, Json.getInt(page, "offset", 0));
+        final int pageLimit = page == null ? 0 : Math.max(0, Json.getInt(page, "limit", 0));
         final List<BlockPos> positions = new ArrayList<>();
         final Set<Long> chunks = new java.util.LinkedHashSet<>();
         // In a cubic world, load: true loads the cubes the positions are in (#252).
@@ -386,7 +421,8 @@ public final class ServerTileEntityTools {
                             continue;
                         }
                         foundCount[0]++;
-                        entities.add(describe(world, tile, keys, maxChars, summary));
+                        entities.add(pageKey == null ? describe(world, tile, keys, maxChars, summary)
+                            : describePage(world, tile, pageKey, pageOffset, pageLimit));
                     }
                     return at;
                 });
@@ -430,6 +466,27 @@ public final class ServerTileEntityTools {
         return json;
     }
 
+    /** Game thread. One value's page in place of the tag. */
+    private static JsonObject describePage(WorldServer world, TileEntity tile, String key, int offset, int limit) {
+        BlockPos pos = tile.getPos();
+        JsonObject entry = GameJson.blockPos(pos);
+        ResourceLocation name = world.getBlockState(pos).getBlock().getRegistryName();
+        entry.addProperty("block", name == null ? "unknown" : name.toString());
+        try {
+            JsonObject page = NbtPages.page(tile.writeToNBT(new NBTTagCompound()), key, offset, limit);
+            if (page.has("error")) {
+                entry.add("error", page.get("error"));
+            }
+            else {
+                entry.add("page", page);
+            }
+        }
+        catch (RuntimeException e) {
+            entry.addProperty("error", "The tile entity could not write its tag: " + e);
+        }
+        return entry;
+    }
+
     /** Game thread. */
     private static JsonObject describe(WorldServer world, TileEntity tile, List<String> keys, int maxChars,
                                        boolean summary) {
@@ -437,16 +494,15 @@ public final class ServerTileEntityTools {
         JsonObject entry = GameJson.blockPos(pos);
         ResourceLocation name = world.getBlockState(pos).getBlock().getRegistryName();
         entry.addProperty("block", name == null ? "unknown" : name.toString());
-        JsonObject nbt;
+        NbtJson.Read read;
         try {
-            JsonElement tag = NbtJson.toJson(tile.writeToNBT(new NBTTagCompound()));
-            nbt = tag.isJsonObject() ? tag.getAsJsonObject() : new JsonObject();
+            read = NbtJson.read(tile.writeToNBT(new NBTTagCompound()));
         }
         catch (RuntimeException e) {
             entry.addProperty("error", "The tile entity could not write its tag: " + e);
             return entry;
         }
-        JsonObject shown = keys.isEmpty() ? nbt : NbtProjection.project(nbt, keys);
+        JsonObject shown = keys.isEmpty() ? read.object() : NbtProjection.project(read.object(), keys);
         int size = Json.write(shown).length();
         if (summary || size > maxChars) {
             if (!summary) {
@@ -457,6 +513,10 @@ public final class ServerTileEntityTools {
         }
         else {
             entry.add("nbt", shown);
+        }
+        JsonObject cut = read.truncatedIn(keys);
+        if (cut != null) {
+            entry.add(NbtJson.TRUNCATED_VALUES, cut);
         }
         return entry;
     }

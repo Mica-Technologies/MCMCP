@@ -61,7 +61,7 @@ public final class CompanionPolicy implements CallFilter {
             "server_player_inventory", "server_tick_stats", "server_changes_since", "server_watch_blocks", "server_wait_tick", "server_get_tile_entities", "server_wire_connections", "server_get_biomes", "server_count_blocks", "mcmcp_endpoint_info", "game_list_mods",
             "game_health", "game_block_states", "server_run_test", "server_job_submit", "server_job_status", "server_job_list", "server_job_cancel",
             "server_job_pause", "server_job_resume", "server_estop", "server_get_entity_nbt", "server_verify", "server_check_enclosure", "server_plan_view",
-            "server_check_walk", "server_refresh_chunks", "server_camera_chunks", "game_events_wait", "server_find_voids",
+            "server_check_walk", "server_refresh_chunks", "server_camera_chunks", "game_events_wait", "server_find_voids", "server_find_dark",
             // Only files handed to the same player, which OutputFiles checks (#240).
             "game_fetch_file"}) {
             CLASSES.put(read, Principal.CLASS_READ);
@@ -96,7 +96,9 @@ public final class CompanionPolicy implements CallFilter {
         // one call, so it is a class of its own that nobody holds until it is granted. The upload is in it
         // too: its only use is to feed an import.
         for (String regions : new String[] {"server_import_regions", "server_export_regions", "server_regen_chunks",
-            "game_put_file"}) {
+            "game_put_file",
+            // Only the same player's exports, which RegionExports checks (#264). game_storage stays unserved.
+            "server_list_exports", "server_remove_export"}) {
             CLASSES.put(regions, Principal.CLASS_REGIONS);
         }
         PLAYER_ARGUMENTS.put("server_run_command", "asPlayer");
@@ -156,7 +158,7 @@ public final class CompanionPolicy implements CallFilter {
         if (toolName == null || !PROBE_CALLS.contains(toolName)) {
             return false;
         }
-        if (arguments != null && Json.getBoolean(arguments, "load", false)) {
+        if (arguments != null && Json.getBoolean(arguments, "load", false) || isIdleCall(toolName, arguments)) {
             return false;
         }
         if ("server_get_tile_entities".equals(toolName)) {
@@ -179,6 +181,29 @@ public final class CompanionPolicy implements CallFilter {
 
     public static boolean isWaitCall(@Nullable String toolName) {
         return toolName != null && WAIT_CALLS.contains(toolName);
+    }
+
+    /**
+     * Calls that spend their time waiting for something else and do next to no work meanwhile (#272):
+     * chunks to load, a tick to come, a job slot to free, a job to end. They run on threads of their own,
+     * counted apart with an allowance of the same size as the working slots, so an agent waiting for a
+     * minute neither takes a slot from one that has work to do nor a worker every player shares.
+     */
+    public static boolean isIdleCall(@Nullable String toolName, @Nullable JsonObject arguments) {
+        if (toolName == null) {
+            return false;
+        }
+        switch (toolName) {
+            case "server_keep_loaded":
+            case "server_wait_tick":
+                return true;
+            case "server_job_submit":
+                return arguments != null && Json.getInt(arguments, "waitForSlot", 0) > 0;
+            case "server_job_status":
+                return arguments != null && Json.getInt(arguments, "wait", 0) > 0;
+            default:
+                return false;
+        }
     }
 
     /** The class a tool belongs to, or null when the companion never serves it. */

@@ -1193,6 +1193,11 @@ public final class ChunkLoadGovernor {
         return null;
     }
 
+    /** Server thread: keeps the chunks a waiting job's running part holds; see {@link HoldLedger#renewCalls}. */
+    public static void renewCalls(String caller) {
+        LEDGER.renewCalls(caller, System.currentTimeMillis());
+    }
+
     /** Using chunks a hold contains keeps it alive. Server thread. */
     public static void touch(int dimension, Set<Long> chunks) {
         LEDGER.touch(dimension, chunks, System.currentTimeMillis());
@@ -1325,18 +1330,24 @@ public final class ChunkLoadGovernor {
     // The tick
     // ------------------------------------------------------------------
 
+    /**
+     * Every 20 ticks, or every second when ticks are slower than that: counted in ticks alone, a server at
+     * 1 s a tick was measured every 20 s, and kept reading OK for that long.
+     */
+    private static void measureIfDue(MinecraftServer server) {
+        long now = System.currentTimeMillis();
+        if (++ticks % 20 == 0 || now - lastMeasuredMillis >= 1_000L) {
+            lastMeasuredMillis = now;
+            measure(server, now);
+        }
+    }
+
     private static void tick(MinecraftServer server) {
         long now = System.currentTimeMillis();
         if (firstTickNanos == 0L) {
             firstTickNanos = System.nanoTime();
         }
         BUDGET.newTick();
-        // Every 20 ticks, or every second when ticks are slower than that: counted in ticks alone, a
-        // server at 1 s a tick was measured every 20 s, and kept reading OK for that long.
-        if (++ticks % 20 == 0 || now - lastMeasuredMillis >= 1_000L) {
-            lastMeasuredMillis = now;
-            measure(server, now);
-        }
         // Before loading: a call admitted now gets its chunks in memory forced this tick.
         admitWaiting(now);
         int perTick = ServerHealth.perTick(HEALTH.state(), McmcpConfig.getChunkLoadsPerTick());
@@ -1532,7 +1543,15 @@ public final class ChunkLoadGovernor {
         // so a server thread that stops for seconds between quick ticks reads fast by it. Not on an
         // integrated server, which stops ticking whenever its player pauses the game.
         double realTps = server.isDedicatedServer() ? realTpsSincePause(System.nanoTime()) : -1.0D;
-        ServerLoad.measured(ServerLoad.fromHealth(CALLS.update(meanMspt, heap, realTps, now,
+        // One long tick with a healthy server on both sides of it is not an overload (#269): the level is
+        // judged without it, and the numbers reported keep it. Chunk loading, above, still counts it.
+        long nowNanos = System.nanoTime();
+        com.micatechnologies.minecraft.mcmcp.perf.HitchLog.Hitch excused =
+            com.micatechnologies.minecraft.mcmcp.perf.HitchLog.SERVER.excused(nowNanos);
+        double judgedMspt = com.micatechnologies.minecraft.mcmcp.perf.HitchLog.meanMillis(server.tickTimeArray, excused);
+        double judgedTps = com.micatechnologies.minecraft.mcmcp.perf.HitchLog.tpsWithout(realTps,
+            Math.min(ServerLoad.REAL_TPS_WINDOW_NANOS, nowNanos - firstTickNanos), nowNanos, excused);
+        ServerLoad.measured(ServerLoad.fromHealth(CALLS.update(judgedMspt, heap, judgedTps, now,
             McmcpConfig.getHealthHoldJobsMspt(), McmcpConfig.getHealthRefuseWritesMspt(),
             McmcpConfig.getChunkPauseHeapPercent(), McmcpConfig.getHealthHoldJobsBelowTps(),
             McmcpConfig.getHealthRefuseWritesBelowTps())), meanMspt, heap, realTps, CALLS.millisUntilRecovery(now));
@@ -1937,6 +1956,7 @@ public final class ChunkLoadGovernor {
     public static void serverStopping() {
         releaseAll("the server is stopping");
         ServerLoad.reset();
+        com.micatechnologies.minecraft.mcmcp.perf.HitchLog.SERVER.reset();
         firstTickNanos = 0L;
         resumedNanos = 0L;
     }
@@ -1952,6 +1972,18 @@ public final class ChunkLoadGovernor {
             MinecraftServer server = ServerThreadBridge.server();
             if (server != null) {
                 tick(server);
+            }
+        }
+
+        /**
+         * After the tick recorder, which is registered first at this priority: measured before it, a long
+         * tick was in the numbers and not yet in the log that says whether it stood alone.
+         */
+        @SubscribeEvent(priority = net.minecraftforge.fml.common.eventhandler.EventPriority.LOWEST)
+        public void onTickRecorded(TickEvent.ServerTickEvent event) {
+            MinecraftServer server = event.phase == TickEvent.Phase.END ? ServerThreadBridge.server() : null;
+            if (server != null) {
+                measureIfDue(server);
             }
         }
 

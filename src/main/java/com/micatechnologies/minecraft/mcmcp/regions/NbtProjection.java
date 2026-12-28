@@ -39,8 +39,48 @@ public final class NbtProjection {
         return out;
     }
 
+    /**
+     * The entries of {@code byPath} (keyed by a value's dot path, list indices included) that are in, or
+     * hold, a field {@code paths} picks; null when none is. A path may leave a list's index out, as
+     * {@link #project} allows.
+     */
+    @Nullable
+    public static JsonObject pathsUnder(JsonObject byPath, List<String> paths) {
+        JsonObject out = null;
+        for (java.util.Map.Entry<String, JsonElement> entry : byPath.entrySet()) {
+            for (String path : paths) {
+                if (sameBranch(steps(path.trim()), steps(entry.getKey()))) {
+                    if (out == null) {
+                        out = new JsonObject();
+                    }
+                    out.add(entry.getKey(), entry.getValue());
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    private static boolean sameBranch(String[] picked, String[] at) {
+        int p = 0;
+        int a = 0;
+        while (p < picked.length && a < at.length) {
+            if (picked[p].equals(at[a])) {
+                p++;
+                a++;
+            }
+            else if (index(at[a]) != null && index(picked[p]) == null) {
+                a++;
+            }
+            else {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** {@code "a.b[2][0].c"} as {@code [a, b, 2, 0, c]}: brackets are another way to write a step. */
-    static String[] steps(String path) {
+    public static String[] steps(String path) {
         List<String> steps = new ArrayList<>();
         for (String part : path.split("\\.")) {
             int bracket = part.indexOf('[');

@@ -42,7 +42,7 @@ not 0-255. In a cubic world:
   toward no hold cap; one call loads at most `chunks.maxCubesPerCall` (4,096) at once, refused before
   anything loads, and a tiled read cuts a tall box into smaller pieces to stay within it.
 - Every call loads the cubes its own cells or box reach, and no others:
-  - **a box's `y`/`toY`**: `server_get_blocks` (every form), `server_find_voids`,
+  - **a box's `y`/`toY`**: `server_get_blocks` (every form), `server_find_voids`, `server_find_dark`,
     `server_set_blocks` mode `fill`, `server_get_block` (its one cube), `server_copy_structure`
     (the source box and the copy's), `server_remove_entities`, `server_reload_tile_entities`,
     `server_check_enclosure`, `server_check_walk`, `server_target` capture, `server_undo` (the point's box), and
@@ -222,6 +222,17 @@ left as it is, and the reply says nothing was saved.
 
 A game reached without the orchestrator reports `saveTo` as not done.
 
+### Storage warnings
+
+MCMCP's own files on a server (undo points, region exports and backups, uploads, dumps) grow with
+nobody looking. Once they take [`health.storageWarnMegabytes`](configuration.md#storagewarnmegabytes),
+or the disk has less than [`health.storageWarnFreePercent`](configuration.md#storagewarnfreepercent)
+free, the result of a call that adds to them carries a `storageWarning`: a `message`, `totalBytes`,
+`freeBytes` and the `largest` kinds. Each caller is told at most once in 30 minutes. It names what that
+caller can remove: a companion player's own exports, or anything old for an operator with
+[`game_storage`](#game_storage). Nothing is deleted without being asked for.
+[`game_health`](#game_health) `mcmcpFiles` has the totals at any time.
+
 ### `game_fetch_file`
 
 :material-eye: Read-only · `path` required · optional `offset`, `length`
@@ -371,6 +382,10 @@ load, thread counts and free disk.
 
 Look here when ticks or frames hitch *at intervals* rather than staying uniformly slow. That pattern
 is usually garbage collection, and no amount of profiling blocks will find it.
+
+On a server, `mcmcpFiles` says how much room MCMCP's own files take in the game's folder:
+`totalBytes`, and each kind that holds anything, largest first. It is measured about every ten
+minutes (`measuredSecondsAgo`). [`game_storage`](#game_storage) removes old ones.
 
 With `sample_seconds`, a `window` object reports what happened during exactly that window: GC
 collections and pause time, and the game thread's CPU share and **allocation rate** in MB/s. The
@@ -597,9 +612,11 @@ have different ids.
 `nbt: true` adds `blockEntity` — the tile entity's saved tag, as
 `{"source": "server", "nbt": {...}}`, or `{"present": false}` when the block has none. Off by default,
 because a machine's tag can run to kilobytes. NBT's number widths are dropped (`3b` reads as `3`);
-byte, int and long arrays all read as lists of numbers; arrays and lists past 4,096 entries are cut
-to `{"elided": "long[]", "length": N}` rather than ending silently; and a tag over 32 KB comes back as its top-level `keys` with `truncated: true`. The tile
-entity is looked up without creating one, so the read stays a read.
+byte, int and long arrays all read as lists of numbers. Strings past 32,767 characters, and arrays and
+lists past 4,096 entries, are cut, and each cut value is named in `truncatedValues`
+(`{"<path>": {total, returned}}`); read the rest with
+[`server_get_tile_entities`](#server_get_tile_entities) `page`. A tag over 32 KB comes back as its
+top-level `keys` with `truncated: true`. The tile entity is looked up without creating one, so the read stays a read.
 
 On a Chisels & Bits block the voxel blob in `X` is decoded into `blockEntity.chisel`: `bits` counts
 each block state, most common first, `air` the empty bits, and `bounds` the box the bits fill, and
@@ -1151,11 +1168,32 @@ later import tell which chunks have been built on since (`expect`).
 - It never loads. A loaded chunk is written by the game's own chunk writer; one not loaded is copied
   as it was saved, which is current. A chunk never generated is counted as `notGenerated`. `load` is
   accepted and ignored.
-- Exporting again into a `name` adds to it.
+- Exporting again into your own `name` adds to it. An export belongs to the player who made it (every
+  agent of theirs shares it), or to the operator for an endpoint caller. Another player's name, or
+  through the companion an export with no recorded owner, is refused.
 - Read-only towards the world: it writes only its own folder, like `game_dump_registries`.
 
 Returns `{name, folder, dimension, chunks: {exported, notGenerated, unreadable?, inManifest},
 files: [{path, bytes, sha256}], bytes, ms}`; each file can be read with `game_fetch_file`.
+
+#### `server_list_exports`
+
+:material-eye: Read-only · optional `prefix`
+
+Your export folders still on the server, newest first: `{exports: [{name, bytes, ageSeconds}], more?}`,
+at most 200. Through the companion these are only your player's; an endpoint caller sees all, with each
+one's `owner` where one is recorded.
+
+#### `server_remove_export`
+
+:material-alert: Destructive · `name` required
+
+Deletes one export folder, whole. It cannot be undone. Returns `{removed, files, bytes}`.
+
+- Through the companion, only an export your player made. Another player's is answered exactly as one
+  that does not exist. Exports made before MCMCP recorded an owner can be removed only by an endpoint
+  caller.
+- Refused while an export or an unfinished job is writing into it, and during an emergency stop.
 
 #### `server_import_regions`
 
@@ -1232,7 +1270,7 @@ blocks into the +x and +z neighbours, as all population does.
 
 #### `server_get_tile_entities`
 
-:material-eye: Read-only · `x`, `z` or `positions` required · optional `y`, `toX`, `toY`, `toZ`, `dimension`, `blocks`, `keys`, `maxChars`, `summary`, `limit`, `cursor`, `load`, `groupBy`, `samples`
+:material-eye: Read-only · `x`, `z` or `positions` required · optional `y`, `toX`, `toY`, `toZ`, `dimension`, `blocks`, `keys`, `maxChars`, `summary`, `limit`, `cursor`, `load`, `groupBy`, `samples`, `page`
 
 Every tile entity in a box, with its **server-side** NBT, in one call. Use it for checking a
 district's signal controllers, alarm devices or elevator controllers. The client's copy of a tile
@@ -1246,6 +1284,12 @@ entity can lag the server's by minutes.
   `tcPh.ph.0`. An indexed list comes back as an object keyed by index (`{"ph": {"0": ...}}`).
 - `maxChars` (default 8,192, up to 65,536) is the largest tag returned in full, after `keys`. A
   larger tag comes back with `truncated: true` and a `summary` instead.
+- **A value too long to give whole is never cut silently.** A string past 32,767 characters, or a list
+  or array past 4,096 entries, is cut and named in the entry's `truncatedValues`, by its path, as
+  `{total, returned}`. Read it all with `positions` (at most 8) and `page: {key, offset, limit}`,
+  `key` being that path. The entry then holds `page` in place of `nbt`: `type`, `total`, `offset`,
+  `returned`, `value`, and `nextOffset` until the end is reached. Offsets count characters of a
+  string, or elements of a list or array.
 - `summary: true` returns each tag's shape and sizes instead of its values. Use it to find what to
   ask for with `keys`. A primitive shows as its size in characters, a compound as
   `{chars, keys}`, and a list as `{chars, len, each}`.
@@ -1929,7 +1973,10 @@ them. Steps that each `call` a read and `save` it, then `return` them all, bring
 
 #### `server_job_submit`
 
-:material-alert: Destructive · `kind`, `args` required · optional `label`, `waitForSlot`
+:material-alert: Destructive · `kind`, `args` required · optional `label`, `waitForSlot`, `pace`
+
+`pace: {minTps, aloneMinTps, ignorePlayers}` runs the job gently: it waits below a TPS of your choice,
+and its writes grow and shrink with the TPS. See [Pace, per job](../guide/jobs.md#pace-per-job).
 
 Kinds `find_blocks` and `count_blocks` take those tools' box arguments over an area of any width, usually with `load: true`: the box is cut into parts 256 × 256 blocks square on the chunk grid, each loaded, read and given back in turn, and each part's result is a page with its `region`. This is where a search too wide for one call (over 512 chunks with `load: true`) goes.
 
@@ -2121,6 +2168,37 @@ Set `y` below the deepest void you want found and `toY` above the highest ground
 
 Through the companion, it is a read tool.
 
+#### `server_find_dark`
+
+:material-eye: Read-only · `x`, `y`, `z` or `positions` required · optional `toX`, `toY`, `toZ`, `below`, `standable`, `limit`, `cursor`, `dimension`, `load`
+
+Checks that a place is lit: looks at the block light of every cell of a box a person can stand in, and
+lists only those under `below` (default 8, under which mobs spawn).
+
+- **Standable** means this cell and the one above are open and the one below is not. A torch, a sign
+  or a carpet does not make a cell closed; water does. `standable: false` looks at every cell that is
+  not a full opaque block instead, floating air included.
+- **Block light only.** Sky light goes at night, so a cell under the limit counts as dark however
+  bright its day is. `skyLight` is shown beside it, and `darkButSkyLit` counts the dark cells the sun
+  lights.
+- **`positions`** looks at exact cells instead of a box, `[[x, y, z], ...]`, up to 10,000. Those a
+  person cannot stand in are counted in `notStandable`.
+- The reply has `cellsChecked`, `darkCells`, `lowest` (the darkest cell), `histogram` (how many cells
+  have each block light, 0 to 15) and `dark`, up to `limit` (default 200) rows of x, y, z, block
+  light and sky light. With more, `next` is the `cursor` to continue from.
+- **`unsettledChunks`** lists chunks where a dark cell on a chunk border has less light than the cell
+  across it gives: the light stored there is stale, not the place unlit. Run
+  [`server_relight`](#server_relight) with `load: true` over them before adding lamps.
+- At most 4,194,304 cells a call. Unloaded chunks are counted in `unloadedCells`, never loaded, unless
+  `load: true`, which holds them a piece at a time.
+
+```json
+{"below": 8, "cellsChecked": 4329, "darkCells": 2, "lowest": {"blockLight": 5, "at": [812, 71, -340]},
+ "histogram": [0, 0, 0, 0, 0, 1, 0, 1, 12, 40, 310, 505, 900, 1210, 1350, 0],
+ "dark": {"columns": ["x", "y", "z", "blockLight", "skyLight"],
+          "rows": [[812, 71, -340, 5, 0], [813, 71, -340, 7, 0]]}, "chunks": {...}}
+```
+
 #### `server_nearby_entities`
 
 :material-eye: Read-only · `x`, `y`, `z` required · optional `radius`, `dimension`, `type`
@@ -2273,6 +2351,11 @@ its machines is fast because it does nothing.
 `server_world_info` reports only a mean over 100 ticks, which cannot tell a server that is uniformly
 slow from one that hitches once a minute. A high mean is steady load; a low median with a high max
 is a hitch. Measure before and after a change to see what it cost.
+
+`lastHitch` is the latest tick over half a second in the last five minutes: `ms`, `secondsAgo`,
+`cause` (`autosave`, `chunkLoading` or `unknown`), `saveMs`, `chunkLoads` and `pendingTileEntities`
+(those that arrived while tile entities were ticking), with the one before it as `before`.
+`tileEntities` counts the loaded tile entities of each dimension.
 
 On a server with the [companion](../guide/companion.md) on, a `companion` block lists each connected
 player's call slots: `runningCalls`, `waitingCalls` and `callSlots`, with who holds a slot and who
@@ -2475,7 +2558,13 @@ so, and nothing is written.
 **Size.** `limits.maxBlockVolume` bounds one game-thread task, because that is how long one task
 holds the tick loop. A larger region or list is written in batches of that size, one task after
 another with ticks between, up to 32 batches per call — so clearing a scene is one call rather than
-one per layer. `batches` in the response says how many it took.
+one per layer.
+
+**Time.** A task is also cut by the clock. A write that is done within 100 ms lands in one tick. A
+slower one goes on 25 ms at a time with ticks between, so it never freezes the server; the game's own
+light update can take milliseconds a block under a wide roof. Neighbour updates wait until the whole
+batch is in, however many tasks it took. Fluids and sand can move between tasks:
+[`holdPhysics`](#holding-physics) stops that. `batches` in the response is the number of tasks.
 
 **Two-part blocks.** Doors, tall plants (`minecraft:double_plant`) and beds are written whole, in
 every mode. Written one cell at a time, a door's lower half sees no upper half and drops as an item.
@@ -2506,9 +2595,21 @@ place.
 - `pairs.derivedAt` names, by position, up to 32 second halves the write made up rather than was
   given. `pairTwoPart: false` turns pairing off for the call (in every mode, and in
   `server_apply_ops`): every cell is written exactly as given, and nothing is derived.
+- A first half given alone keeps the second half already standing in the world when it belongs to it,
+  with the hinge only that half stores. So a door whose halves came in two calls is not changed.
+- `pairs.loneSecondHalves` counts second halves written with no first half in the call or the world,
+  and `loneAt` names up to 32. Write their first halves next, or they are half a door.
 - In palette mode, a two-part cell's `expectPalette` entry is checked against the world as the call
   found it. The lower half's write replaces the upper before the upper's own turn, and swapping a
   cooler's lower half would otherwise find its old upper gone and report a conflict.
+
+**Light beside unloaded chunks.** The game updates the light round a block only when every chunk within
+16 blocks of it is loaded, so a lamp near the edge of what is loaded used to light nothing beyond it,
+or nothing at all, until something relit it. Any write that changes light there now finishes the job
+itself: with `load: true` it loads those chunks, a few at a time, spreads the light and gives them back.
+Without it, it says so. Either way the result has a `light` block: `settled` (cells whose light was
+finished), or `cutAtUnloaded` with the `chunks` to run [`server_relight`](#server_relight) over with
+`load: true`. The block is left out when there was nothing to finish.
 
 **Neighbour updates.** Every mode notifies the neighbours of each changed cell, as `/setblock`
 does, unless `neighbourUpdates: false`. They are told of the block that was there, as a player's
@@ -3262,7 +3363,7 @@ adjust, check again — and a full state response each time is wasteful.
 :material-eye: Read-only · `x`, `y`, `z` required · optional `relative`, `nbt`, `nbt_source`,
 `chisel_grid`
 
-`nbt_source: "server"` runs `/blockdata x y z {}` as the player to read the server's whole tag. As it sends a command, it is refused during an emergency stop and while another agent holds the input exclusively. A tag over 256 KB comes back with `~truncated: true` and a marker in place of what did not fit.
+`nbt_source: "server"` runs `/blockdata x y z {}` as the player to read the server's whole tag. As it sends a command, it is refused during an emergency stop and while another agent holds the input exclusively. What did not fit is named under the tag's `~truncated`: each cut value's path with its `total` and `returned`, or `true` when a tag over 256 KB lost whole keys.
 
 `relative: true` treats the coordinates as offsets from the player's block position.
 
@@ -3665,11 +3766,16 @@ any key another mod has bound.
 **Raw holds.** Some mods read the keyboard themselves with LWJGL's `Keyboard.isKeyDown`, and never
 see a keybinding hold. Immersive Vehicles reads every driving control that way. `raw: true` holds
 the keys in LWJGL's own key state instead, and presses no keybinding. A named key holds the
-keyboard key it is bound to now. `rawKeys` names any keyboard key by its LWJGL name: `W`, `SPACE`,
+key or mouse button it is bound to now. `rawKeys` names any keyboard key by its LWJGL name: `W`, `SPACE`,
 `LSHIFT`, `NUMPAD8`, `F`. Up to 8 keys go down together. LWJGL refreshes that state from the
 keyboard every frame, so the hold writes it back at the start of every client tick and render tick,
 ahead of other mods' handlers. Raw holds release like any other: when `ticks` run out, on leaving
 the world, and on an emergency stop. They also work as `client_key` steps in `client_sequence`.
+
+`rawKeys` also takes the mouse buttons `MOUSE0` (left), `MOUSE1` (right) and `MOUSE2` (middle), so a raw
+key and a raw button can be held together. A raw button is the click `client_interact` `raw: true`
+makes, described there, so a keybinding on that button is pressed too. The reply's `mouse` lists each
+button with the same fields, and `keysSeenHeld` says the same of the keys.
 
 **Any binding by id.** `bindings` presses registered keybindings by their id, a mod's included:
 `["key.ldic.hotbar_toggle"]`. The binding itself goes down — its pressed flag and its press counter
@@ -3704,6 +3810,27 @@ against a block that would otherwise open or activate. Sneak leads by one tick, 
 For other combinations, use `client_key` with `keys`.
 
 Returns the target before and after, plus the held item.
+
+**Raw clicks.** Without `raw`, the attack or use keybinding is pressed, and no mouse event exists. A mod
+that listens to Forge's `MouseEvent` or `InputEvent.MouseInputEvent`, or polls `Mouse.isButtonDown`,
+sees nothing. `raw: true` presses the mouse button the action is bound to. Its press and release go into
+LWJGL's own event queue, and the game reads them from there as it reads a person's: `MouseEvent`, then
+the keybinding, then `MouseInputEvent`. `Mouse.isButtonDown` answers true for the whole hold. The
+cursor does not move, and an unfocused game does not capture it.
+
+The reply's `raw` says what became of the press:
+
+| Field | Meaning |
+| --- | --- |
+| `button` | `MOUSE0`, `MOUSE1` or `MOUSE2`. |
+| `pressDelivered` | The game took the press off its queue. |
+| `seenHeld` | `Mouse.isButtonDown` reported the button down during the hold. |
+| `cancelledByMod` | Present when a mod cancelled `MouseEvent`, so vanilla did not act on the press. |
+| `cutShort` | Present when the button was let go early: `a screen opened` or `the world was left`. |
+
+A click that opens a screen lets the button go at once, and no release is sent to that screen. `raw` is
+refused, with nothing pressed, when a screen is already open, when the action is bound to a keyboard key,
+or when LWJGL's mouse state cannot be reached.
 
 !!! note "Post-action targets are brief"
 
@@ -3875,9 +4002,14 @@ when the player lands.
 #### `client_screenshot`
 
 Requires `permissions.allowScreenshots` · optional `name`, `inline`, `max_dimension`, `from`,
-`look_at`, `yaw`, `pitch`, `fov`, `fullbright`, `hideHud`, `settle_ms`, `refresh`, `remoteCamera`, `bringPlayer`, `bringWaitSeconds`, `burst`, `crop`, `views`, `agent`
+`look_at`, `yaw`, `pitch`, `fov`, `fullbright`, `hideHud`, `settle_ms`, `refresh`, `remoteCamera`, `bringPlayer`, `bringWaitSeconds`, `burst`, `crop`, `views`, `notifyMods`, `agent`
 
 Saves a PNG under `screenshots/` and returns the absolute path plus a `resource_link`.
+
+**Other mods are not told.** MCMCP writes the file itself and does not post Forge's `ScreenshotEvent`,
+so a mod that copies every screenshot to the clipboard (LoliASM's `copyScreenshotToClipboard`) leaves the
+person's clipboard alone. `notifyMods: true` saves through the game instead, for a mod that should
+handle the picture; it applies to every frame of `views` and `burst`. A person's own F2 is unchanged.
 
 **More perspectives.** One perspective is the default. `views: [{from, look_at | yaw/pitch, fov?,
 fullbright?}...]` (up to 31) adds more. Each is captured as its own frame (`<name>_2.png` onwards), with
@@ -4117,14 +4249,11 @@ and `approximateImageTokens`, so the cost of the size chosen is visible in the r
 
 Captures the last rendered frame, so open GUIs, chat and the F3 overlay all appear.
 
-**A missing file is an error, never "saved".** `ScreenShotHelper.saveScreenshot` never throws. Every
-failure it hits, and a mod cancelling Forge's `ScreenshotEvent`, comes back only as the chat message
-it returns. The tool used to discard that message and report "Screenshot saved" for files that did
-not exist. Now, if the file is missing afterwards, the tool writes the frame itself, straight from
-the framebuffer, and the result's `fallback` says why the game's own save failed. If that fails too,
-the call is an error carrying both reasons. If a mod's handler moved the file elsewhere, the result
-gives the real path and `redirected: true`, and has no resource link, because the link resolves only
-under `screenshots/`.
+**A missing file is an error, never "saved".** If the frame cannot be written, the call is an error
+that says why. With `notifyMods`, the game's own save can fail, or a mod can cancel it; the tool then
+writes the frame itself, and the result's `fallback` says why the game's save failed. If a mod's handler
+moved the file elsewhere, the result gives the real path and `redirected: true`, and has no resource
+link, because the link resolves only under `screenshots/`.
 
 #### `client_screen_stats`
 

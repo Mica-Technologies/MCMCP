@@ -2,7 +2,10 @@ package com.micatechnologies.minecraft.mcmcp.game;
 
 import com.micatechnologies.minecraft.mcmcp.perf.DurationWindow;
 import com.micatechnologies.minecraft.mcmcp.perf.TickClock;
+import com.micatechnologies.minecraft.mcmcp.perf.HitchLog;
 import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.world.ChunkEvent;
+import net.minecraftforge.event.world.WorldEvent;
 import net.minecraftforge.fml.common.eventhandler.EventPriority;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
@@ -33,6 +36,12 @@ public final class ServerTickRecorder {
     private static long tickStartedNanos;
     private static volatile long tickCount;
 
+    // What was seen in the tick under way, for the hitch log (#269). Server thread only.
+    /** When the last world finished its tick, or the last save ended: a save after it began about then. */
+    private static long lastStepNanos;
+    private static long saveNanos;
+    private static int chunkLoads;
+
     private ServerTickRecorder() {
     }
 
@@ -41,6 +50,7 @@ public final class ServerTickRecorder {
             return;
         }
         MinecraftForge.EVENT_BUS.register(new Events());
+        MinecraftForge.EVENT_BUS.register(new TileEntityLists.Events());
         registered = true;
     }
 
@@ -53,6 +63,11 @@ public final class ServerTickRecorder {
         return tickCount;
     }
 
+    /** Loaded and pending tile entities by world, for {@code server_tick_stats}. Server thread. */
+    public static com.google.gson.JsonArray tileEntities() {
+        return TileEntityLists.toJson();
+    }
+
     /** Nested so that a second {@link #register()} cannot subscribe a second copy. */
     public static class Events {
 
@@ -63,6 +78,9 @@ public final class ServerTickRecorder {
         public void onTickStart(TickEvent.ServerTickEvent event) {
             if (event.phase == TickEvent.Phase.START) {
                 tickStartedNanos = System.nanoTime();
+                lastStepNanos = tickStartedNanos;
+                saveNanos = 0L;
+                chunkLoads = 0;
             }
         }
 
@@ -73,6 +91,31 @@ public final class ServerTickRecorder {
                 TICKS.record(now, now - tickStartedNanos);
                 tickCount++;
                 TickClock.SERVER.completed(now - tickStartedNanos, now);
+                HitchLog.SERVER.tick(now - tickStartedNanos, now, saveNanos, chunkLoads, TileEntityLists.takePending());
+            }
+        }
+
+        @SubscribeEvent(priority = EventPriority.LOWEST)
+        public void onWorldTickEnd(TickEvent.WorldTickEvent event) {
+            if (event.phase == TickEvent.Phase.END && !event.world.isRemote) {
+                lastStepNanos = System.nanoTime();
+            }
+        }
+
+        /** Fired at the end of each world's save, so the time since the last step is that save's. */
+        @SubscribeEvent(priority = EventPriority.LOWEST)
+        public void onSave(WorldEvent.Save event) {
+            if (!event.getWorld().isRemote) {
+                long now = System.nanoTime();
+                saveNanos += now - lastStepNanos;
+                lastStepNanos = now;
+            }
+        }
+
+        @SubscribeEvent
+        public void onChunkLoad(ChunkEvent.Load event) {
+            if (!event.getWorld().isRemote) {
+                chunkLoads++;
             }
         }
     }

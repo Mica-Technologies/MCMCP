@@ -171,6 +171,9 @@ public class McmcpConfig {
     private static int healthHoldJobsBelowTps = 15;
     private static int healthRefuseWritesBelowTps = 8;
     private static int healthTickBudgetMs = 15;
+    private static boolean healthFastTileEntityList = true;
+    private static int healthStorageWarnMb = 2048;
+    private static int healthStorageWarnFreePercent = 5;
 
     // Region import and export (#260)
     private static boolean regionImportEnabled = true;
@@ -409,7 +412,8 @@ public class McmcpConfig {
         companionRegionPlayers = Arrays.asList(configuration.getStringList("regionPlayers",
             CATEGORY_COMPANION, new String[0],
             "Players who may replace, export and regenerate whole chunks through the companion "
-                + "(server_import_regions, server_export_regions, server_regen_chunks, game_put_file), by UUID "
+                + "(server_import_regions, server_export_regions, server_regen_chunks, game_put_file), and list "
+                + "and remove their own exports (server_list_exports, server_remove_export), by UUID "
                 + "(a name is accepted and resolved to a UUID when the server starts). Empty means nobody. "
                 + "They must also be on allowedPlayers. A permission mod granting mcmcp.companion.regions "
                 + "works as well. Read at once."));
@@ -559,6 +563,18 @@ public class McmcpConfig {
             "Most of each server tick MCMCP spends running its calls' work, in milliseconds, taking turns\n"
                 + "between callers. At most 5 while jobs are held, and one task a tick while writes are refused.\n"
                 + "A task already started always finishes, and at least one runs every tick.");
+        healthFastTileEntityList = configuration.getBoolean("fastTileEntityList", CATEGORY_HEALTH, true,
+            "Replace each server world's list of loaded tile entities with one that looks an entry up in a\n"
+                + "set. Vanilla scans the whole list for every tile entity added while tile entities tick, which\n"
+                + "on a server with tens of thousands of them makes chunk loads cost seconds. Read as a world\n"
+                + "loads, so a change needs a server restart.");
+        healthStorageWarnMb = configuration.getInt("storageWarnMegabytes", CATEGORY_HEALTH, 2048, 0, 1048576,
+            "Once MCMCP's own files in this game's folder (undo points, region exports and backups, uploads,\n"
+                + "dumps) take this much, calls that add more carry a storageWarning. Nothing is deleted. 0 turns\n"
+                + "the size warning off.");
+        healthStorageWarnFreePercent = configuration.getInt("storageWarnFreePercent", CATEGORY_HEALTH, 5, 0, 50,
+            "The same warning when the disk has less than this share free, whatever MCMCP's own files take.\n"
+                + "0 turns it off.");
         healthNotifyOps = configuration.getBoolean("notifyOps", CATEGORY_HEALTH, true,
             "Tell online operators in chat when the server's health changes: throttled, paused or stalled, "
                 + "and back to OK. Only while MCMCP has a call or job going (or within a minute of one), or for "
@@ -1200,6 +1216,18 @@ public class McmcpConfig {
 
     public static int getHealthRefuseWritesBelowTps() {
         return healthRefuseWritesBelowTps;
+    }
+
+    public static boolean isHealthFastTileEntityList() {
+        return healthFastTileEntityList;
+    }
+
+    public static long getHealthStorageWarnBytes() {
+        return healthStorageWarnMb * 1024L * 1024L;
+    }
+
+    public static int getHealthStorageWarnFreePercent() {
+        return healthStorageWarnFreePercent;
     }
 
     public static int getHealthTickBudgetMs() {

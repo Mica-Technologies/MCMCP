@@ -481,7 +481,7 @@ public class McpDispatcher {
         JsonObject reply = null;
         ToolResult result = null;
         try {
-            result = tool.call(context);
+            result = context.finishWrite(tool.call(context));
             status = result.isError() ? "error" : "ok";
             reply = withSteeringNote(session, result.toJson(session.getProtocolVersion()));
             return reply;

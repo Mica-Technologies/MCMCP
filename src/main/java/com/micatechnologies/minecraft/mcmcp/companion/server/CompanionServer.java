@@ -109,6 +109,9 @@ public final class CompanionServer {
      */
     private static volatile ExecutorService probers;
 
+    /** Threads for calls that only wait (see {@code CompanionPolicy.isIdleCall}): chunks, a tick, a job (#272). */
+    private static volatile ExecutorService idlers;
+
     /** Ends companion calls' waits for a slot. */
     @Nullable
     private static volatile java.util.concurrent.ScheduledExecutorService slotTimer;
@@ -174,7 +177,8 @@ public final class CompanionServer {
         // it only once it is granted on purpose (#260).
         node(Principal.CLASS_REGIONS, DefaultPermissionLevel.NONE,
             "Import, export and regenerate whole chunks through the MCMCP companion (server_import_regions, "
-                + "server_export_regions, server_regen_chunks, game_put_file). An import replaces up to a region "
+                + "server_export_regions, server_regen_chunks, game_put_file), and list and remove the player's own "
+                + "exports (server_list_exports, server_remove_export). An import replaces up to a region "
                 + "file of chunks a call, with a backup server_undo restores.");
         node(Principal.CLASS_OTHERS, DefaultPermissionLevel.OP,
             "Name players other than yourself in MCMCP companion tools (state, inventory, teleport, asPlayer).");
@@ -219,6 +223,11 @@ public final class CompanionServer {
             thread.setDaemon(true);
             return thread;
         });
+        idlers = Executors.newFixedThreadPool(24, runnable -> {
+            Thread thread = new Thread(runnable, "MCMCP-companion-idle-" + WORKER_COUNT.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        });
         probers = Executors.newFixedThreadPool(2, runnable -> {
             Thread thread = new Thread(runnable, "MCMCP-companion-probe-" + WORKER_COUNT.incrementAndGet());
             thread.setDaemon(true);
@@ -244,6 +253,7 @@ public final class CompanionServer {
         ExecutorService pool = workers;
         ExecutorService waiting = waiters;
         ExecutorService probing = probers;
+        ExecutorService idling = idlers;
         java.util.concurrent.ScheduledExecutorService timer = slotTimer;
         slotTimer = null;
         if (timer != null) {
@@ -252,7 +262,11 @@ public final class CompanionServer {
         workers = null;
         waiters = null;
         probers = null;
+        idlers = null;
         dispatcher = null;
+        if (idling != null) {
+            idling.shutdownNow();
+        }
         if (pool != null) {
             pool.shutdownNow();
         }
@@ -656,13 +670,22 @@ public final class CompanionServer {
             }
         }
         final boolean control = toolCall && CompanionPolicy.isControlCall(toolName);
-        if (toolCall && !wait && !control && !probe) {
+        // Waiting for chunks, a tick or a job is not work: it takes no working slot and no worker (#272).
+        final boolean idle = toolCall && !wait && !probe && !control && CompanionPolicy.isIdleCall(toolName,
+            Json.getObject(Json.getObjectOrEmpty(message, "params"), "arguments"));
+        if (idle) {
+            ExecutorService idling = idlers;
+            if (idling != null) {
+                pool = idling;
+            }
+        }
+        if (toolCall && !wait && !control && !probe && !idle) {
             // The player's ordinary call slots, shared fairly between their agents and scripts (#234).
             admitToSlot(peer, key, message, session, toolName, pool);
             return;
         }
         final java.util.concurrent.atomic.AtomicInteger running = wait ? peer.runningWaits
-            : control ? peer.runningControlCalls : peer.runningProbeCalls;
+            : control ? peer.runningControlCalls : idle ? peer.runningIdleCalls : peer.runningProbeCalls;
         if (toolCall && !wait && running.incrementAndGet() > McmcpConfig.getCompanionMaxConcurrentCalls()) {
             running.decrementAndGet();
             // Said as busy with a wait, like every other refusal that passes on its own: as bare text
@@ -859,6 +882,7 @@ public final class CompanionServer {
         // An upload piece, an export and a dry run change nothing in the world, and a region job sends
         // hundreds of the first (#260): only an applied import or regeneration is worth an operator's line.
         if ("game_put_file".equals(tool) || "server_export_regions".equals(tool)
+            || "server_list_exports".equals(tool) || "server_remove_export".equals(tool)
             || (("server_import_regions".equals(tool) || "server_regen_chunks".equals(tool))
                 && !"apply".equals(Json.getString(Json.getObjectOrEmpty(params, "arguments"), "mode", "dryRun")))) {
             return;

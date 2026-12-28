@@ -229,13 +229,14 @@ public final class ServerUndoTools {
         final Map<Integer, NBTTagCompound> tileEntities = UndoPoints.tileEntities(record);
         final int[] failed = {0};
         final JsonArray failedAt = new JsonArray();
-        for (int from = 0; from < total; from += batch) {
-            final int start = from;
-            final int end = Math.min(total, from + batch);
-            context.onGameThread(() -> {
-                WorldServer world = ServerWorldTools.requireWorld(dimension);
-                IBlockState[] states = UndoPoints.resolveStates(record);
+        final IBlockState[] states = context.onGameThread(() -> UndoPoints.resolveStates(record));
+        boolean restored = false;
+        try {
+            WriteSlices.run(context, dimension, total, batch, (world, start, end, clock) -> {
                 for (int i = start; i < end; i++) {
+                    if (i > start && clock.up()) {
+                        return i;
+                    }
                     BlockPos pos = new BlockPos(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
                     // Asked again here, not only in the check above (#219): the server has ticked since,
                     // and a chunk that unloaded in between would be loaded, or generated, by the read
@@ -275,10 +276,18 @@ public final class ServerUndoTools {
                         recorder.record(pos, was, world.getBlockState(pos));
                     }
                 }
-                return null;
+                return end;
+            }, null, null, null, done -> {
+                if (done < total) {
+                    context.reportProgress(done, total, "Restored " + done + " of " + total + " blocks");
+                }
             });
-            if (total > batch) {
-                context.reportProgress(end, total, "Restored " + end + " of " + total + " blocks");
+            restored = true;
+        }
+        finally {
+            // Stopped part way: what it did put back can itself be undone.
+            if (!restored) {
+                finishInterrupted(context, recorder, "server_undo", dimension, area, beforeImage);
             }
         }
 

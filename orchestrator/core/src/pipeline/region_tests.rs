@@ -37,6 +37,18 @@ struct Game {
     busy: u32,
     /// Files an export describes, by path on the "game's machine".
     exported: HashMap<String, Vec<u8>>,
+    /// A region whose exported files read back other than they were described.
+    corrupt: Option<(i64, i64)>,
+    /// A region whose export lists a file it could not describe.
+    undescribed: Option<(i64, i64)>,
+    /// A region whose export is refused.
+    refuse_export: Option<(i64, i64)>,
+    /// What a removal answers instead of removing.
+    refuse_removal: Option<Value>,
+    /// The game had an export under any prefix it is asked about.
+    taken: bool,
+    /// How long an export takes to answer.
+    export_delay_ms: u64,
     /// How long an import takes to answer, and how many have been asked for (answered or not).
     import_delay_ms: u64,
     imports_started: u32,
@@ -166,7 +178,13 @@ fn answer(game: &mut Game, name: &str, arguments: &Value) -> Value {
         }
         "server_export_regions" => {
             let (x, z) = region_of(&json!({"region": arguments["regions"][0]}));
+            if game.refuse_export == Some((x, z)) {
+                return error("The server is out of disk.", json!({}));
+            }
             let mut described = Vec::new();
+            if game.undescribed == Some((x, z)) {
+                described.push(json!({"path": "/game/exports/unread.mca"}));
+            }
             let files_here = [
                 (
                     format!("r.{x}.{z}.mca"),
@@ -187,9 +205,34 @@ fn answer(game: &mut Game, name: &str, arguments: &Value) -> Value {
                 let path = format!("/game/exports/{}/{file}", arguments["name"].as_str().unwrap());
                 described
                     .push(json!({"path": path, "bytes": bytes.len(), "sha256": files::sha256_hex(&bytes)}));
-                game.exported.insert(path, bytes);
+                let kept = if game.corrupt == Some((x, z)) {
+                    vec![b'?'; bytes.len()]
+                } else {
+                    bytes
+                };
+                game.exported.insert(path, kept);
             }
             ok(json!({"files": described, "counts": {"chunks": 1024}}))
+        }
+        "server_list_exports" => {
+            let rows = if game.taken {
+                json!([{"name": "old"}])
+            } else {
+                json!([])
+            };
+            ok(json!({"exports": rows}))
+        }
+        "server_remove_export" => {
+            if let Some(refusal) = &game.refuse_removal {
+                return refusal.clone();
+            }
+            let folder = format!("/game/exports/{}/", arguments["name"].as_str().unwrap());
+            let before = game.exported.len();
+            game.exported.retain(|path, _| !path.starts_with(&folder));
+            if game.exported.len() == before {
+                return error("You have no such export.", json!({"notFound": true}));
+            }
+            ok(json!({"removed": arguments["name"], "files": before - game.exported.len(), "bytes": 1}))
         }
         "game_fetch_file" => {
             let bytes = game.exported[arguments["path"].as_str().unwrap()].clone();
@@ -217,6 +260,11 @@ fn tool(name: &str, read_only: bool) -> Value {
 }
 
 fn bench(name: &str, game: Game) -> Bench {
+    bench_with(name, game, true)
+}
+
+/// A bench whose server can remove exports, or is of a version that cannot.
+fn bench_with(name: &str, game: Game, removes: bool) -> Bench {
     let root = std::env::temp_dir().join(format!("mcmcp-regions-game-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let maps = root.join("maps");
@@ -240,13 +288,18 @@ fn bench(name: &str, game: Game) -> Bench {
         },
         sender,
     ));
+    let mut tools = vec![
+        tool(files::PUT_TOOL, false),
+        tool(files::FETCH_TOOL, true),
+        tool(super::regions::IMPORT_TOOL, false),
+        tool(super::regions::EXPORT_TOOL, false),
+    ];
+    if removes {
+        tools.push(tool(super::regions::LIST_EXPORTS_TOOL, true));
+        tools.push(tool(super::regions::REMOVE_EXPORT_TOOL, false));
+    }
     instance.set_catalogue(Catalogue {
-        tools: vec![
-            tool(files::PUT_TOOL, false),
-            tool(files::FETCH_TOOL, true),
-            tool(super::regions::IMPORT_TOOL, false),
-            tool(super::regions::EXPORT_TOOL, false),
-        ],
+        tools,
         ..Catalogue::default()
     });
     let game = Arc::new(Mutex::new(game));
@@ -265,6 +318,12 @@ fn bench(name: &str, game: Game) -> Bench {
                         game.imports_started += 1;
                         game.import_delay_ms
                     };
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                }
+                if name == super::regions::EXPORT_TOOL {
+                    let delay = game.lock().unwrap().export_delay_ms;
                     if delay > 0 {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                     }
@@ -758,5 +817,241 @@ async fn after_a_restart_the_job_is_interrupted_and_resume_goes_on_from_the_firs
     assert_eq!(
         regions,
         vec![json!([0, 0]), json!([1, 0]), json!([1, 0]), json!([2, 0])]
+    );
+}
+
+impl Bench {
+    /// Exports two regions to `out` and waits for the job to stop.
+    async fn export_two(&self, extra: Value) -> Run {
+        let mut arguments = json!({"op": "export", "regions": [[0, 0], [1, 0]],
+                                   "saveTo": files::shown(&self.maps.join("out"))});
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        let id = self.start(arguments).await;
+        self.finished(&id).await
+    }
+
+    /// The export folders still on the server.
+    fn on_server(&self) -> usize {
+        let game = self.game.lock().unwrap();
+        let folders: std::collections::HashSet<&str> = game
+            .exported
+            .keys()
+            .filter_map(|path| path.rsplit_once('/').map(|(folder, _)| folder))
+            .collect();
+        folders.len()
+    }
+
+    fn removals(&self) -> usize {
+        self.called(super::regions::REMOVE_EXPORT_TOOL).len()
+    }
+}
+
+#[tokio::test]
+async fn an_export_deletes_the_servers_copy_once_every_file_is_here_and_verified() {
+    let bench = bench("clean", Game::default());
+    let run = bench.export_two(json!({})).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(0));
+    assert_eq!(bench.on_server(), 0);
+    assert_eq!(totals(&run)["serverCopies"], json!({"removed": 2, "left": 0}));
+    // Exactly what it exported, after the last fetch.
+    let exported: Vec<Value> = bench
+        .called("server_export_regions")
+        .iter()
+        .map(|call| call["name"].clone())
+        .collect();
+    let removed: Vec<Value> = bench
+        .called(super::regions::REMOVE_EXPORT_TOOL)
+        .iter()
+        .map(|call| call["name"].clone())
+        .collect();
+    assert_eq!(exported, removed);
+    let calls = bench.game.lock().unwrap().calls.clone();
+    let first_removal = calls
+        .iter()
+        .position(|(name, _)| name == super::regions::REMOVE_EXPORT_TOOL)
+        .unwrap();
+    assert!(
+        calls[first_removal..]
+            .iter()
+            .all(|(name, _)| name == super::regions::REMOVE_EXPORT_TOOL)
+    );
+    assert!(bench.maps.join("out").join("region").join("r.1.0.mca").is_file());
+}
+
+#[tokio::test]
+async fn keep_exported_leaves_the_servers_copy_and_asks_nothing_about_it() {
+    let bench = bench("keep", Game::default());
+    let run = bench.export_two(json!({"keepExported": true})).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(0));
+    assert_eq!(bench.on_server(), 2);
+    assert_eq!(bench.removals(), 0);
+    assert!(bench.called(super::regions::LIST_EXPORTS_TOOL).is_empty());
+}
+
+#[tokio::test]
+async fn a_file_whose_hash_does_not_match_fails_the_export_and_deletes_nothing() {
+    let game = Game {
+        corrupt: Some((1, 0)),
+        ..Game::default()
+    };
+    let bench = bench("corrupt", game);
+    let run = bench.export_two(json!({})).await;
+    assert_eq!(run.state, State::Failed);
+    assert_eq!(bench.on_server(), 2, "the region that did match is kept too");
+    assert_eq!(bench.removals(), 0);
+}
+
+#[tokio::test]
+async fn an_export_listing_a_file_without_a_hash_is_kept() {
+    let game = Game {
+        undescribed: Some((1, 0)),
+        ..Game::default()
+    };
+    let bench = bench("undescribed", game);
+    let run = bench.export_two(json!({})).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(0));
+    assert_eq!(bench.on_server(), 1);
+    let copies = &totals(&run)["serverCopies"];
+    assert_eq!(copies["left"], 1);
+    assert!(copies["why"].as_str().unwrap().contains("SHA-256"), "{copies}");
+}
+
+#[tokio::test]
+async fn a_cancelled_export_deletes_nothing() {
+    let game = Game {
+        export_delay_ms: 300,
+        ..Game::default()
+    };
+    let bench = bench("cancel-export", game);
+    let id = bench
+        .start(json!({"op": "export", "regions": [[0, 0], [1, 0], [2, 0]],
+                      "saveTo": files::shown(&bench.maps.join("out"))}))
+        .await;
+    // Cancel with one region here and the next under way.
+    for _ in 0..500 {
+        if !bench.called("server_export_regions").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    bench.call(json!({"op": "cancel", "id": id})).await;
+    let run = bench.finished(&id).await;
+    assert_eq!(run.state, State::Cancelled, "{}", run.summary(0));
+    assert!(bench.on_server() >= 1);
+    assert_eq!(bench.removals(), 0);
+}
+
+#[tokio::test]
+async fn an_older_server_that_cannot_remove_exports_still_exports_and_the_result_says_they_were_left() {
+    let bench = bench_with("older", Game::default(), false);
+    let run = bench.export_two(json!({})).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(0));
+    assert_eq!(bench.on_server(), 2);
+    let copies = &totals(&run)["serverCopies"];
+    assert_eq!(copies["left"], 2);
+    assert!(
+        copies["why"].as_str().unwrap().contains("server_remove_export"),
+        "{copies}"
+    );
+}
+
+#[tokio::test]
+async fn a_removal_the_server_refuses_is_a_note_not_a_failure() {
+    let game = Game {
+        refuse_removal: Some(
+            json!({"content": [{"type": "text", "text": "one may be in use"}], "isError": true}),
+        ),
+        ..Game::default()
+    };
+    let bench = bench("refused-removal", game);
+    let run = bench.export_two(json!({})).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(0));
+    let copies = &totals(&run)["serverCopies"];
+    assert_eq!(copies["left"], 2);
+    assert!(copies["why"].as_str().unwrap().contains("in use"), "{copies}");
+}
+
+#[tokio::test]
+async fn an_emergency_stop_during_the_clean_up_does_not_pause_a_finished_export() {
+    let game = Game {
+        refuse_removal: Some(
+            json!({"content": [{"type": "text", "text": "MCMCP is emergency-stopped"}], "isError": true,
+                   "structuredContent": {"estop": {"by": "op"}}}),
+        ),
+        ..Game::default()
+    };
+    let bench = bench("estop-removal", game);
+    let run = bench.export_two(json!({})).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(0));
+    assert_eq!(bench.removals(), 1, "the first refusal ends the clean-up");
+    assert_eq!(totals(&run)["serverCopies"]["left"], 2);
+}
+
+#[tokio::test]
+async fn an_export_that_was_there_before_the_job_is_never_deleted() {
+    let game = Game {
+        taken: true,
+        ..Game::default()
+    };
+    let bench = bench("taken", game);
+    let run = bench.export_two(json!({})).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(0));
+    assert_eq!(bench.removals(), 0);
+    assert_eq!(totals(&run)["serverCopies"]["left"], 2);
+}
+
+#[tokio::test]
+async fn a_failed_export_keeps_its_copies_and_a_resume_finishes_and_deletes_them_all() {
+    let game = Game {
+        refuse_export: Some((1, 0)),
+        ..Game::default()
+    };
+    let bench = bench("resume-export", game);
+    let run = bench.export_two(json!({})).await;
+    assert_eq!(run.state, State::Failed);
+    assert_eq!(bench.on_server(), 1);
+    assert_eq!(bench.removals(), 0);
+
+    bench.game.lock().unwrap().refuse_export = None;
+    let resumed = bench.call(json!({"op": "resume", "id": run.id})).await;
+    assert!(resumed.get("isError").is_none(), "{resumed}");
+    let run = bench.finished(&run.id).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(0));
+    assert_eq!(bench.on_server(), 0, "the region done before the stop too");
+    assert_eq!(
+        bench.called(super::regions::LIST_EXPORTS_TOOL).len(),
+        1,
+        "asked only before the job's first export"
+    );
+    let names: Vec<Value> = bench
+        .called("server_export_regions")
+        .iter()
+        .map(|call| call["name"].clone())
+        .collect();
+    assert_eq!(
+        names[1], names[2],
+        "the resumed region goes into the job's own folder"
+    );
+}
+
+#[tokio::test]
+async fn a_copy_whose_files_here_are_gone_by_the_end_is_kept() {
+    let game = Game {
+        refuse_export: Some((1, 0)),
+        ..Game::default()
+    };
+    let bench = bench("lost-here", game);
+    let run = bench.export_two(json!({})).await;
+    std::fs::remove_file(bench.maps.join("out").join("region").join("r.0.0.mca")).unwrap();
+    bench.game.lock().unwrap().refuse_export = None;
+    bench.call(json!({"op": "resume", "id": run.id})).await;
+    let run = bench.finished(&run.id).await;
+    assert_eq!(run.state, State::Done, "{}", run.summary(0));
+    assert_eq!(
+        bench.on_server(),
+        1,
+        "the server's is the only copy of region 0,0"
     );
 }

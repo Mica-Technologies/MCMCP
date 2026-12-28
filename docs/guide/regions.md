@@ -112,6 +112,15 @@ E:/maps/west-live/manifest.json      one, merged from every call's: chunk hashes
 
 That folder goes straight back into an import: `registry.json` is found one folder above `region/`.
 
+Once every file is here and matches its SHA-256, the job deletes the copies it made on the server.
+`keepExported: true` leaves them. A job that failed or was cancelled deletes nothing; resume it, and
+it deletes them when it finishes. If a copy cannot be deleted (an older MCMCP on the server, a file in
+use, an emergency stop), the export still succeeds, and `serverCopies` in its totals says how many
+were left and why.
+
+To clear exports by hand, [`server_list_exports`](../reference/tools.md#server_list_exports) names
+yours and [`server_remove_export`](../reference/tools.md#server_remove_export) deletes one.
+
 ## Watching and steering
 
 ```

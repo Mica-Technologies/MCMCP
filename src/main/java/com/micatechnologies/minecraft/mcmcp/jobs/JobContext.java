@@ -58,9 +58,18 @@ final class JobContext extends ToolContext {
                 }
                 // Before writes are refused, not only once they are (#133): a job is the work that can
                 // wait, and a server past health.holdJobsMspt has none to spare for it.
-                while (ServerLoad.holdsJobs() && !job.cancelRequested()) {
-                    job.progress(0.0D, "Waiting: the server is " + ServerLoad.describe());
+                String waitingFor;
+                long renewed = System.currentTimeMillis();
+                while ((waitingFor = waitingFor()) != null && !job.cancelRequested()) {
+                    job.progress(0.0D, "Waiting: " + waitingFor);
                     Thread.sleep(1000L);
+                    if (System.currentTimeMillis() - renewed >= RENEW_MILLIS) {
+                        renewed = System.currentTimeMillis();
+                        renewHolds();
+                    }
+                    if (!job.awaitRunnable()) {
+                        throw new JsonRpcException(JsonRpcException.REQUEST_CANCELLED, "The job was cancelled.");
+                    }
                 }
                 try {
                     return super.onGameThread(task);
@@ -82,6 +91,45 @@ final class JobContext extends ToolContext {
                 throw new JsonRpcException(JsonRpcException.REQUEST_CANCELLED, "The job's runner was stopped.");
             }
         }
+    }
+
+    /** How often a waiting job keeps the chunks its part holds: well inside the shortest lease. */
+    private static final long RENEW_MILLIS = 20_000L;
+
+    /** Why the next step must wait, or null when it may run: the server's own limits, then the job's pace. */
+    @Nullable
+    private String waitingFor() {
+        if (ServerLoad.holdsJobs()) {
+            return "the server is " + ServerLoad.describe();
+        }
+        JobPace pace = job.pace;
+        return pace != null && pace.mustWait(ServerLoad.reportedTps(),
+            com.micatechnologies.minecraft.mcmcp.game.ServerHealthNotices.onlineNames(), System.currentTimeMillis())
+            ? pace.describeWait() : null;
+    }
+
+    private void renewHolds() {
+        try {
+            super.onGameThread(() -> {
+                com.micatechnologies.minecraft.mcmcp.chunkload.ChunkLoadGovernor.renewCalls("job:" + job.id);
+                return null;
+            });
+        }
+        catch (ToolBusyException busy) {
+            // The server is too busy even for this; tried again at the next turn.
+        }
+    }
+
+    @Override
+    public int writeBatch(int most) {
+        JobPace pace = job.pace;
+        return pace == null ? most : pace.batch(most);
+    }
+
+    @Override
+    public long writeSliceNanos(long most) {
+        JobPace pace = job.pace;
+        return pace == null ? most : pace.sliceNanos(most);
     }
 
     /** A job part waits for the writes-per-minute budget rather than failing the job on it (#131). */

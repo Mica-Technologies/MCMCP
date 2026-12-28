@@ -44,6 +44,9 @@ final class CompanionPeer {
     /** Probes running now ({@code CompanionPolicy.isProbeCall}), against the same number. */
     final AtomicInteger runningProbeCalls = new AtomicInteger();
 
+    /** Calls that only wait, running now ({@code CompanionPolicy.isIdleCall}), against the same number. */
+    final AtomicInteger runningIdleCalls = new AtomicInteger();
+
     /** Event waits open now ({@code CompanionPolicy.isWaitCall}), against {@code MAX_WAITS_PER_PLAYER}. */
     final AtomicInteger runningWaits = new AtomicInteger();
 

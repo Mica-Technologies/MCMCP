@@ -63,6 +63,15 @@ public final class OutputFiles {
         return requester == null || requester.equals(owner);
     }
 
+    /**
+     * Forgets every file under a folder that was deleted, so a later file of the same name, perhaps
+     * another player's, cannot be read by whoever was handed the old one (#264).
+     */
+    public static synchronized void forgetUnder(String canonicalFolder) {
+        String inside = canonicalFolder + java.io.File.separator;
+        ISSUED.keySet().removeIf(path -> path.startsWith(inside));
+    }
+
     /** Forgets everything; for tests. */
     static synchronized void clear() {
         ISSUED.clear();

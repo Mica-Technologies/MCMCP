@@ -119,7 +119,7 @@ public final class ServerBulkTools {
     }
 
     @SuppressWarnings("deprecation")
-    private static Entry parseEntry(JsonElement element) {
+    static Entry parseEntry(JsonElement element) {
         String text;
         Integer meta = null;
         NBTTagCompound nbt = null;
@@ -452,15 +452,12 @@ public final class ServerBulkTools {
             boolean undoSaved = false;
             try {
             try {
-            for (int from = 0; from < count; from += batch) {
-                final int start = from;
-                final int end = Math.min(count, from + batch);
-                context.onGameThread(() -> {
-                    WorldServer world = ServerWorldTools.requireWorld(dimension);
+            WriteSlices.run(context, dimension, count, batch, (world, start, end, clock) -> {
                     TwoPartBlocks.Recorder undo = TwoPartBlocks.undo(world, recorder);
-                    WriteDrops.Tally previousDrops = WriteDrops.count(drops);
-                    try {
                     for (int i = start; i < end; i++) {
+                        if (i > start && clock.up()) {
+                            return i;
+                        }
                         BlockPos at = new BlockPos(xs[i], ys[i], zs[i]);
                         try {
                             Entry entry = palette.get(values[i]);
@@ -546,28 +543,13 @@ public final class ServerBulkTools {
                             tally.failed(at, failed.id, BlockWriteFaults.reason(e, at, failed.id));
                         }
                     }
+                    return end;
+                }, deferred, drops, hold == null ? null : hold::capture, done -> {
+                    context.noteWriteProgress(done, count);
+                    if (done < count) {
+                        context.reportProgress(done, count, "Wrote " + done + " of " + count + " cells");
                     }
-                    finally {
-                        try {
-                            if (deferred != null) {
-                                deferred.flush(world);
-                            }
-                        }
-                        finally {
-                            WriteDrops.count(previousDrops);
-                            // Before the world ticks again: the ticks this batch scheduled are where sand falls.
-                            if (hold != null) {
-                                hold.capture(world);
-                            }
-                        }
-                    }
-                    return null;
                 });
-                context.noteWriteProgress(end, count);
-                if (count > batch) {
-                    context.reportProgress(end, count, "Wrote " + end + " of " + count + " cells");
-                }
-            }
             }
             finally {
                 if (hold != null) {

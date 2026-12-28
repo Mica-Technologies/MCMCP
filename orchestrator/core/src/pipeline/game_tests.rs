@@ -266,7 +266,8 @@ async fn a_job_step_sends_its_ops_file_and_reports_the_jobs_totals() {
     .unwrap();
     let run = bench
         .run(json!({"instance": "srv", "steps": [
-            {"id": "write", "job": "apply_ops", "opsFile": "B.ops.txt", "expect": {"totals.failed": 0}},
+            {"id": "write", "job": "apply_ops", "opsFile": "B.ops.txt", "expect": {"totals.failed": 0},
+             "pace": {"minTps": 19, "ignorePlayers": ["Builder"], "aloneMinTps": 15}},
         ]}))
         .await;
     assert_eq!(run.state, State::Done, "{}", run.summary(now_millis()));
@@ -276,6 +277,8 @@ async fn a_job_step_sends_its_ops_file_and_reports_the_jobs_totals() {
         submitted[0]["args"]["ops"],
         json!(["setblock 1 2 3 stone", "setblock 1 3 3 stone"])
     );
+    assert_eq!(submitted[0]["pace"]["minTps"], 19);
+    assert_eq!(submitted[0]["pace"]["ignorePlayers"], json!(["Builder"]));
     let record = run.items[0].step("write").unwrap();
     assert_eq!(record.result["totals"]["placed"], 2);
     assert_eq!(record.result["jobs"][0]["id"], "j1");

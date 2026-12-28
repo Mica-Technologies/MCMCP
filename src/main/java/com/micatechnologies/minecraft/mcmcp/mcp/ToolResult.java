@@ -120,6 +120,26 @@ public final class ToolResult {
         return this;
     }
 
+    /**
+     * Adds one field to the structured answer, and to the text when that is the same answer written out,
+     * so the two go on agreeing. A result with no structured answer gets it as a line of text.
+     */
+    public ToolResult withField(String key, com.google.gson.JsonElement value) {
+        if (structuredContent == null) {
+            return withText(Json.write(Json.obj(key, value)));
+        }
+        structuredContent.add(key, value);
+        if (structuredInText) {
+            for (JsonObject block : content) {
+                if ("text".equals(Json.getString(block, "type"))) {
+                    block.addProperty("text", Json.write(structuredContent));
+                    break;
+                }
+            }
+        }
+        return this;
+    }
+
     public boolean isError() {
         return isError;
     }

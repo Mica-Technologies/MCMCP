@@ -34,6 +34,16 @@ class OutputFilesTest {
     }
 
     @Test
+    void a_deleted_folders_files_are_forgotten_and_its_neighbours_are_not() {
+        String sep = java.io.File.separator;
+        OutputFiles.issue("/export/a" + sep + "manifest.json", "player:aaa");
+        OutputFiles.issue("/export/ab" + sep + "manifest.json", "player:aaa");
+        OutputFiles.forgetUnder("/export/a");
+        assertFalse(OutputFiles.mayRead("/export/a" + sep + "manifest.json", "player:aaa"));
+        assertTrue(OutputFiles.mayRead("/export/ab" + sep + "manifest.json", "player:aaa"));
+    }
+
+    @Test
     void the_oldest_files_are_forgotten_past_the_limit() {
         for (int i = 0; i <= OutputFiles.MAX_FILES; i++) {
             OutputFiles.issue("/f/" + i, null);

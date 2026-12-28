@@ -96,9 +96,10 @@ Each step does exactly one of these things:
     [files a tool writes](../reference/tools.md#files-a-tool-writes).
 
 `job`
-:   A [server job](jobs.md), submitted and waited for: `{job: "apply_ops", args?, opsFile?}`. An ops file
+:   A [server job](jobs.md), submitted and waited for: `{job: "apply_ops", args?, opsFile?, pace?}`. An ops file
     is split into pieces under the link's frame and `apply_ops`' own 50,000-op cap. Job ids are
-    recorded at once, so a retry or a resume picks up the same job and never writes twice.
+    recorded at once, so a retry or a resume picks up the same job and never writes twice. `pace` is
+    [how gently to run it](jobs.md#pace-per-job).
 
 `run`
 :   A local program, with no shell: `{run: ["py", "crun.py", "${pid}"], cwd?, env?}`. Its output goes to a

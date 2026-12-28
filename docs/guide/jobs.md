@@ -61,6 +61,30 @@ tried again, since nothing of it ran. A part over the writes-per-minute budget
 size runs at the budget's rate, a minute's worth at a time. A part refused as busy for anything else
 (chunk loads) is retried after the wait it asks for, up to eight times.
 
+### Pace, per job { #pace-per-job }
+
+A job can ask to be gentler than the server's own limits:
+
+```json
+server_job_submit {"kind": "set_blocks", "args": {...},
+                   "pace": {"minTps": 19, "aloneMinTps": 15, "ignorePlayers": ["Builder"]}}
+```
+
+- `minTps` (1 to 19.5) is the TPS below which the job waits. Its writes start at 512 cells a step, grow
+  by a quarter a second while the TPS holds, and are halved each time it drops under the floor.
+- `aloneMinTps` is a looser floor for while nobody else is online. The agent building is usually a
+  player on the server itself, so name it in `ignorePlayers`: those players do not count as online.
+  The moment anyone else joins, `minTps` applies again.
+- The status's `pace` says the floor in force, whether it counts as alone, whether it is waiting, the
+  cells per step and how long it has waited in all (`waitedMs`).
+
+The server's health limits apply on top. A floor below `health.holdJobsBelowTps` has no effect, and the
+submission says so. A job waiting part way keeps the chunks that part holds.
+
+**Two-part blocks are never cut.** Where a list is split into parts, a door, bed or tall plant given
+as two cells goes into one part whole, wherever its halves are in the list. Ops keep their order, so
+there it holds for halves on neighbouring lines.
+
 **Control.** [`server_job_pause`, `server_job_resume` and `server_job_cancel`](../reference/tools.md#server_job_cancel-server_job_pause-server_job_resume)
 act on the next step. Cancelling keeps what was already written, with its undo points. `server_job_list` also lists the
 tool calls you have running (`calls`, ids like `call-12`), and `server_job_cancel` stops one of them

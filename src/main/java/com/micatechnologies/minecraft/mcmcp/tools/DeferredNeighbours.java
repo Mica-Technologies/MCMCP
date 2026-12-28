@@ -25,7 +25,7 @@ import net.minecraft.world.chunk.Chunk;
  * lone half. A bulk write sets one cell at a time, and with neighbour updates each one tells the cells
  * next to it straight away, so a cell written before the rest of its block hears of a neighbour,
  * finds the block incomplete and goes. All 108 king beds of one casino build lost their heads that
- * way, and 60 of 62 cabinets vanished, each reported as written. Held back to the end of the slice,
+ * way, and 60 of 62 cabinets vanished, each reported as written. Held back until the batch is in,
  * the updates arrive once every cell of the block is in.
  *
  * <p>The notification is what a write with neighbour updates would have sent: the block that was
@@ -38,6 +38,11 @@ final class DeferredNeighbours {
     /** Cells listed in a result. */
     private static final int MAX_LISTED = 20;
 
+    /** Read by the tool's thread through {@link #isEmpty}, changed by the game thread. */
+    private volatile boolean empty = true;
+    /** How far {@link #flush} has got: cells whose neighbours were told, then cells read back. */
+    private int told;
+    private int checked;
     private final List<BlockPos> positions = new ArrayList<>();
     private final List<Block> before = new ArrayList<>();
     private final List<IBlockState> written = new ArrayList<>();
@@ -48,15 +53,41 @@ final class DeferredNeighbours {
 
     /** A cell changed from {@code was} to {@code now}, whose neighbours are still to be told. */
     void add(BlockPos pos, Block was, IBlockState now) {
+        empty = false;
         positions.add(pos.toImmutable());
         before.add(was);
         written.add(now);
     }
 
-    /** Tells every changed cell's neighbours, then checks each still holds what was written. */
+    /** Any thread: whether every cell's neighbours have been told. */
+    boolean isEmpty() {
+        return empty;
+    }
+
+    /** As {@link #flush(World, WriteSlices.Clock)}, all in one go: for a write of a few cells. */
     void flush(World world) {
-        for (int i = 0; i < positions.size(); i++) {
+        flush(world, null);
+    }
+
+    /**
+     * Tells every changed cell's neighbours, then checks each still holds what was written. Does at least
+     * one cell, and stops when the time is up.
+     *
+     * @param clock the time it has, or null for no limit
+     * @return true when it is done, false to be called again
+     */
+    boolean flush(World world, @javax.annotation.Nullable WriteSlices.Clock clock) {
+        int first = told + checked;
+        while (told < positions.size()) {
+            if (told + checked > first && clock != null && clock.up()) {
+                return false;
+            }
+            int i = told++;
             BlockPos pos = positions.get(i);
+            if (!world.isBlockLoaded(pos)) {
+                // The world has ticked since the write, and a read would load the chunk again.
+                continue;
+            }
             IBlockState now = world.getBlockState(pos);
             // A door's other half that removes itself on hearing of this one drops here (#184).
             WriteDrops.begin(world, pos);
@@ -78,8 +109,15 @@ final class DeferredNeighbours {
                 WriteDrops.end();
             }
         }
-        for (int i = 0; i < positions.size(); i++) {
+        while (checked < positions.size()) {
+            if (told + checked > first && clock != null && clock.up()) {
+                return false;
+            }
+            int i = checked++;
             BlockPos pos = positions.get(i);
+            if (!world.isBlockLoaded(pos)) {
+                continue;
+            }
             IBlockState now = world.getBlockState(pos);
             // The block, not the state: a block may set its own facing or connections once placed.
             if (now.getBlock() != written.get(i).getBlock()) {
@@ -97,6 +135,10 @@ final class DeferredNeighbours {
         positions.clear();
         before.clear();
         written.clear();
+        told = 0;
+        checked = 0;
+        empty = true;
+        return true;
     }
 
     /** Adds what was not kept, when anything was not, to a write's result. */

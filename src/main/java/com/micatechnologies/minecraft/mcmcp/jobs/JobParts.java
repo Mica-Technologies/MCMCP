@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import com.micatechnologies.minecraft.mcmcp.json.Json;
+import com.micatechnologies.minecraft.mcmcp.regions.CellKey;
 import com.micatechnologies.minecraft.mcmcp.regions.CommandOps;
 import com.micatechnologies.minecraft.mcmcp.regions.YRange;
 import java.util.ArrayList;
@@ -126,11 +127,34 @@ public final class JobParts {
      * @throws IllegalArgumentException with a message for the caller when the arguments cannot be split
      */
     public static List<Part> split(String kind, JsonObject args, Limits limits) {
+        return split(kind, args, limits, null);
+    }
+
+    /**
+     * Where a block's other half is, for the blocks that are two cells: so that no part of a write ends
+     * between the two (#271). {dx, dy, dz}, or null for a block of one cell, or one not known.
+     */
+    public interface Halves {
+
+        /** @param block a palette entry, or an item of {@code blocks} */
+        @Nullable
+        int[] ofBlock(JsonElement block);
+
+        @Nullable
+        int[] ofOp(CommandOps.Op op);
+    }
+
+    /** As above; {@code halves} keeps two-part blocks whole, and null cuts anywhere. */
+    public static List<Part> split(String kind, JsonObject args, Limits limits, @Nullable Halves halves) {
+        if (halves != null && !Json.getBoolean(args, "pairTwoPart", true)) {
+            // Every cell is written as given, so there is no pair to part.
+            halves = null;
+        }
         switch (kind) {
             case "apply_ops":
-                return splitOps(args, limits.replayCells);
+                return splitOps(args, limits.replayCells, halves);
             case "set_blocks":
-                return splitWrite(args, limits);
+                return splitWrite(args, limits, halves);
             case "get_blocks":
                 return splitBox(args, limits.readCells, limits.height);
             case "relight":
@@ -394,7 +418,29 @@ public final class JobParts {
         return parts;
     }
 
-    private static List<Part> splitOps(JsonObject args, long cap) {
+    /** Whether two ops each set one half of the same two-part block. */
+    private static boolean areHalves(String one, String two, Halves halves) {
+        try {
+            CommandOps.Op a = CommandOps.parse(one);
+            CommandOps.Op b = CommandOps.parse(two);
+            if (a.cells() != 1L || b.cells() != 1L || a.block == null || b.block == null) {
+                return false;
+            }
+            CellKey atA = CellKey.of(a.x1, a.y1, a.z1);
+            CellKey atB = CellKey.of(b.x1, b.y1, b.z1);
+            return PairOrder.areHalves(atA, offset(atA, halves.ofOp(a)), atB, offset(atB, halves.ofOp(b)));
+        }
+        catch (CommandOps.ParseException e) {
+            return false;
+        }
+    }
+
+    @Nullable
+    private static CellKey offset(CellKey at, @Nullable int[] by) {
+        return by == null ? null : CellKey.of(at.x + by[0], at.y + by[1], at.z + by[2]);
+    }
+
+    private static List<Part> splitOps(JsonObject args, long cap, @Nullable Halves halves) {
         List<String> ops = Json.getStringList(args, "ops");
         if (ops.isEmpty()) {
             throw new IllegalArgumentException("An apply_ops job needs 'ops'.");
@@ -412,9 +458,13 @@ public final class JobParts {
             }
             boolean full = i > start && (reach + cells > cap || i - start >= 50_000);
             if (full) {
-                parts.add(opsPart(parts.size(), args, ops, start, i));
-                start = i;
-                reach = 0L;
+                // Ops keep their order, so only halves next to each other can be kept together: the cut goes
+                // before the first of them. Apart, the write's own look at the standing half has to do.
+                boolean between = halves != null && i - 1 > start && areHalves(ops.get(i - 1), ops.get(i), halves);
+                int cut = between ? i - 1 : i;
+                parts.add(opsPart(parts.size(), args, ops, start, cut));
+                start = cut;
+                reach = between ? 1L : 0L;
             }
             reach += cells;
         }
@@ -428,13 +478,90 @@ public final class JobParts {
         return new Part(index, part, from, to - 1, null);
     }
 
-    private static List<Part> splitWrite(JsonObject args, Limits limits) {
+    /** The cells of a palette write or a placement list in pieces that part no two halves; null when none could be. */
+    @Nullable
+    private static List<int[]> wholePairs(JsonObject args, @Nullable Halves halves, int most) {
+        if (halves == null) {
+            return null;
+        }
+        CellKey[] at;
+        CellKey[] partner;
+        boolean any = false;
+        try {
+            if (args.has("cells")) {
+                JsonArray palette = Json.getArray(args, "palette");
+                JsonArray cells = args.getAsJsonArray("cells");
+                int stride = args.has("expectPalette") ? 5 : 4;
+                if (palette == null || cells.size() % stride != 0) {
+                    return null;
+                }
+                int[][] offsets = new int[palette.size()][];
+                for (int i = 0; i < offsets.length; i++) {
+                    offsets[i] = halves.ofBlock(palette.get(i));
+                    any |= offsets[i] != null;
+                }
+                if (!any) {
+                    return null;
+                }
+                at = new CellKey[cells.size() / stride];
+                partner = new CellKey[at.length];
+                for (int i = 0; i < at.length; i++) {
+                    at[i] = CellKey.of(cells.get(i * stride).getAsInt(), cells.get(i * stride + 1).getAsInt(),
+                        cells.get(i * stride + 2).getAsInt());
+                    int index = cells.get(i * stride + 3).getAsInt();
+                    partner[i] = index < 0 || index >= offsets.length ? null : offset(at[i], offsets[index]);
+                }
+            }
+            else {
+                JsonArray blocks = args.getAsJsonArray("blocks");
+                at = new CellKey[blocks.size()];
+                partner = new CellKey[at.length];
+                for (int i = 0; i < at.length; i++) {
+                    JsonObject item = blocks.get(i).getAsJsonObject();
+                    at[i] = CellKey.of(Json.getInt(item, "x", 0), Json.getInt(item, "y", 0), Json.getInt(item, "z", 0));
+                    partner[i] = offset(at[i], halves.ofBlock(item));
+                    any |= partner[i] != null;
+                }
+                if (!any) {
+                    return null;
+                }
+            }
+        }
+        catch (RuntimeException e) {
+            // Something in it is not what it should be: its part says what, when it runs.
+            return null;
+        }
+        return PairOrder.pieces(at, partner, most);
+    }
+
+    private static List<Part> piecesOf(JsonObject args, String field, int stride, List<int[]> pieces) {
+        JsonArray all = args.getAsJsonArray(field);
+        List<Part> parts = new ArrayList<>(pieces.size());
+        for (int[] piece : pieces) {
+            JsonArray slice = new JsonArray();
+            for (int cell : piece) {
+                for (int i = 0; i < stride; i++) {
+                    slice.add(all.get(cell * stride + i));
+                }
+            }
+            JsonObject part = copy(args);
+            part.add(field, slice);
+            parts.add(new Part(parts.size(), part, 0, -1, null));
+        }
+        return parts;
+    }
+
+    private static List<Part> splitWrite(JsonObject args, Limits limits, @Nullable Halves halves) {
         if (args.has("cells")) {
             JsonArray cells = args.getAsJsonArray("cells");
             int stride = args.has("expectPalette") ? 5 : 4;
             long perPart = Math.max(1L, limits.writeCells) * stride;
             if (cells.size() <= perPart) {
                 return Collections.singletonList(new Part(0, args, 0, -1, null));
+            }
+            List<int[]> whole = wholePairs(args, halves, (int) Math.min(Integer.MAX_VALUE, perPart / stride));
+            if (whole != null) {
+                return piecesOf(args, "cells", stride, whole);
             }
             List<Part> parts = new ArrayList<>();
             for (int from = 0; from < cells.size(); from += perPart) {
@@ -450,6 +577,11 @@ public final class JobParts {
         }
         if (args.has("blocks")) {
             JsonArray blocks = args.getAsJsonArray("blocks");
+            List<int[]> whole = blocks.size() <= limits.listPlacements ? null
+                : wholePairs(args, halves, (int) Math.min(Integer.MAX_VALUE, limits.listPlacements));
+            if (whole != null) {
+                return piecesOf(args, "blocks", 1, whole);
+            }
             List<Part> parts = new ArrayList<>();
             for (int from = 0; from < Math.max(1, blocks.size()); from += limits.listPlacements) {
                 JsonObject part = copy(args);
@@ -637,6 +769,36 @@ public final class JobParts {
         }
     }
 
+    /** Adds a part's {@code light} block: its counts summed, the first few chunks whose light was cut kept. */
+    private static void foldLight(JsonObject totals, @Nullable JsonObject light) {
+        if (light == null) {
+            return;
+        }
+        JsonObject all = Json.getObject(totals, "light");
+        if (all == null) {
+            all = new JsonObject();
+            totals.add("light", all);
+        }
+        for (String name : new String[] {"settled", "cutAtUnloaded"}) {
+            if (light.has(name)) {
+                all.addProperty(name, Json.getLong(all, name, 0L) + Json.getLong(light, name, 0L));
+            }
+        }
+        JsonArray chunks = Json.getArray(light, "chunks");
+        if (chunks != null) {
+            JsonArray listed = Json.getArray(all, "chunks");
+            if (listed == null) {
+                listed = new JsonArray();
+                all.add("chunks", listed);
+            }
+            for (JsonElement chunk : chunks) {
+                if (listed.size() < 20 && !listed.contains(chunk)) {
+                    listed.add(chunk);
+                }
+            }
+        }
+    }
+
     /** List fields of a part's result worth keeping across parts, at most this many items in all. */
     private static final String[] LISTS = {"refusedOps", "refusedAt", "conflictAt", "conflictList", "failedList"};
     private static final int MAX_LISTED = 100;
@@ -655,6 +817,7 @@ public final class JobParts {
             double sum = (before == null ? 0.0D : before.getAsDouble()) + value.getAsDouble();
             totals.add(entry.getKey(), sum == Math.rint(sum) ? new JsonPrimitive((long) sum) : new JsonPrimitive(sum));
         }
+        foldLight(totals, Json.getObject(result, "light"));
         for (String name : LISTS) {
             JsonElement list = result.get(name);
             if (list == null || !list.isJsonArray()) {

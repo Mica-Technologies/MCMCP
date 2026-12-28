@@ -64,6 +64,9 @@ public final class Job {
      * saved; a job read back after a restart is settled, so it holds no slot.
      */
     String agentKey;
+    /** How gently it asked to run (#270), or null for as fast as the server's own limits let it. */
+    @Nullable
+    volatile JobPace pace;
 
     private State state = State.QUEUED;
     private final java.util.EnumSet<Hold> holds = java.util.EnumSet.noneOf(Hold.class);
@@ -420,6 +423,9 @@ public final class Job {
         if (budgetWaitMillis > 0L) {
             json.addProperty("budgetWaitMs", budgetWaitMillis);
         }
+        if (pace != null && !state.settled()) {
+            json.add("pace", pace.toJson(now));
+        }
         if (!pages.isEmpty()) {
             json.addProperty("pages", pages.size());
         }
@@ -436,6 +442,7 @@ public final class Job {
     synchronized JsonObject toSaved() {
         JsonObject json = toJson(false);
         json.remove("percent");
+        json.remove("pace");
         json.remove("etaMs");
         json.remove("pages");
         json.remove("pagesDropped");

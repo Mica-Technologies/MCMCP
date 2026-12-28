@@ -995,6 +995,16 @@ public final class ServerTestTools {
             }
 
             @Override
+            public int writeBatch(int most) {
+                return whole.writeBatch(most);
+            }
+
+            @Override
+            public long writeSliceNanos(long most) {
+                return whole.writeSliceNanos(most);
+            }
+
+            @Override
             public void reportProgress(double progress, double total, @Nullable String message) {
                 // The script reports its own progress, one step at a time.
             }

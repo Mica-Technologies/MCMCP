@@ -121,11 +121,20 @@ def main():
         game = companion["game"]
         client = game + ".client"
 
-        tools = [tool["name"] for tool in orch.rpc("tools/list")["result"]["tools"]]
+        # The instance is announced a moment before its catalogue is merged in; a client is told by
+        # notifications/tools/list_changed.
+        started = time.time()
+        while True:
+            tools = [tool["name"] for tool in orch.rpc("tools/list")["result"]["tools"]]
+            if "server_get_blocks" in tools or time.time() - started > 10:
+                break
+            time.sleep(0.2)
+        print("     the server's tools were listed after %.1f s" % (time.time() - started))
         for absent in ("server_stop", "server_save_world", "server_broadcast"):
             check(absent + " is never offered through the companion", absent not in tools)
         for present in ("server_get_blocks", "server_set_blocks", "server_run_commands", "server_keep_loaded",
-                        "server_changes_since", "server_get_tile_entities", "server_use_item_on_block"):
+                        "server_changes_since", "server_get_tile_entities", "server_use_item_on_block",
+                        "server_find_dark"):
             check(present + " is offered", present in tools)
 
         info, _, _ = orch.call("mcmcp_endpoint_info", {"instance": client})
@@ -167,6 +176,10 @@ def main():
             orch.call("server_release_loaded", {"instance": server, "id": hold["id"]})
             listed, _, _ = orch.call("server_keep_loaded", {"instance": server, "op": "list"})
             check("released: the caller holds nothing", all(h.get("id") != hold["id"] for h in listed.get("holds", [])), listed)
+
+        # A call that only waits takes no slot from the ones that work (#272), and is served.
+        waited, text, error = orch.call("server_wait_tick", {"instance": server, "modulo": 20})
+        check("a waiting call is served through the companion", not error and "tick" in waited, text)
 
         listed = orch.rpc("tools/list")["result"]["tools"]
         size = len(json.dumps({"tools": listed}, separators=(",", ":")))

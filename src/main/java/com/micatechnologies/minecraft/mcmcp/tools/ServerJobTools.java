@@ -10,6 +10,7 @@ import com.micatechnologies.minecraft.mcmcp.game.Estop;
 import com.micatechnologies.minecraft.mcmcp.game.McmcpSide;
 import com.micatechnologies.minecraft.mcmcp.jobs.Job;
 import com.micatechnologies.minecraft.mcmcp.jobs.JobManager;
+import com.micatechnologies.minecraft.mcmcp.jobs.JobPace;
 import com.micatechnologies.minecraft.mcmcp.jobs.JobParts;
 import com.micatechnologies.minecraft.mcmcp.json.ArgumentNames;
 import com.micatechnologies.minecraft.mcmcp.json.Json;
@@ -68,6 +69,16 @@ public final class ServerJobTools {
                 .string("label", "A name to know it by in lists and the orchestrator.")
                 .integer("waitForSlot", "Seconds to wait for a free job slot (4 per agent, 8 per player, 16 per "
                     + "server) instead of being refused. Default 0.", 0, MAX_WAIT_SECONDS)
+                .property("pace", JsonSchema.object()
+                    .number("minTps", "The job waits while the server's TPS is below this.", 1.0D, JobPace.MAX_FLOOR)
+                    .number("aloneMinTps", "A lower floor for while nobody is online but ignorePlayers.", 1.0D,
+                        JobPace.MAX_FLOOR)
+                    .stringArray("ignorePlayers", "Players who do not count as online for aloneMinTps, such as the "
+                        + "one you drive.")
+                    .required("minTps")
+                    .describe("Run gently: writes start small, grow while the TPS holds and halve when it drops. "
+                        + "Status shows the floor in force and what it waits for. Health limits still apply on top.")
+                    .build())
                 .required("kind", "args")
                 .build())
             .serverOnly()
@@ -157,6 +168,32 @@ public final class ServerJobTools {
             .build());
     }
 
+    /** Which blocks are two cells, for the cutting of a write into parts. */
+    private static final JobParts.Halves HALVES = new JobParts.Halves() {
+        @Override
+        public int[] ofBlock(com.google.gson.JsonElement block) {
+            try {
+                return TwoPartBlocks.otherHalf(ServerBulkTools.parseEntry(block).state);
+            }
+            catch (RuntimeException e) {
+                // Refused with its reason when its part runs.
+                return null;
+            }
+        }
+
+        @Override
+        public int[] ofOp(com.micatechnologies.minecraft.mcmcp.regions.CommandOps.Op op) {
+            try {
+                net.minecraft.block.Block block = BlockIds.resolve(op.block);
+                return block == null ? null : TwoPartBlocks.otherHalf(op.data == null ? block.getDefaultState()
+                    : net.minecraft.command.CommandBase.convertArgToBlockState(block, op.data));
+            }
+            catch (Exception e) {
+                return null;
+            }
+        }
+    };
+
     private static ToolResult submit(ToolContext context) {
         if (Estop.active()) {
             return ToolResult.error(Estop.refusal()).withStructured(Estop.marker());
@@ -241,6 +278,16 @@ public final class ServerJobTools {
                 args.addProperty("backupId", RegionFiles.newBackupId());
             }
         }
+        final JobPace pace;
+        try {
+            if (context.has("pace") && Json.getObject(context.getArguments(), "pace") == null) {
+                return ToolResult.error("'pace' is an object: {minTps, aloneMinTps, ignorePlayers}.");
+            }
+            pace = JobPace.parse(Json.getObject(context.getArguments(), "pace"));
+        }
+        catch (IllegalArgumentException e) {
+            return ToolResult.error(e.getMessage() + " Nothing was submitted.");
+        }
         int maxWrite = McmcpConfig.getMaxWriteCells();
         int volume = McmcpConfig.getMaxBlockVolume();
         // Write parts no bigger than the writes-per-minute budget, so a job paces to it a part at a
@@ -255,7 +302,8 @@ public final class ServerJobTools {
             try {
                 job = JobManager.submit(kind, tool, args, context.getString("label", null),
                     principal.isCompanion() ? principal.getPlayerName() : "endpoint",
-                    ChunkLoadGovernor.callerOf(principal), context.callerKey(), context.getSession(), limits);
+                    ChunkLoadGovernor.callerOf(principal), context.callerKey(), context.getSession(), limits,
+                    HALVES, pace);
                 break;
             }
             catch (JobManager.SlotsFull full) {
@@ -280,7 +328,10 @@ public final class ServerJobTools {
             }
         }
         JsonObject json = job.toJson(false);
-        json.addProperty("note", "Poll server_job_status with this id.");
+        int serverFloor = McmcpConfig.getHealthHoldJobsBelowTps();
+        json.addProperty("note", "Poll server_job_status with this id."
+            + (pace != null && pace.lowestFloor() < serverFloor ? " This server holds every job below " + serverFloor
+                + " TPS (health.holdJobsBelowTps), so a lower floor has no effect." : ""));
         return ToolResult.structured(json);
     }
 

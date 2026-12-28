@@ -36,7 +36,7 @@ import net.minecraft.world.chunk.storage.RegionFile;
  * <ul>
  *   <li>{@code <game>/mcmcp/inbox/<owner>/<group>/}: files put with {@code game_put_file};</li>
  *   <li>{@code <game>/mcmcp/export/<name>/}: an export's region files, {@code registry.json} and
- *       {@code manifest.json};</li>
+ *       {@code manifest.json}, and whose it is ({@link RegionExports});</li>
  *   <li>{@code <world>/mcmcp-undo-regions/<id>/}: an import's backup, the same three, never deleted
  *       on its own (game_storage expires them by age when a person says so).</li>
  * </ul>

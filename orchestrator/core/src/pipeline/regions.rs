@@ -20,6 +20,13 @@
 //! there, one region file a call. An export goes the other way: `server_export_regions` writes files
 //! on the game's machine and describes them, and the existing fetch path copies each one here.
 //!
+//! # The copies an export leaves on the server
+//!
+//! They are the job's to delete once everything is here (#264), and only then: each file's hash
+//! matched, the job's own checks passed, and the copy is one this job made. The last is known from
+//! the folders' names, which start with a prefix of this job's own that the server had nothing under
+//! when the job began. Failing to delete is said in the result and fails nothing.
+//!
 //! # Chunks a player is standing in
 //!
 //! The game leaves those `pending` rather than pulling a chunk out from under a player. That is not
@@ -40,7 +47,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::record::{self, State};
@@ -58,6 +65,10 @@ pub const TOOL: &str = "mcmcp_regions";
 pub const IMPORT_TOOL: &str = "server_import_regions";
 /// The game tool that writes chunks out as region files on the game's machine.
 pub const EXPORT_TOOL: &str = "server_export_regions";
+/// The game tool that names the caller's exports still on the game's machine (#264).
+pub const LIST_EXPORTS_TOOL: &str = "server_list_exports";
+/// The game tool that deletes one of the caller's exports there.
+pub const REMOVE_EXPORT_TOOL: &str = "server_remove_export";
 /// What `dir` is searched for when no `glob` is given.
 pub const DEFAULT_GLOB: &str = "r.*.mca";
 /// The most region files (or export regions) in one job. A 112-region job is a large one.
@@ -75,6 +86,10 @@ const PENDING_KEPT: usize = 20;
 const MODS_SHOWN: usize = 8;
 /// How long a game that says it is busy is waited out, per call.
 const BUSY_PATIENCE: Duration = Duration::from_secs(30 * 60);
+/// How long a busy game is waited out for a removal, which only tidies up: the export is already here.
+const REMOVE_PATIENCE: Duration = Duration::from_secs(2 * 60);
+/// Tells apart the prefixes of two exports begun in one millisecond.
+static NEXT_PREFIX: AtomicU64 = AtomicU64::new(1);
 /// The furthest chunk from 0 a world has: 30,000,000 blocks.
 const MAX_CHUNK: i64 = 1_875_000;
 
@@ -106,7 +121,15 @@ const IMPORT_OWN: &[&str] = &[
     "retrySeconds",
     "keepUploaded",
 ];
-const EXPORT_FIELDS: &[&str] = &["op", "dimension", "chunks", "regions", "saveTo", "load"];
+const EXPORT_FIELDS: &[&str] = &[
+    "op",
+    "dimension",
+    "chunks",
+    "regions",
+    "saveTo",
+    "load",
+    "keepExported",
+];
 
 // ----------------------------------------------------------------------
 // Choosing the files
@@ -552,6 +575,8 @@ pub struct ExportUnit {
 pub struct ExportPlan {
     pub units: Vec<ExportUnit>,
     pub save_to: PathBuf,
+    /// Leave the exports on the game's machine once they are here.
+    pub keep_exported: bool,
     /// `dimension`, `load`: handed to `server_export_regions` as they are.
     pub game: Map<String, Value>,
 }
@@ -660,13 +685,26 @@ impl ExportPlan {
             .filter(|(key, _)| matches!(key.as_str(), "dimension" | "load"))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        Ok(Self { units, save_to, game })
+        let keep_exported = match args.get("keepExported") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(keep)) => *keep,
+            Some(_) => return Err("'keepExported' is true or false.".into()),
+        };
+        Ok(Self {
+            units,
+            save_to,
+            keep_exported,
+            game,
+        })
     }
 
     pub fn to_args(&self) -> Value {
         let mut args = self.game.clone();
         args.insert("op".into(), json!("export"));
         args.insert("saveTo".into(), json!(files::shown(&self.save_to)));
+        if self.keep_exported {
+            args.insert("keepExported".into(), json!(true));
+        }
         // Each region as its own unit, so a resume finds them by region.
         if self.units.iter().all(|unit| unit.chunks.is_none()) {
             args.insert(
@@ -1094,6 +1132,12 @@ pub fn merge_json(into: &mut Value, from: &Value, conflicts: &mut usize) {
 pub struct ExportCursor {
     #[serde(default)]
     pub units: Vec<ExportState>,
+    /// What this job's export folders are named from. None in a job begun before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// The game had no export under the prefix before the job's first: what is there is the job's.
+    #[serde(default)]
+    pub ours: bool,
     #[serde(default)]
     pub line: String,
 }
@@ -1104,6 +1148,15 @@ pub struct ExportState {
     #[serde(flatten)]
     pub unit: ExportUnit,
     pub done: bool,
+    /// Its folder on the game's machine, written down before the call that makes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Every file the game listed was fetched and matched its SHA-256.
+    #[serde(default)]
+    pub verified: bool,
+    /// Its folder on the game's machine is gone.
+    #[serde(default)]
+    pub removed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
     #[serde(default)]
@@ -1556,6 +1609,16 @@ impl Exec {
             Err(problem) => return Ok(Attempt::failed(problem)),
         };
         let mut cursor: ExportCursor = self.load_cursor(ctx, &step.id);
+        if cursor.prefix.is_none() && cursor.units.is_empty() {
+            // The id alone comes round again every few days, and two orchestrators can share one.
+            cursor.prefix = Some(format!(
+                "{}-{:x}-{}",
+                self.id,
+                now_millis(),
+                NEXT_PREFIX.fetch_add(1, Ordering::Relaxed)
+            ));
+        }
+        let prefix = cursor.prefix.clone().unwrap_or_else(|| self.id.clone());
         cursor.units = plan
             .units
             .iter()
@@ -1568,6 +1631,9 @@ impl Exec {
                     .unwrap_or_else(|| ExportState {
                         unit: unit.clone(),
                         done: false,
+                        name: None,
+                        verified: false,
+                        removed: false,
                         files: Vec::new(),
                         bytes: 0,
                         counts: Map::new(),
@@ -1578,6 +1644,13 @@ impl Exec {
         // become one of each at the end, and a restart must not lose the ones already fetched.
         let parts = self.directory.join("export");
         let total = cursor.units.len();
+        if !plan.keep_exported
+            && !cursor.ours
+            && cursor.prefix.is_some()
+            && cursor.units.iter().all(|unit| unit.name.is_none() && !unit.done)
+        {
+            cursor.ours = self.nothing_exported_as(&step.id, &endpoint, &prefix).await?;
+        }
         for index in 0..total {
             if cursor.units[index].done {
                 continue;
@@ -1594,7 +1667,10 @@ impl Exec {
                     arguments.insert("regions".into(), json!([[rx, rz]]));
                 }
             }
-            arguments.insert("name".into(), json!(format!("{}-{rx}.{rz}", self.id)));
+            let folder = format!("{prefix}-{rx}.{rz}");
+            arguments.insert("name".into(), json!(folder));
+            cursor.units[index].name = Some(folder);
+            self.keep_cursor(ctx, &step.id, &cursor);
             self.activity(format!(
                 "{}: exporting region {rx}, {rz} ({index} of {total} done)",
                 step.id
@@ -1613,7 +1689,11 @@ impl Exec {
             let value = called.value();
             let mut written = Vec::new();
             let mut bytes_total = 0u64;
-            for descriptor in files::descriptors(&value) {
+            let descriptors = files::descriptors(&value);
+            // A file the game could not describe is listed without its hash, and is not fetched.
+            let listed = value.get("files").and_then(Value::as_array).map_or(0, Vec::len);
+            let mut verified = listed > 0 && listed == descriptors.len();
+            for descriptor in descriptors {
                 let name = descriptor.file_name();
                 let bytes = if files::is_local(&descriptor) {
                     std::fs::read(&descriptor.path).map_err(anyhow::Error::from)
@@ -1630,6 +1710,7 @@ impl Exec {
                         ));
                     }
                 };
+                verified &= files::sha256_hex(&bytes) == descriptor.sha256;
                 // A part goes to the run's own folder, a place this code chose, so the check that keeps
                 // a caller's saveTo out of the state folder does not apply to it.
                 let is_part = name == "registry.json" || name == "manifest.json";
@@ -1659,6 +1740,7 @@ impl Exec {
             }
             let entry = &mut cursor.units[index];
             entry.done = true;
+            entry.verified = verified;
             entry.files = written;
             entry.bytes = bytes_total;
             entry.counts = numbers(value.get("counts").or_else(|| value.get("chunks")));
@@ -1710,7 +1792,7 @@ impl Exec {
                 }
             }
         }
-        let result = export_totals(&cursor, &plan.save_to, conflicts);
+        let mut result = export_totals(&cursor, &plan.save_to, conflicts);
         cursor.line = line_of(&result);
         self.keep_cursor(ctx, &step.id, &cursor);
         let failures = match expand_expect(&step.expect, &ctx.scope) {
@@ -1718,9 +1800,25 @@ impl Exec {
             Err(message) => vec![message],
         };
         let passed = failures.is_empty();
+        let mut left = String::new();
+        if passed && !plan.keep_exported {
+            // Only now, with nothing left that can fail the job.
+            let why = self.remove_exports(step, ctx, &mut cursor, &endpoint).await?;
+            let removed = cursor.units.iter().filter(|unit| unit.removed).count();
+            result["serverCopies"] = json!({"removed": removed, "left": total - removed});
+            if let Some(why) = why {
+                left = format!("; {} copies left on the server: {why}", total - removed);
+                result["serverCopies"]["why"] = json!(why);
+            }
+            cursor.line = line_of(&result);
+            self.keep_cursor(ctx, &step.id, &cursor);
+        }
         Ok(attempt_with(
             if passed {
-                format!("{total} region(s) exported to {}", files::shown(&plan.save_to))
+                format!(
+                    "{total} region(s) exported to {}{left}",
+                    files::shown(&plan.save_to)
+                )
             } else {
                 failures.join("; ")
             },
@@ -1728,6 +1826,141 @@ impl Exec {
             passed,
         ))
     }
+
+    /// Whether the game holds no export under this job's prefix, asked before the job makes any. False
+    /// when it cannot say: then nothing is deleted at the end.
+    async fn nothing_exported_as(&self, step_id: &str, endpoint: &str, prefix: &str) -> Result<bool, Halt> {
+        if self
+            .router
+            .resolve_endpoint(Some(endpoint), LIST_EXPORTS_TOOL)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let mut arguments = Map::new();
+        arguments.insert("prefix".into(), json!(prefix));
+        match self
+            .call_for(step_id, LIST_EXPORTS_TOOL, arguments, Some(endpoint), true, false)
+            .await
+        {
+            Ok(called) if !called.is_error => Ok(called
+                .value()
+                .get("exports")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)),
+            Err(Halt::Cancelled) => Err(Halt::Cancelled),
+            _ => Ok(false),
+        }
+    }
+
+    /// Deletes this job's exports from the game's machine, each one only if it is certain to be the
+    /// job's and to be here whole. Returns why any was left. Only a cancel ends the job here.
+    async fn remove_exports(
+        &self,
+        step: &Step,
+        ctx: &ItemCtx,
+        cursor: &mut ExportCursor,
+        endpoint: &str,
+    ) -> Result<Option<String>, Halt> {
+        if self.router.registry().get(endpoint).is_none() {
+            return Ok(Some(format!("{endpoint} went away")));
+        }
+        if self
+            .router
+            .resolve_endpoint(Some(endpoint), REMOVE_EXPORT_TOOL)
+            .is_err()
+        {
+            return Ok(Some(format!("its MCMCP has no {REMOVE_EXPORT_TOOL}")));
+        }
+        if !cursor.ours {
+            return Ok(Some("it is not certain that this job made them".into()));
+        }
+        if let Some(problem) = self.router.would_gate(REMOVE_EXPORT_TOOL, Some(endpoint)) {
+            return Ok(Some(problem));
+        }
+        let started = tokio::time::Instant::now();
+        let mut why: Option<String> = None;
+        for index in 0..cursor.units.len() {
+            if cursor.units[index].removed {
+                continue;
+            }
+            if self.cancelled() {
+                return Err(Halt::Cancelled);
+            }
+            let unit = &cursor.units[index];
+            let Some(name) = unit.name.clone().filter(|_| unit.verified && is_here(unit)) else {
+                why.get_or_insert_with(|| "not every file could be checked against its SHA-256 here".into());
+                continue;
+            };
+            self.activity(format!("{}: removing {name} from the server", step.id));
+            let mut arguments = Map::new();
+            arguments.insert("name".into(), json!(name));
+            let called = loop {
+                let called = match self
+                    .call_for(
+                        &step.id,
+                        REMOVE_EXPORT_TOOL,
+                        arguments.clone(),
+                        Some(endpoint),
+                        false,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(called) => called,
+                    Err(Halt::Cancelled) => return Err(Halt::Cancelled),
+                    // Stopped, or gone: the next would be too.
+                    Err(Halt::Pause { message, .. } | Halt::Failed { message, .. }) => {
+                        return Ok(Some(message));
+                    }
+                };
+                let busy = called
+                    .structured
+                    .as_ref()
+                    .and_then(|structured| structured.get("busy"));
+                let Some(busy) = busy.filter(|_| called.is_error) else {
+                    break called;
+                };
+                if started.elapsed() >= REMOVE_PATIENCE {
+                    return Ok(Some("the server stayed busy".into()));
+                }
+                let wait = busy
+                    .get("retryAfterMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5000)
+                    .clamp(1000, 30_000);
+                self.sleep(Duration::from_millis(wait)).await?;
+            };
+            // Not there: removed by a call whose answer was lost, or by a person.
+            let gone = called
+                .structured
+                .as_ref()
+                .is_some_and(|structured| structured.get("notFound") == Some(&json!(true)));
+            if called.is_error && !gone {
+                let said = record::first_chars(strip_banner(&called.text).trim(), 200);
+                why.get_or_insert(said);
+                continue;
+            }
+            cursor.units[index].removed = true;
+            self.keep_cursor(ctx, &step.id, cursor);
+        }
+        Ok(why)
+    }
+}
+
+/// Whether every file fetched for a unit is still where it was written, at the size it had.
+fn is_here(unit: &ExportState) -> bool {
+    let sizes: Option<u64> = unit
+        .files
+        .iter()
+        .map(|file| {
+            std::fs::metadata(file)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|meta| meta.len())
+        })
+        .sum();
+    !unit.files.is_empty() && sizes == Some(unit.bytes)
 }
 
 // ----------------------------------------------------------------------

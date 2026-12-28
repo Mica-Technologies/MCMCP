@@ -2336,6 +2336,7 @@ impl Exec {
                 instance,
                 ops_file,
                 label,
+                pace,
             } => {
                 let arguments = match expand(args)? {
                     Value::Object(map) => map,
@@ -2369,7 +2370,8 @@ impl Exec {
                         step.id
                     ),
                 };
-                self.run_job(step, ctx, kind, arguments, instance.as_deref(), ops, &label)
+                let pace = pace.as_ref().map(&expand).transpose()?;
+                self.run_job(step, ctx, kind, arguments, instance.as_deref(), ops, &label, pace)
                     .await
             }
             Kind::Run { argv, cwd, env } => self.run_process(step, ctx, argv, cwd.as_deref(), env).await,
@@ -2699,6 +2701,7 @@ impl Exec {
         instance: Option<&str>,
         ops: Option<Vec<String>>,
         label: &str,
+        pace: Option<Value>,
     ) -> Result<Attempt, Halt> {
         // The pieces: one submit per piece of ops small enough for one link frame, else one.
         let pieces: Vec<Map<String, Value>> = match ops {
@@ -2752,6 +2755,9 @@ impl Exec {
                 submit.insert("args".into(), Value::Object(args));
                 submit.insert("label".into(), json!(label));
                 submit.insert("waitForSlot".into(), json!(120));
+                if let Some(pace) = &pace {
+                    submit.insert("pace".into(), pace.clone());
+                }
                 self.activity(format!("{}: submitting job piece {}", step.id, piece_index + 1));
                 let called = self
                     .call(step, "server_job_submit", submit, instance, true)
@@ -3669,9 +3675,13 @@ fn strings_of(step: &Step) -> Vec<String> {
             instance,
             ops_file,
             label,
+            pace,
             ..
         } => {
             gather(args, &mut out);
+            if let Some(pace) = pace {
+                gather(pace, &mut out);
+            }
             out.extend(instance.clone());
             out.extend(ops_file.clone());
             out.extend(label.clone());
@@ -4152,7 +4162,8 @@ Every step: id?, expect?, attempts? (1; 2 with a repair), repair? [steps run bet
   numbered when it repeats (sleep, sleep-2).
 And exactly one of:
   {tool: "server_verify", args: {...}, instance?, copyTo?: dir, format?: png|jpg, quality? (85), maxEdge? (1600)}
-  {job: "apply_ops", args: {...}, opsFile?: "out/${pid}/B.ops.txt", instance?}  submit + wait; big files split
+  {job: "apply_ops", args: {...}, opsFile?: "out/${pid}/B.ops.txt", instance?,
+   pace?: {minTps, aloneMinTps?, ignorePlayers?}}  submit + wait; big files split
   {run: ["py", "crun.py", "${pid}"], cwd?, env?}  no shell; must be under a trusted folder
   {player: {name, slots?, waitMinutes? (30), leaseSeconds? (300), instance?, purpose?}, steps: [...]}
      holds server_player_lease while its steps run; tool steps get leaseToken, run steps get

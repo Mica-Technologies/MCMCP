@@ -175,12 +175,15 @@ public final class JobManager {
      * Queues a job.
      *
      * @param agentKey the submitting agent within the owner, for the per-agent cap
+     * @param halves   knows which blocks are two cells, so no part ends between them; null to cut anywhere
+     * @param pace     how gently to run, or null
      * @throws SlotsFull when no slot is free for it
      * @throws IllegalArgumentException with a message for the caller
      */
     public static synchronized Job submit(String kind, McpTool tool, JsonObject args, @Nullable String label,
                                           String owner, String ownerKey, String agentKey, McpSession session,
-                                          JobParts.Limits limits) {
+                                          JobParts.Limits limits, @Nullable JobParts.Halves halves,
+                                          @Nullable JobPace pace) {
         if (runners == null || bridge == null) {
             throw new IllegalArgumentException("No server is running jobs.");
         }
@@ -213,10 +216,11 @@ public final class JobManager {
             throw new SlotsFull("The server has " + active + " jobs queued or running; " + MAX_ACTIVE + " is the most. "
                 + "Submit with waitForSlot, or try again later.", Collections.<String>emptyList());
         }
-        List<JobParts.Part> parts = JobParts.split(kind, args, limits);
+        List<JobParts.Part> parts = JobParts.split(kind, args, limits, halves);
         String id = "j" + Long.toString(System.currentTimeMillis() % 100_000_000L, 36) + NEXT.getAndIncrement();
         Job job = new Job(id, kind, tool.getName(), label, owner, ownerKey, parts, System.currentTimeMillis());
         job.agentKey = agentKey;
+        job.pace = pace;
         JOBS.put(id, job);
         dirty = true;
         final GameThreadBridge gameThread = bridge;
@@ -351,7 +355,7 @@ public final class JobManager {
                     JobContext context = new JobContext(job, part.index, count, session, part.args, gameThread,
                         cancellation, timeout);
                     try {
-                        result = tool.call(context);
+                        result = context.finishWrite(tool.call(context));
                     }
                     catch (com.micatechnologies.minecraft.mcmcp.mcp.ToolBusyException busy) {
                         // Too busy to start a step: retried below like any other busy refusal.

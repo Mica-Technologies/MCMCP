@@ -122,6 +122,19 @@ class JobPartsTest {
     }
 
     @Test
+    void lightLeftUnfinishedByAnyPartIsInTheJobsTotals() {
+        JsonObject totals = new JsonObject();
+        JsonArray lists = new JsonArray();
+        JobParts.fold(totals, lists, args("{\"light\":{\"settled\":3}}"), 0);
+        JobParts.fold(totals, lists, args("{\"light\":{\"settled\":1,\"cutAtUnloaded\":2,\"chunks\":[[1,2]]}}"), 0);
+        JobParts.fold(totals, lists, args("{\"light\":{\"cutAtUnloaded\":5,\"chunks\":[[1,2],[3,4]]}}"), 0);
+        JsonObject light = totals.getAsJsonObject("light");
+        assertEquals(4, light.get("settled").getAsInt());
+        assertEquals(7, light.get("cutAtUnloaded").getAsInt());
+        assertEquals("[[1,2],[3,4]]", light.get("chunks").toString());
+    }
+
+    @Test
     void aJobOfAnUnknownKindIsRefusedWithTheKindsThereAre() {
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
             () -> JobParts.split("teleport", new JsonObject(), LIMITS));

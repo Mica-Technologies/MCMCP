@@ -130,7 +130,7 @@ class CompanionPolicyTest {
         McpSession everythingElse = session("read", "write", "command", "load", "use", "profile", "logs", "others",
             "command.console");
         for (String name : new String[] {"server_import_regions", "server_export_regions", "server_regen_chunks",
-            "game_put_file"}) {
+            "game_put_file", "server_list_exports", "server_remove_export"}) {
             assertEquals(Principal.CLASS_REGIONS, CompanionPolicy.classOf(name), name);
             assertFalse(policy.lists(everythingElse, tool(name)), name);
             assertNotNull(policy.admit(everythingElse, tool(name), new JsonObject()), name);
@@ -139,6 +139,18 @@ class CompanionPolicyTest {
         }
         assertTrue(CompanionPolicy.ALL_CLASSES.contains("regions"));
         assertTrue(CompanionPolicy.grants(true, true, node -> node.equals("mcmcp.companion.regions")).contains("regions"));
+    }
+
+    @Test
+    void removingOnesOwnExportsOpensNoWayIntoGameStorage() {
+        McpSession everything = session(CompanionPolicy.ALL_CLASSES.toArray(new String[0]));
+        for (String op : new String[] {"usage", "expire", "remove"}) {
+            JsonObject arguments = new JsonObject();
+            arguments.addProperty("op", op);
+            arguments.addProperty("kind", "exports");
+            assertNotNull(policy.admit(everything, tool("game_storage"), arguments), op);
+        }
+        assertFalse(policy.lists(everything, tool("game_storage")));
     }
 
     @Test
@@ -280,5 +292,23 @@ class CompanionPolicyTest {
         org.junit.jupiter.api.Assertions.assertTrue(note.contains("mcmcp.companion.command.console"), note);
         assertNull(CompanionPolicy.ranAsSelfNote(commander, null));
         assertNull(CompanionPolicy.ranAsSelfNote(Principal.ENDPOINT, "Builder"));
+    }
+
+    @Test
+    void aCallThatOnlyWaitsIsCountedApartFromTheOnesThatWork() {
+        for (String waits : new String[] {"server_keep_loaded", "server_wait_tick"}) {
+            assertTrue(CompanionPolicy.isIdleCall(waits, null), waits);
+        }
+        com.google.gson.JsonObject slot = new com.google.gson.JsonObject();
+        slot.addProperty("waitForSlot", 60);
+        slot.addProperty("wait", 60);
+        assertTrue(CompanionPolicy.isIdleCall("server_job_submit", slot));
+        assertTrue(CompanionPolicy.isIdleCall("server_job_status", slot));
+        assertFalse(CompanionPolicy.isProbeCall("server_job_status", slot), "a long wait must not take a probe's thread");
+        com.google.gson.JsonObject none = new com.google.gson.JsonObject();
+        assertFalse(CompanionPolicy.isIdleCall("server_job_submit", none));
+        assertFalse(CompanionPolicy.isIdleCall("server_job_status", none));
+        assertFalse(CompanionPolicy.isIdleCall("server_set_blocks", slot));
+        assertFalse(CompanionPolicy.isIdleCall(null, slot));
     }
 }

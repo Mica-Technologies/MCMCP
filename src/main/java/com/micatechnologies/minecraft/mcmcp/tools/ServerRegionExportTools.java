@@ -2,15 +2,20 @@ package com.micatechnologies.minecraft.mcmcp.tools;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import com.micatechnologies.minecraft.mcmcp.Mcmcp;
 import com.micatechnologies.minecraft.mcmcp.anvil.ChunkSelection;
 import com.micatechnologies.minecraft.mcmcp.anvil.RegionManifest;
 import com.micatechnologies.minecraft.mcmcp.anvil.UploadPieces;
 import com.micatechnologies.minecraft.mcmcp.chunkload.ChunkKeys;
+import com.micatechnologies.minecraft.mcmcp.game.Estop;
+import com.micatechnologies.minecraft.mcmcp.jobs.Job;
+import com.micatechnologies.minecraft.mcmcp.jobs.JobManager;
 import com.micatechnologies.minecraft.mcmcp.json.Json;
 import com.micatechnologies.minecraft.mcmcp.json.JsonSchema;
 import com.micatechnologies.minecraft.mcmcp.mcp.McpRegistry;
 import com.micatechnologies.minecraft.mcmcp.mcp.McpTool;
+import com.micatechnologies.minecraft.mcmcp.mcp.Principal;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolContext;
 import com.micatechnologies.minecraft.mcmcp.mcp.ToolResult;
 import java.io.File;
@@ -33,6 +38,11 @@ import net.minecraft.world.gen.ChunkProviderServer;
  * <p>Read-only towards the world, like {@code game_dump_registries}: it writes only its own output
  * folder, {@code <game>/mcmcp/export/<name>/}. It never loads a chunk: a loaded chunk is serialized by
  * the game's own writer, and one that is not loaded is copied as it was last saved, which is current.
+ *
+ * <p>{@code server_list_exports} and {@code server_remove_export} (#264) let a caller see and delete its
+ * own; {@link RegionExports} decides whose each is. They are tools of their own, not ops of
+ * {@code game_storage}, so that {@code game_storage}, whose {@code expire} takes everyone's files, stays
+ * wholly outside the companion's allowlist, which goes by tool name.
  */
 public final class ServerRegionExportTools {
 
@@ -59,7 +69,7 @@ public final class ServerRegionExportTools {
                 .property("regions", ServerRegionImportTools.regionsSchema("Whole region files, [[rx, rz], ...], "
                     + "instead of chunks."))
                 .string("name", "The export folder's name: letters, digits, '.', '_' or '-'. Default "
-                    + "export-<time>. Exporting again into a name adds to it.")
+                    + "export-<time>. Exporting again into your own export adds to it.")
                 .bool("load", "Accepted and ignored: an export never loads, since a chunk not loaded is saved "
                     + "as it is.")
                 .build())
@@ -67,6 +77,83 @@ public final class ServerRegionExportTools {
             .readOnly()
             .handler(ServerRegionExportTools::export)
             .build());
+
+        McpRegistry.registerTool(McpTool.named("server_list_exports")
+            .title("List region exports")
+            .description("Your server_export_regions folders still on the server, newest first, with their size. "
+                + "Read-only.")
+            .schema(JsonSchema.object()
+                .string("prefix", "Only names that start with this.")
+                .build())
+            .serverOnly()
+            .readOnly()
+            .offGameThread()
+            .handler(ServerRegionExportTools::list)
+            .build());
+
+        McpRegistry.registerTool(McpTool.named("server_remove_export")
+            .title("Remove a region export")
+            .description("Delete one of your server_export_regions folders, by name. Cannot be undone.")
+            .schema(JsonSchema.object()
+                .string("name", "The export's name.")
+                .required("name")
+                .build())
+            .serverOnly()
+            .destructive()
+            .offGameThread()
+            .handler(ServerRegionExportTools::remove)
+            .build());
+    }
+
+    /** Whose exports a call makes, sees and removes: from the connection it came in on, never an argument. */
+    private static String ownerOf(ToolContext context) {
+        Principal principal = context.getPrincipal();
+        return RegionExports.caller(principal.isCompanion(), principal.getPlayerId());
+    }
+
+    /** The job a call runs in, or null. */
+    @javax.annotation.Nullable
+    private static String jobOf(ToolContext context) {
+        String key = context.callerKey();
+        return key.startsWith("job:") ? key.substring("job:".length()) : null;
+    }
+
+    private static ToolResult list(ToolContext context) {
+        String refused = ServerRegionImportTools.accessRefusal(context, false);
+        if (refused != null) {
+            return ToolResult.error(refused);
+        }
+        return ToolResult.structured(RegionExports.list(RegionFiles.exportRoot(), ownerOf(context),
+            context.getString("prefix", ""), System.currentTimeMillis()));
+    }
+
+    private static ToolResult remove(ToolContext context) {
+        String refused = ServerRegionImportTools.accessRefusal(context, false);
+        if (refused != null) {
+            return ToolResult.error(refused);
+        }
+        // The dispatcher refuses a direct call; a step of a test script reaches here past it, and this
+        // tool has no game-thread hop, where such a step is otherwise stopped.
+        if (Estop.active()) {
+            return ToolResult.error(Estop.refusal()).withStructured(Estop.marker());
+        }
+        context.getCancellation().throwIfCancelled();
+        final String own = jobOf(context);
+        RegionExports.Removal removal = RegionExports.remove(RegionFiles.exportRoot(),
+            context.getString("name", null), ownerOf(context), id -> {
+                // Between two parts of a job no call is writing, but the folder is still the job's.
+                Job job = id.equals(own) ? null : JobManager.get(id);
+                return job != null && !job.state().settled();
+            });
+        if (removal.refusal != null) {
+            ToolResult error = ToolResult.error(removal.refusal);
+            return removal.notFound ? error.withStructured(Json.obj("notFound", new JsonPrimitive(true))) : error;
+        }
+        JsonObject json = new JsonObject();
+        json.addProperty("removed", context.getString("name", null));
+        json.addProperty("files", removal.files);
+        json.addProperty("bytes", removal.bytes);
+        return ToolResult.structured(json);
     }
 
     private static ToolResult export(final ToolContext context) throws Exception {
@@ -97,10 +184,18 @@ public final class ServerRegionExportTools {
             return ToolResult.error(s.refusal);
         }
 
-        File folder = new File(RegionFiles.exportRoot(), name);
-        if (!folder.isDirectory() && !folder.mkdirs()) {
-            return ToolResult.error("Could not make the export folder " + folder + " on the game's machine.");
+        // Held for the whole call, so the folder cannot be removed while it is written.
+        try (RegionExports.Claim claim = RegionExports.open(RegionFiles.exportRoot(), name, ownerOf(context),
+            jobOf(context))) {
+            if (claim.refusal != null) {
+                return ToolResult.error(claim.refusal);
+            }
+            return exportInto(context, claim.folder, name, dimension, keys, started);
         }
+    }
+
+    private static ToolResult exportInto(final ToolContext context, File folder, String name, final int dimension,
+                                         List<Long> keys, long started) throws Exception {
         RegionManifest manifest;
         try {
             RegionManifest existing = RegionFiles.readManifest(folder);

@@ -162,6 +162,21 @@ class ChunkLoadTest {
     }
 
     @Test
+    void aWaitingJobKeepsTheChunksItsPartHoldsAndNobodyElses() {
+        HoldLedger ledger = new HoldLedger();
+        HoldLedger.Hold part = ledger.create("job:1", 0, chunks(1), true, 0L, 1L, 60_000L);
+        HoldLedger.Hold other = ledger.create("job:2", 0, chunks(2), true, 0L, 1L, 60_000L);
+        HoldLedger.Hold kept = ledger.create("job:1", 0, chunks(3), false, 0L, 600_000L, 60_000L);
+        ledger.add(part);
+        ledger.add(other);
+        ledger.add(kept);
+        ledger.renewCalls("job:1", 50_000L);
+        assertEquals(new java.util.HashSet<>(Arrays.asList(other.id, kept.id)),
+            new java.util.HashSet<>(ledger.expired(100_000L)), "a lease asked for by name stays absolute");
+        assertTrue(ledger.expired(110_001L).contains(part.id), "a job that stops asking lets go");
+    }
+
+    @Test
     void aReadKnowsWhenTheSoonestLeaseOverItsChunksEnds() {
         HoldLedger ledger = new HoldLedger();
         ledger.add(ledger.create("p", 0, chunks(1, 2), false, 0L, 120_000L, 900_000L));

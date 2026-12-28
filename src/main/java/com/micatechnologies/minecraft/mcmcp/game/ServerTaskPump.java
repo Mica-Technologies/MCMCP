@@ -280,6 +280,12 @@ public final class ServerTaskPump {
         return (label == null ? top.key : label) + " (" + ServerLoad.round1(top.msPerTick) + " ms/tick)";
     }
 
+    /** What {@link #topCaller()} spends of a tick, in milliseconds; 0 when nobody spends any. */
+    public static double topCallerMillis() {
+        List<FairDrain.Share> shares = QUEUE.shares();
+        return shares.isEmpty() ? 0.0D : shares.get(0).msPerTick;
+    }
+
     /** Server thread: a server is starting; anything offered since the last one stopped is dropped. */
     public static void open() {
         closedBecause = null;

@@ -115,6 +115,7 @@ public class Mcmcp {
         com.micatechnologies.minecraft.mcmcp.chunkload.ChunkLoadGovernor.init();
         com.micatechnologies.minecraft.mcmcp.regions.ChangeTracker.init();
         com.micatechnologies.minecraft.mcmcp.tools.WorldHeight.register();
+        com.micatechnologies.minecraft.mcmcp.tools.AfterCall.register();
         com.micatechnologies.minecraft.mcmcp.game.EndpointNotices.register();
         com.micatechnologies.minecraft.mcmcp.game.ServerHealthNotices.register();
         com.micatechnologies.minecraft.mcmcp.game.ServerTaskPump.register();
@@ -209,6 +210,7 @@ public class Mcmcp {
         com.micatechnologies.minecraft.mcmcp.chunkload.ChunkLoadGovernor.serverStopping();
         com.micatechnologies.minecraft.mcmcp.regions.ChangeTracker.serverStopping();
         com.micatechnologies.minecraft.mcmcp.tools.ServerWatchTools.serverStopping();
+        com.micatechnologies.minecraft.mcmcp.tools.StorageWatch.SERVER.reset();
         com.micatechnologies.minecraft.mcmcp.jobs.ServerJobs.serverStopping();
         // After the endpoint stops, so no call can start between the close line and the end.
         McmcpEndpoints.closeJournal(McmcpSide.SERVER);
@@ -272,6 +274,11 @@ public class Mcmcp {
                 try {
                     for (McpEndpoint endpoint : allEndpoints()) {
                         endpoint.tick();
+                    }
+                    if (ServerThreadBridge.server() != null) {
+                        com.micatechnologies.minecraft.mcmcp.tools.StorageWatch.SERVER.measureIfDue(
+                            com.micatechnologies.minecraft.mcmcp.game.McmcpPaths.gameDirectory(),
+                            System.currentTimeMillis());
                     }
                 }
                 catch (Throwable t) {

@@ -80,6 +80,16 @@ public final class HealthAlerts {
      */
     public static String message(ServerLoad.Level level, double mspt, double realTps, double heapPercent,
                                  long stalledSeconds, @Nullable String topCaller, @Nullable String dumpPath) {
+        return message(level, mspt, realTps, heapPercent, stalledSeconds, null, topCaller, dumpPath);
+    }
+
+    /**
+     * As above, with {@code hitch}: the long tick just behind the change, as "a 2.1 s tick, 1.9 s of it
+     * saving the world", or null when there was none.
+     */
+    public static String message(ServerLoad.Level level, double mspt, double realTps, double heapPercent,
+                                 long stalledSeconds, @Nullable String hitch, @Nullable String topCaller,
+                                 @Nullable String dumpPath) {
         // The real TPS when it is known: a server that stops between quick ticks has a short mean tick,
         // and the TPS that implies is not the one players see.
         String numbers = "mean tick " + ServerLoad.round1(mspt) + " ms"
@@ -108,6 +118,9 @@ public final class HealthAlerts {
                 }
                 text.append(" MCMCP refuses calls that change the world.");
                 break;
+        }
+        if (hitch != null) {
+            text.append(" Just before: ").append(hitch).append('.');
         }
         if (topCaller != null) {
             text.append(" Longest MCMCP call: ").append(topCaller).append('.');

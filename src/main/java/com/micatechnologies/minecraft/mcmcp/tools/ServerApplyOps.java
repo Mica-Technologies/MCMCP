@@ -638,15 +638,19 @@ public final class ServerApplyOps {
                 }
             });
         }
-        final int[] cursor = {0};
+        // The section, and the cell in it. A section is left part way only when it is slow (#269).
+        final int[] cursor = {0, 0};
         while (cursor[0] < sections.size()) {
+            final long slice = context.writeSliceNanos(SLICE_NANOS);
+            final long longest = context.writeSliceNanos(WriteSlices.FIRST_NANOS);
             context.onGameThread(() -> {
                 WorldServer world = ServerWorldTools.requireWorld(dimension);
                 TwoPartBlocks.Recorder undo = TwoPartBlocks.undo(world, recorder);
-                long started = System.nanoTime();
+                WriteSlices.Clock due = new WriteSlices.Clock(slice);
+                WriteSlices.Clock late = new WriteSlices.Clock(longest);
                 try {
-                    while (cursor[0] < sections.size() && (System.nanoTime() - started < SLICE_NANOS)) {
-                        overlay.visit(sections.get(cursor[0]++), (x, y, z, value) -> {
+                    while (cursor[0] < sections.size() && !due.up()) {
+                        cursor[1] = overlay.visit(sections.get(cursor[0]), cursor[1], late::up, (x, y, z, value) -> {
                             BlockPos pos = new BlockPos(x, y, z);
                             IBlockState target = palette.state(value);
                             try {
@@ -658,6 +662,10 @@ public final class ServerApplyOps {
                                     ServerRegionTools.describe(Block.getStateId(palette.state(value)))));
                             }
                         });
+                        if (cursor[1] >= CellOverlay.SECTION_CELLS) {
+                            cursor[0]++;
+                            cursor[1] = 0;
+                        }
                     }
                 }
                 finally {

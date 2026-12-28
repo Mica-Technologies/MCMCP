@@ -274,6 +274,7 @@ pub fn definitions() -> Vec<Value> {
                     "verify": {"description": "import: as server_import_regions takes it."},
                     "saveTo": {"type": "string", "description": "export: an absolute folder here."},
                     "load": {"type": "boolean", "description": "export: load chunks that are not loaded."},
+                    "keepExported": {"type": "boolean", "description": "export: keep the server's copy, else deleted once every file here is verified."},
                 },
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false },

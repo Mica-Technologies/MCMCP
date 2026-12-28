@@ -54,17 +54,21 @@ public final class NbtJson {
 
     /**
      * Longest string written out in full: as long as a command block's command may be, so one reads
-     * back whole. A longer one keeps its start and says how much more there was.
+     * back whole. A longer one keeps its start, and the cut is reported beside the tag, never in the
+     * value: text added at the cut read as part of the last coordinate in it (#268).
      */
     static final int MAX_STRING = 32767;
 
     /** In the outermost compound when anything was cut for {@link #MAX_CHARS}, and in one that lost keys. */
     static final String TRUNCATED_KEY = "~truncated";
 
-    /** The value of a key whose own value was left out for {@link #MAX_CHARS}. */
-    static final String TRUNCATED_VALUE = "…(truncated: NBT too large)";
+    /** The field of a tool's reply that says which values were cut: {@code {path: {total, returned}}}. */
+    static final String TRUNCATED_VALUES = "truncatedValues";
 
-    /** Most keys given {@link #TRUNCATED_VALUE} in one conversion; past it, keys are left out. */
+    /** Most cut values one conversion names. */
+    static final int MAX_CUTS = 64;
+
+    /** Most keys given an {@code elided} marker for a value in one conversion; past it, keys are left out. */
     static final int MAX_MARKERS = 256;
 
     /** What is left of one conversion's {@link #MAX_CHARS}. */
@@ -73,6 +77,22 @@ public final class NbtJson {
         int left;
         int markers;
         boolean truncated;
+        /** Where the conversion is, one entry a step, and what it cut: path to {total, returned}. */
+        final java.util.ArrayList<String> path = new java.util.ArrayList<>();
+        @Nullable
+        JsonObject cuts;
+
+        void cut(int total, int returned) {
+            if (cuts == null) {
+                cuts = new JsonObject();
+            }
+            if (cuts.size() < MAX_CUTS) {
+                JsonObject cut = new JsonObject();
+                cut.addProperty("total", total);
+                cut.addProperty("returned", returned);
+                cuts.add(path.isEmpty() ? "value" : String.join(".", path), cut);
+            }
+        }
 
         Budget(int chars) {
             this.left = chars;
@@ -83,21 +103,69 @@ public final class NbtJson {
         }
     }
 
+    /** A converted tag, and what of it was cut. */
+    static final class Read {
+
+        /** The tag, with nothing in it that the tag does not hold but {@code elided} markers. */
+        final JsonElement json;
+
+        /** {@code {path: {total, returned}}} for each string, list or array not given whole; null for none. */
+        @Nullable
+        final JsonObject truncated;
+
+        Read(JsonElement json, @Nullable JsonObject truncated) {
+            this.json = json;
+            this.truncated = truncated;
+        }
+
+        JsonObject object() {
+            return json.isJsonObject() ? json.getAsJsonObject() : new JsonObject();
+        }
+
+        /** The cuts inside the fields {@code keys} picks; all of them for no keys. Null for none. */
+        @Nullable
+        JsonObject truncatedIn(java.util.List<String> keys) {
+            return truncated == null || keys.isEmpty() ? truncated
+                : com.micatechnologies.minecraft.mcmcp.regions.NbtProjection.pathsUnder(truncated, keys);
+        }
+    }
+
+    /** Converts a tag, with what was cut told apart from it: for a reply that can say so beside the tag. */
+    static Read read(NBTBase tag) {
+        Budget budget = new Budget(MAX_CHARS);
+        JsonElement json = toJson(tag, budget);
+        if (budget.truncated && json.isJsonObject()) {
+            json.getAsJsonObject().addProperty(TRUNCATED_KEY, true);
+        }
+        return new Read(json, budget.cuts);
+    }
+
+    /** Where {@code text} from {@code from} ends when at most {@code limit} characters fit: never inside a pair. */
+    static int cutAt(String text, int from, int limit) {
+        int to = (int) Math.min(text.length(), (long) from + limit);
+        return to < text.length() && to > from + 1 && Character.isHighSurrogate(text.charAt(to - 1)) ? to - 1 : to;
+    }
+
     public static JsonElement toJson(NBTBase tag) {
         return toJson(tag, MAX_CHARS);
     }
 
     /**
      * As {@link #toJson(NBTBase)}, writing about {@code maxChars} of JSON at most. Past it a compound's
-     * remaining keys get {@link #TRUNCATED_VALUE} for a value, a list ends in its {@code elided}
-     * marker, and an array that does not fit is elided whole; the outermost compound says
-     * {@code "~truncated": true} whenever anything inside was cut for size.
+     * remaining keys get an {@code elided} marker for a value, a list ends early, and an array that does
+     * not fit is elided whole; the outermost compound says {@code "~truncated"} whenever anything inside was
+     * cut: which values, as {path: {total, returned}}, or true when only whole keys were left out.
      */
     public static JsonElement toJson(NBTBase tag, int maxChars) {
         Budget budget = new Budget(maxChars);
         JsonElement json = toJson(tag, budget);
-        if (budget.truncated && json.isJsonObject()) {
-            json.getAsJsonObject().addProperty(TRUNCATED_KEY, true);
+        if (json.isJsonObject()) {
+            if (budget.cuts != null) {
+                json.getAsJsonObject().add(TRUNCATED_KEY, budget.cuts);
+            }
+            else if (budget.truncated) {
+                json.getAsJsonObject().addProperty(TRUNCATED_KEY, true);
+            }
         }
         return json;
     }
@@ -118,11 +186,13 @@ public final class NbtJson {
                         break;
                     }
                     budget.markers++;
-                    json.addProperty(key, TRUNCATED_VALUE);
+                    json.add(key, elided(typeName(compound.getTag(key)), length(compound.getTag(key))));
                     continue;
                 }
                 budget.left -= key.length() + 4;
+                budget.path.add(key);
                 json.add(key, toJson(compound.getTag(key), budget));
+                budget.path.remove(budget.path.size() - 1);
             }
             return json;
         }
@@ -138,17 +208,21 @@ public final class NbtJson {
                     break;
                 }
                 budget.left -= 1;
+                budget.path.add(String.valueOf(i));
                 json.add(toJson(list.get(i), budget));
+                budget.path.remove(budget.path.size() - 1);
             }
             if (shown < list.tagCount()) {
-                json.add(elided("list", list.tagCount()));
+                budget.cut(list.tagCount(), shown);
             }
             return json;
         }
         if (tag instanceof NBTTagString) {
             String text = ((NBTTagString) tag).getString();
             if (text.length() > MAX_STRING) {
-                text = text.substring(0, MAX_STRING) + "…(+" + (text.length() - MAX_STRING) + " chars)";
+                int end = cutAt(text, 0, MAX_STRING);
+                budget.cut(text.length(), end);
+                text = text.substring(0, end);
             }
             budget.left -= text.length() + 2;
             return new JsonPrimitive(text);
@@ -156,6 +230,7 @@ public final class NbtJson {
         if (tag instanceof NBTTagByteArray) {
             byte[] values = ((NBTTagByteArray) tag).getByteArray();
             if (values.length > MAX_ELEMENTS || !fits(budget, values.length, 4)) {
+                budget.cut(values.length, 0);
                 return elided("byte[]", values.length);
             }
             JsonArray json = new JsonArray();
@@ -167,6 +242,7 @@ public final class NbtJson {
         if (tag instanceof NBTTagIntArray) {
             int[] values = ((NBTTagIntArray) tag).getIntArray();
             if (values.length > MAX_ELEMENTS || !fits(budget, values.length, 8)) {
+                budget.cut(values.length, 0);
                 return elided("int[]", values.length);
             }
             JsonArray json = new JsonArray();
@@ -179,6 +255,7 @@ public final class NbtJson {
             long[] values = longs((NBTTagLongArray) tag);
             if (values != null) {
                 if (values.length > MAX_ELEMENTS || !fits(budget, values.length, 16)) {
+                    budget.cut(values.length, 0);
                     return elided("long[]", values.length);
                 }
                 JsonArray json = new JsonArray();
@@ -259,6 +336,24 @@ public final class NbtJson {
         catch (ReflectiveOperationException | RuntimeException e) {
             return null;
         }
+    }
+
+    private static String typeName(NBTBase tag) {
+        return tag instanceof NBTTagCompound ? "compound" : tag instanceof NBTTagList ? "list"
+            : tag instanceof NBTTagString ? "string" : tag instanceof NBTTagByteArray ? "byte[]"
+            : tag instanceof NBTTagIntArray ? "int[]" : tag instanceof NBTTagLongArray ? "long[]" : "number";
+    }
+
+    private static int length(NBTBase tag) {
+        if (tag instanceof NBTTagLongArray) {
+            long[] values = longs((NBTTagLongArray) tag);
+            return values == null ? 0 : values.length;
+        }
+        return tag instanceof NBTTagCompound ? ((NBTTagCompound) tag).getSize()
+            : tag instanceof NBTTagList ? ((NBTTagList) tag).tagCount()
+            : tag instanceof NBTTagString ? ((NBTTagString) tag).getString().length()
+            : tag instanceof NBTTagByteArray ? ((NBTTagByteArray) tag).getByteArray().length
+            : tag instanceof NBTTagIntArray ? ((NBTTagIntArray) tag).getIntArray().length : 1;
     }
 
     private static JsonObject elided(String type, int length) {

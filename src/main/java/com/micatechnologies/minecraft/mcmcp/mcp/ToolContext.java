@@ -48,6 +48,40 @@ public class ToolContext {
         gameTaskObserver = observer;
     }
 
+    /** Runs once a call's handler has returned, off the game thread, and may add to its result (#266). */
+    public interface WriteFinisher {
+
+        ToolResult finish(ToolContext context, ToolResult result);
+    }
+
+    @Nullable
+    private static volatile WriteFinisher writeFinisher;
+
+    public static void setWriteFinisher(@Nullable WriteFinisher finisher) {
+        writeFinisher = finisher;
+    }
+
+    /**
+     * What is left to do once the handler of a whole call, or of one part of a job, has returned: lighting
+     * the cells it wrote beside chunks that were not loaded, a word about storage. Never fails a call that
+     * worked.
+     */
+    public ToolResult finishWrite(ToolResult result) {
+        WriteFinisher finisher = writeFinisher;
+        return finisher == null ? result : finisher.finish(this, result);
+    }
+
+    /**
+     * The cells this call wrote whose light was not spread. Shared with every {@link #forPart} context, so
+     * they are lit once, when the whole call is done.
+     */
+    private com.micatechnologies.minecraft.mcmcp.regions.LightEdges lightEdges =
+        new com.micatechnologies.minecraft.mcmcp.regions.LightEdges();
+
+    public com.micatechnologies.minecraft.mcmcp.regions.LightEdges lightEdges() {
+        return lightEdges;
+    }
+
     /** Distinct step kinds {@link #noteTiming} keeps; the journal line must stay small. */
     private static final int MAX_TIMING_KINDS = 16;
 
@@ -130,6 +164,7 @@ public class ToolContext {
      */
     public void shareFailureDetails(ToolContext whole) {
         this.failureDetails = whole.failureDetails;
+        this.lightEdges = whole.lightEdges;
     }
 
     /** A copy of what {@link #noteFailureDetail} was told; empty when nothing was. */
@@ -441,13 +476,21 @@ public class ToolContext {
         }
         final GameTaskObserver observer = gameTaskObserver;
         final Principal principal = getPrincipal();
-        Callable<T> observed = observer == null ? task : () -> {
-            observer.enter(principal);
+        final com.micatechnologies.minecraft.mcmcp.regions.LightEdges edges = lightEdges;
+        Callable<T> observed = () -> {
+            com.micatechnologies.minecraft.mcmcp.regions.LightEdges before =
+                com.micatechnologies.minecraft.mcmcp.regions.LightEdges.enter(edges);
+            if (observer != null) {
+                observer.enter(principal);
+            }
             try {
                 return task.call();
             }
             finally {
-                observer.exit();
+                if (observer != null) {
+                    observer.exit();
+                }
+                com.micatechnologies.minecraft.mcmcp.regions.LightEdges.exit(before);
             }
         };
         @SuppressWarnings("unchecked")
@@ -688,6 +731,16 @@ public class ToolContext {
         return forPart(partArguments, base, total, null);
     }
 
+    /** How many cells a write puts down in its next step: {@code most}, or fewer for a paced job (#270). */
+    public int writeBatch(int most) {
+        return most;
+    }
+
+    /** How long a write's next step runs, where it is cut by the clock: {@code most}, or less for a paced job. */
+    public long writeSliceNanos(long most) {
+        return most;
+    }
+
     /**
      * As {@link #forPart(JsonObject, double, double)}, with each of the part's progress messages
      * prefixed by {@code messagePrefix} — which part is speaking, for someone watching the whole.
@@ -715,9 +768,20 @@ public class ToolContext {
             public void awaitBudget(long millis, String message) {
                 whole.awaitBudget(millis, message);
             }
+
+            @Override
+            public int writeBatch(int most) {
+                return whole.writeBatch(most);
+            }
+
+            @Override
+            public long writeSliceNanos(long most) {
+                return whole.writeSliceNanos(most);
+            }
         };
         part.timings = timings;
         part.failureDetails = failureDetails;
+        part.lightEdges = lightEdges;
         part.caller = caller;
         // The same hold owner too: a job's piece of a tiled read is charged to the job, as the room it
         // was cut to was.

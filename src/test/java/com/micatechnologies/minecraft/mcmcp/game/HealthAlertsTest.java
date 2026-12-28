@@ -90,6 +90,13 @@ class HealthAlertsTest {
     }
 
     @Test
+    void anAlertNamesTheLongTickThatCausedIt() {
+        String text = HealthAlerts.message(ServerLoad.Level.THROTTLED, 60.0D, 12.0D, 40.0D, 0L,
+            "a 2.1 s tick, 1.9 s of it saving the world", null, null);
+        assertTrue(text.contains("a 2.1 s tick, 1.9 s of it saving the world"), text);
+    }
+
+    @Test
     void anAlertGivesTheRealTpsWhenItIsKnownSinceTheMeanTickCannotSeeTheGaps() {
         String paused = HealthAlerts.message(ServerLoad.Level.PAUSED, 0.2D, 3.3D, 40.0D, 0L, null, null);
         assertTrue(paused.contains("mean tick 0.2 ms, real TPS 3.3, heap 40%"), paused);

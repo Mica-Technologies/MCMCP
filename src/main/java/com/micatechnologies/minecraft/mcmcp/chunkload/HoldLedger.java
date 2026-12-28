@@ -66,6 +66,9 @@ public final class HoldLedger {
          */
         private final Map<Long, java.util.TreeSet<Integer>> cubes = new HashMap<>();
 
+        /** When a waiting job last asked to keep this hold ({@link HoldLedger#renewCalls}), or 0. */
+        private long renewedMillis;
+
         /** How many cubes MCMCP loaded that this hold carries. */
         public int cubesLoaded() {
             int count = 0;
@@ -94,7 +97,7 @@ public final class HoldLedger {
          * its lease.
          */
         public long expiresAtMillis() {
-            return temporary ? createdMillis + maxMillis : Math.min(lastUsedMillis + idleMillis, createdMillis + maxMillis);
+            return temporary ? Math.max(createdMillis, renewedMillis) + maxMillis : Math.min(lastUsedMillis + idleMillis, createdMillis + maxMillis);
         }
 
         /** Whether this is a temporary hold whose call has been over for longer than its release takes. */
@@ -832,6 +835,18 @@ public final class HoldLedger {
      * here; it is listed only once its call is known to be over, or at its lease, both of which mean it
      * was never given back (#132).
      */
+    /**
+     * Starts the lease of {@code caller}'s own running calls afresh: a job waiting part way for the server
+     * to recover is not a call that hung, and its write would go on into chunks that were let go (#270).
+     */
+    public void renewCalls(String caller, long nowMillis) {
+        for (Hold hold : holds.values()) {
+            if (hold.temporary && hold.caller.equals(caller) && !hold.callGone(nowMillis)) {
+                hold.renewedMillis = nowMillis;
+            }
+        }
+    }
+
     public List<String> expired(long nowMillis) {
         List<String> ids = new ArrayList<>();
         for (Hold hold : holds.values()) {

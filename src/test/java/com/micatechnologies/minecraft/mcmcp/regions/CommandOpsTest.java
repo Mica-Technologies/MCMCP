@@ -97,6 +97,24 @@ class CommandOpsTest {
     }
 
     @Test
+    void aSectionLeftPartWayGoesOnFromTheNextCellAndVisitsEachOnce() {
+        CellOverlay overlay = new CellOverlay();
+        for (int x = 0; x < 16; x++) {
+            overlay.set(x, 3, 7, x + 1);
+        }
+        SectionKey key = overlay.sectionsBottomUp().get(0);
+        List<Integer> seen = new ArrayList<>();
+        int calls = 0;
+        for (int at = 0; at < CellOverlay.SECTION_CELLS; calls++) {
+            int before = seen.size();
+            at = overlay.visit(key, at, () -> seen.size() - before >= 5, (x, y, z, v) -> seen.add(v));
+        }
+        assertEquals(16, seen.size());
+        assertEquals(16, new java.util.HashSet<>(seen).size());
+        assertEquals(4, calls);
+    }
+
+    @Test
     void anOverlayKeepsTwoCellsApartHoweverFarApartInYTheyAre() {
         // A packed section key kept 12 bits of section y; a cell key kept 12 bits of y. Neither does now (#253).
         CellOverlay overlay = new CellOverlay();

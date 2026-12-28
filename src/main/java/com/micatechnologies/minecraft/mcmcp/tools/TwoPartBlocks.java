@@ -190,6 +190,16 @@ final class TwoPartBlocks {
         return isSecondHalf(state) ? pos.down() : pos.up();
     }
 
+    /** Where a state's other half is, as {dx, dy, dz}, when the bulk writes treat it as a pair; else null. */
+    @Nullable
+    static int[] otherHalf(@Nullable IBlockState state) {
+        if (state == null || verdict(state) != TwoPartRule.Verdict.PAIR) {
+            return null;
+        }
+        BlockPos other = partnerPos(state, BlockPos.ORIGIN);
+        return new int[] {other.getX(), other.getY(), other.getZ()};
+    }
+
     /** The second half that goes with a first half, when none is given. */
     static IBlockState derivedSecondHalf(IBlockState first) {
         if (first.getBlock() instanceof BlockBed) {
@@ -216,14 +226,19 @@ final class TwoPartBlocks {
         int partnersWritten;
         int oldPartnersCleared;
 
-        /** Whether this writer put a second half at {@code pos} while writing its first half. */
+        /** Whether this writer put, or kept, a second half at {@code pos} while writing its first half. */
         boolean wrotePartnerAt(BlockPos pos) {
-            return changedPartners.contains(cellKey(pos));
+            return changedPartners.contains(cellKey(pos)) || keptPartners.contains(cellKey(pos));
         }
+        /** Second halves left standing for a first half given without one. */
+        private final java.util.Set<CellKey> keptPartners = new java.util.HashSet<>();
         /** False when the caller asked for every cell to be written as given (pairTwoPart: false). */
         boolean pairing = true;
         /** Second halves made up rather than given, the first few by position: a caller can check them. */
         final JsonArray derivedAt = new JsonArray();
+        /** Second halves given with no first half in the write or the world, the first few by position (#271). */
+        final JsonArray loneAt = new JsonArray();
+        int loneSecondHalves;
         /** Blocks with an upper/top flag and no other sign of being two cells, written as given (#130). */
         private final Set<String> suspected = new LinkedHashSet<>();
         int suspectedCells;
@@ -276,6 +291,13 @@ final class TwoPartBlocks {
                         ? Outcome.DONE_BY_PARTNER : Outcome.UNCHANGED;
                 }
                 // A second half on its own: written quietly, and left to whoever places its first half.
+                if (!world.isBlockLoaded(otherPos) || world.getBlockState(otherPos).getBlock() != state.getBlock()
+                    || isSecondHalf(world.getBlockState(otherPos))) {
+                    loneSecondHalves++;
+                    if (loneAt.size() < LISTED) {
+                        loneAt.add(GameJson.blockPos(pos));
+                    }
+                }
                 return set(world, pos, state, recorder) ? Outcome.WRITTEN : unchangedOrFailed(world, pos, state);
             }
             IBlockState other = partner;
@@ -284,6 +306,14 @@ final class TwoPartBlocks {
                 IBlockState fromWrite = given.get(cellKey(otherPos));
                 derived = fromWrite == null || !isSecondHalf(fromWrite) || fromWrite.getBlock() != state.getBlock();
                 other = derived ? derivedSecondHalf(state) : fromWrite;
+                if (derived) {
+                    IBlockState standing = standingSecondHalf(world, pos, otherPos, state);
+                    if (standing != null) {
+                        other = standing;
+                        derived = false;
+                        keptPartners.add(cellKey(otherPos));
+                    }
+                }
             }
             if (!world.isBlockLoaded(otherPos) || !WorldHeight.of(world).contains(otherPos.getY())) {
                 return Outcome.FAILED;
@@ -316,6 +346,27 @@ final class TwoPartBlocks {
                 SkyLight.notifyLoaded(world, otherPos, other.getBlock(), true);
             }
             return firstChanged || secondChanged ? Outcome.WRITTEN : Outcome.UNCHANGED;
+        }
+
+        /**
+         * The second half already in the world that goes with a first half given without one (#271): the
+         * one this first half already stands with, or one left there without its first half, as when a
+         * longer write was sent in pieces and an earlier piece ended between the two. Made up instead, it
+         * lost what only the second half stores, a door's hinge. Null when the one there belongs to another
+         * first half, which this write replaces.
+         */
+        @Nullable
+        private IBlockState standingSecondHalf(World world, BlockPos pos, BlockPos otherPos, IBlockState state) {
+            if (!world.isBlockLoaded(otherPos) || !WorldHeight.of(world).contains(otherPos.getY())) {
+                return null;
+            }
+            IBlockState standing = world.getBlockState(otherPos);
+            if (standing.getBlock() != state.getBlock() || !isSecondHalf(standing)
+                || !partnerPos(standing, otherPos).equals(pos)) {
+                return null;
+            }
+            IBlockState here = world.getBlockState(pos);
+            return here == state || here.getBlock() != state.getBlock() || isSecondHalf(here) ? standing : null;
         }
 
         /**
@@ -374,6 +425,14 @@ final class TwoPartBlocks {
             JsonObject pairs = json.getAsJsonObject("pairs");
             if (pairs != null && derivedAt.size() > 0) {
                 pairs.add("derivedAt", derivedAt);
+            }
+            if (loneSecondHalves > 0) {
+                if (pairs == null) {
+                    pairs = new JsonObject();
+                    json.add("pairs", pairs);
+                }
+                pairs.addProperty("loneSecondHalves", loneSecondHalves);
+                pairs.add("loneAt", loneAt);
             }
             if (suspectedCells > 0) {
                 if (pairs == null) {

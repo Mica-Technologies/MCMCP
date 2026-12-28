@@ -103,6 +103,27 @@ final class SkyLight {
     }
 
     private static boolean setWithLight(World world, BlockPos pos, IBlockState state, int flags) {
+        com.micatechnologies.minecraft.mcmcp.regions.LightEdges edges = world.isRemote ? null
+            : com.micatechnologies.minecraft.mcmcp.regions.LightEdges.current();
+        if (edges == null || !world.isBlockLoaded(pos) || WorldHeight.isCubic(world)) {
+            return setRepairingSky(world, pos, state, flags);
+        }
+        int before = world.getBlockState(pos).getLightValue(world, pos);
+        boolean changed = setRepairingSky(world, pos, state, flags);
+        // What the light update inside the write asks first: with a chunk within 16 blocks not loaded it
+        // does nothing at all, and the light ends at the border for good (#266).
+        if (changed && world.getBlockState(pos).getLightValue(world, pos) != before) {
+            if (world.isAreaLoaded(pos, 16, false)) {
+                edges.remove(world.provider.getDimension(), pos.getX(), pos.getY(), pos.getZ());
+            }
+            else {
+                edges.add(world.provider.getDimension(), pos.getX(), pos.getY(), pos.getZ());
+            }
+        }
+        return changed;
+    }
+
+    private static boolean setRepairingSky(World world, BlockPos pos, IBlockState state, int flags) {
         // A cubic world (#248) lights its own cubes, and leaves the chunk's sections this repairs unused.
         if (!world.provider.hasSkyLight() || pos.getY() < 0 || pos.getY() > 255 || !world.isBlockLoaded(pos)
             || WorldHeight.isCubic(world)) {

@@ -273,6 +273,10 @@ public final class PerformanceTools {
                 }
                 else {
                     json.add("serverHealth", serverThreadHealth());
+                    JsonObject storage = StorageWatch.SERVER.toJson(System.currentTimeMillis());
+                    if (storage != null) {
+                        json.add("mcmcpFiles", storage);
+                    }
                 }
                 return ToolResult.structured(json);
             })
@@ -770,7 +774,8 @@ public final class PerformanceTools {
                 + "'dimensions' splits the last 100 ticks by dimension, and says entitiesTicking: false, with "
                 + "entitiesTickingReason idleCutoff (no player or forced chunk) or suppressed (another mod "
                 + "cancels the update), for one whose entities are not ticking: healthy TPS there does not "
-                + "mean its machines are running.")
+                + "mean its machines are running. 'lastHitch' is the last tick over 500 ms and its cause "
+                + "(autosave, chunkLoading), 'tileEntities' the loaded count per dimension.")
             .schema(JsonSchema.noArguments())
             .serverOnly()
             .readOnly()
@@ -797,6 +802,11 @@ public final class PerformanceTools {
                         return dimensionTickTimes(requireServer());
                     }
                 }));
+                json.add("tileEntities", context.onGameThread(ServerTickRecorder::tileEntities));
+                JsonObject hitch = com.micatechnologies.minecraft.mcmcp.perf.HitchLog.SERVER.toJson(now, 300_000_000_000L);
+                if (hitch != null) {
+                    json.add("lastHitch", hitch);
+                }
                 // What MCMCP itself is holding loaded, so its share of a lag spike can be told apart.
                 final String onlyCaller = context.getPrincipal().isCompanion()
                     ? com.micatechnologies.minecraft.mcmcp.chunkload.ChunkLoadGovernor.callerOf(context.getPrincipal())

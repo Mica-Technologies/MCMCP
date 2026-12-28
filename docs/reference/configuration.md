@@ -450,8 +450,8 @@ its own. `/mcmcp companion allow|revoke` edits this list for you.
 `string list` · default empty
 
 Players who may replace, export and regenerate whole chunks through the companion
-(`server_import_regions`, `server_export_regions`, `server_regen_chunks`, `game_put_file`), one UUID
-per line. A name is accepted too, and is turned into a UUID when the server starts. An empty list
+(`server_import_regions`, `server_export_regions`, `server_regen_chunks`, `game_put_file`), and list
+and remove their own exports (`server_list_exports`, `server_remove_export`), one UUID per line. A name is accepted too, and is turned into a UUID when the server starts. An empty list
 means nobody. A player must also be on `allowedPlayers`. A permission mod granting
 `mcmcp.companion.regions` works as well. `/mcmcp companion regions allow|revoke` edits this list for
 you.
@@ -616,6 +616,13 @@ are looser than chunk loading's own thresholds ([`chunks`](#chunks) `throttleMsp
 refusing its agents' writes would cost far more than loading a chunk later.
 [`game_health`](tools.md#game_health) shows the state as `serverHealth`.
 
+**One long tick on its own is forgiven.** A tick over half a second with nothing like it in the 30
+seconds before, such as an autosave, is left out of the mean tick time and the real TPS the state is
+measured from, so it does not refuse writes for the ten seconds after it. A second one within 30
+seconds counts, and so does any tick over 5 seconds, a slowdown that lasts, high heap and a stall.
+Chunk loading's own thresholds still count every tick. An alert that follows a long tick names it and
+what it was: `Just before: a 2.1 s tick, 1.9 s of it saving the world`.
+
 ### `holdJobsMspt`
 
 `integer` 10–2000 · default `60`
@@ -642,6 +649,31 @@ in the last 5 seconds, by the wall clock, a second. `0` turns it off.
 
 Real TPS below which calls that change the world are refused before they run, as for
 `refuseWritesMspt`. `0` turns it off.
+
+### `fastTileEntityList`
+
+`boolean` · default `true`
+
+Replaces each server world's list of loaded tile entities with one that looks an entry up in a set.
+Vanilla scans the whole list for every tile entity added while tile entities tick. With tens of
+thousands loaded, a chunk full of them arriving during that costs seconds of one tick. The list is
+otherwise the same, in the same order. It is put in place as a world loads, so a change needs a
+server restart. A world whose list another mod has already replaced is left alone.
+
+### `storageWarnMegabytes`
+
+`integer` 0–1048576 · default `2048`
+
+Once MCMCP's own files in this game's folder (undo points, region exports and backups, uploads,
+dumps, screenshots it named) take this much, a call that adds more carries a
+[`storageWarning`](tools.md#storage-warnings). Nothing is ever deleted by this. `0` turns it off.
+
+### `storageWarnFreePercent`
+
+`integer` 0–50 · default `5`
+
+The same warning when less than this share of the disk is free, whatever MCMCP's own files take.
+`0` turns it off.
 
 ### `stallDumpSeconds`
 

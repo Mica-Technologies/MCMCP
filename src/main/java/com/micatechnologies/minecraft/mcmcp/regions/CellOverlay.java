@@ -104,19 +104,36 @@ public final class CellOverlay {
         }
     }
 
+    /** Cells in a section: where {@link #visit(SectionKey, int, java.util.function.BooleanSupplier, Visitor)} ends. */
+    public static final int SECTION_CELLS = 4096;
+
     /** Visits one section's touched cells, bottom layer first. */
     public void visit(SectionKey sectionKey, Visitor visitor) {
+        visit(sectionKey, 0, () -> false, visitor);
+    }
+
+    /**
+     * Visits one section's touched cells from index {@code from}, bottom layer first, until {@code stop},
+     * which is asked after each cell visited.
+     *
+     * @return the index to go on from, or {@link #SECTION_CELLS} when the section is done
+     */
+    public int visit(SectionKey sectionKey, int from, java.util.function.BooleanSupplier stop, Visitor visitor) {
         int[] section = sections.get(sectionKey);
         if (section == null) {
-            return;
+            return SECTION_CELLS;
         }
         int baseX = sectionKey.x << 4;
         int baseY = sectionKey.y << 4;
         int baseZ = sectionKey.z << 4;
-        for (int i = 0; i < 4096; i++) {
+        for (int i = from; i < SECTION_CELLS; i++) {
             if (section[i] != 0) {
                 visitor.visit(baseX + (i & 15), baseY + (i >> 8), baseZ + ((i >> 4) & 15), section[i]);
+                if (stop.getAsBoolean()) {
+                    return i + 1;
+                }
             }
         }
+        return SECTION_CELLS;
     }
 }

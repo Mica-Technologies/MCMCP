@@ -57,6 +57,13 @@ public final class ServerHealthNotices {
     /** The operators' connections as of the last tick that refreshed them. Written by the server thread. */
     private static volatile List<NetHandlerPlayServer> operators = Collections.emptyList();
 
+    /** Who is online, by name, as of the last second. For a job's pace, read off the server thread. */
+    private static volatile List<String> onlineNames = Collections.emptyList();
+
+    public static List<String> onlineNames() {
+        return onlineNames;
+    }
+
     private static boolean registered;
     private static int ticks;
 
@@ -75,6 +82,7 @@ public final class ServerHealthNotices {
     public static void serverStopping() {
         ALERTS.reset();
         operators = Collections.emptyList();
+        onlineNames = Collections.emptyList();
     }
 
     /**
@@ -91,7 +99,8 @@ public final class ServerHealthNotices {
             return;
         }
         final String text = HealthAlerts.message(level, ServerLoad.meanMspt(), ServerLoad.realTps(), ServerLoad.heapPercent(),
-            ServerLoad.stalledForMillis() / 1000L, topCaller(nowMillis),
+            ServerLoad.stalledForMillis() / 1000L, level == ServerLoad.Level.STALLED ? null : recentHitch(),
+            topCaller(nowMillis),
             level == ServerLoad.Level.STALLED ? ServerLoad.lastStallDump() : null);
         final JsonObject health = ServerLoad.toJson();
         final boolean chat = ALERTS.toChat(level, mcmcpActive(nowMillis));
@@ -141,6 +150,17 @@ public final class ServerHealthNotices {
         }
     }
 
+    /** The least of a tick, in milliseconds, a caller must take to be named beside a slow server. */
+    static final double WORTH_NAMING_MS = 5.0D;
+
+    /** The long tick behind this change, described, or null when none ended in the last few seconds. */
+    @Nullable
+    private static String recentHitch() {
+        com.micatechnologies.minecraft.mcmcp.perf.HitchLog.Hitch hitch =
+            com.micatechnologies.minecraft.mcmcp.perf.HitchLog.SERVER.recent(System.nanoTime(), 10_000_000_000L);
+        return hitch == null ? null : hitch.describe();
+    }
+
     /** How long after its last call or job MCMCP still counts as having something going. */
     static final long ACTIVE_WINDOW_MILLIS = 60_000L;
 
@@ -160,9 +180,10 @@ public final class ServerHealthNotices {
      */
     @Nullable
     private static String topCaller(long nowMillis) {
-        String spending = ServerTaskPump.topCaller();
-        if (spending != null && ServerLoad.level() != ServerLoad.Level.STALLED) {
-            return spending;
+        if (ServerLoad.level() != ServerLoad.Level.STALLED) {
+            // A call that takes next to nothing of the tick is not why the server is slow, and naming it
+            // sent people looking at MCMCP for an autosave (#269).
+            return ServerTaskPump.topCallerMillis() >= WORTH_NAMING_MS ? ServerTaskPump.topCaller() : null;
         }
         ToolActivity.RunningCall oldest = null;
         for (ToolActivity.RunningCall call : ToolActivity.running()) {
@@ -191,13 +212,16 @@ public final class ServerHealthNotices {
             }
             // Operators on a dedicated server; everyone in singleplayer, as EndpointNotices does.
             List<NetHandlerPlayServer> found = new ArrayList<>();
+            List<String> names = new ArrayList<>();
             for (EntityPlayerMP player : server.getPlayerList().getPlayers()) {
+                names.add(player.getName());
                 if (player.connection != null && (!server.isDedicatedServer()
                     || server.getPlayerList().canSendCommands(player.getGameProfile()))) {
                     found.add(player.connection);
                 }
             }
             operators = Collections.unmodifiableList(found);
+            onlineNames = Collections.unmodifiableList(names);
             poll(System.currentTimeMillis());
         }
     }
