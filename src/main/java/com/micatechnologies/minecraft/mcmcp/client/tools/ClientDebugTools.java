@@ -11,6 +11,7 @@ import com.micatechnologies.minecraft.mcmcp.chunkload.ChunkKeys;
 import com.micatechnologies.minecraft.mcmcp.client.ChunkRenderHealth;
 import com.micatechnologies.minecraft.mcmcp.client.ClientActivityBanner;
 import com.micatechnologies.minecraft.mcmcp.client.ClientCamera;
+import com.micatechnologies.minecraft.mcmcp.client.FrameCapture;
 import com.micatechnologies.minecraft.mcmcp.client.RemoteCamera;
 import com.micatechnologies.minecraft.mcmcp.client.TileEntityCoverage;
 import com.micatechnologies.minecraft.mcmcp.client.ClientChatRecorder;
@@ -188,6 +189,8 @@ public final class ClientDebugTools {
                     "With bringPlayer: the leaseToken of a lease on this player you already hold (a pipeline's "
                     + "player block, a script's agent): the trip runs under it instead of taking its own.")
                 .string("agent", com.micatechnologies.minecraft.mcmcp.mcp.CallerId.AGENT_ARGUMENT)
+                .bool("notifyMods", "Save through the game, so other mods' screenshot handlers run too (one "
+                    + "may copy it to the person's clipboard). Default false.")
                 .property("burst", Json.obj("type", "object"))
                 .property("views", viewsSchema())
                 .array("crop", "Keep only [x, y, width, height] of the frame: pixels, or fractions of it "
@@ -244,6 +247,7 @@ public final class ClientDebugTools {
 
                 final String requestedName = context.getString("name", null);
                 final boolean inline = context.getBoolean("inline", false);
+                final boolean notifyMods = context.getBoolean("notifyMods", false);
                 final int maxDimension = context.getBoundedInt("max_dimension",
                     ScreenshotImages.DEFAULT_MAX_DIMENSION,
                     ScreenshotImages.MIN_MAX_DIMENSION, ScreenshotImages.PROVIDER_CEILING);
@@ -254,7 +258,7 @@ public final class ClientDebugTools {
                         + "path separators.");
                 }
 
-                // The whole capture happens on the client thread: ScreenShotHelper reads pixels back
+                // The whole capture happens on the client thread: it reads pixels back
                 // out of the framebuffer, which needs the GL context that only that thread holds.
                 final JsonObject view;
                 final JsonObject capture;
@@ -275,7 +279,7 @@ public final class ClientDebugTools {
                         capture = context.onGameThread(new Callable<JsonObject>() {
                             @Override
                             public JsonObject call() {
-                                return captureScreenshot(fileName);
+                                return captureScreenshot(fileName, notifyMods);
                             }
                         });
                     }
@@ -391,7 +395,7 @@ public final class ClientDebugTools {
                                         if (drawn == 0) {
                                             view.addProperty("blank", true);
                                         }
-                                        return captureScreenshot(fileName);
+                                        return captureScreenshot(fileName, notifyMods);
                                     }
                                     finally {
                                         ClientCamera.restore();
@@ -465,7 +469,7 @@ public final class ClientDebugTools {
                 }
                 final String savedPath = capture.get("path").getAsString();
                 File file = new File(savedPath);
-                if (!file.isFile() || capture.has("stale")) {
+                if (!file.isFile() || capture.has("reason")) {
                     // Never "saved" when nothing was written. The text used to say so regardless,
                     // and only exists=false in the structured half disagreed — a model reading the
                     // text believed it had a frame (#29).
@@ -673,21 +677,6 @@ public final class ClientDebugTools {
     private static final long WORLD_CHANGE_RETRY_MILLIS = 2000L;
 
     /**
-     * Saves the last rendered frame as {@code screenshots/<fileName>}. Client thread only.
-     *
-     * <p>Goes through {@code ScreenShotHelper.saveScreenshot} first, because that is what fires
-     * Forge's {@code ScreenshotEvent} and a mod may legitimately act on it. But that method never
-     * throws: every failure, and a mod cancelling the save, comes back only as the chat component it
-     * returns — which this used to discard, and so reported "saved" for a file that did not exist.
-     * When the file is missing afterwards this writes the frame itself, straight from the
-     * framebuffer, so neither a cancelling handler nor a broken helper can block a capture; the
-     * reason the helper failed is kept either way.
-     *
-     * @return {@code path}, plus {@code fallback} (why the direct write was needed),
-     *         {@code redirected} (a handler aimed the save elsewhere) or {@code reason} (why there is
-     *         no file at all)
-     */
-    /**
      * The warning for a frame that drew no terrain ({@code view.blank}): what the view's own counts say
      * about why, so the reader does not have to look for it. Built from fields the view already has.
      */
@@ -716,7 +705,23 @@ public final class ClientDebugTools {
         return text.toString();
     }
 
-    private static JsonObject captureScreenshot(String fileName) {
+    /**
+     * Saves the last rendered frame as {@code screenshots/<fileName>}. Client thread only.
+     *
+     * <p>Read and written here, past the game's screenshot code, so Forge's {@code ScreenshotEvent} is
+     * not posted: a mod that handles it handles the person's own screenshots, and LoliASM's copied each
+     * of an agent's over whatever was on the clipboard (#265).
+     *
+     * <p>{@code notifyMods} goes through {@code ScreenShotHelper.saveScreenshot} first. That method never
+     * throws: every failure, and a mod cancelling the save, comes back only as the chat component it
+     * returns. When the file is missing afterwards the frame is written here after all, and the reason
+     * the helper failed is kept.
+     *
+     * @return {@code path}, plus {@code fallback} (why the game's own save did not do),
+     *         {@code redirected} (a handler aimed the save elsewhere) or {@code reason} (why there is
+     *         no file at all)
+     */
+    private static JsonObject captureScreenshot(String fileName, boolean notifyMods) {
         Minecraft mc = Minecraft.getMinecraft();
         File gameDirectory = McmcpPaths.gameDirectory();
         File target = canonical(new File(new File(gameDirectory, "screenshots"), fileName));
@@ -729,60 +734,61 @@ public final class ClientDebugTools {
         final long leftoverModified = leftover ? target.lastModified() : 0L;
         final long leftoverLength = leftover ? target.length() : 0L;
 
-        ScreenshotOutcome.reset();
-        ITextComponent reply = ScreenShotHelper.saveScreenshot(gameDirectory, fileName,
-            mc.displayWidth, mc.displayHeight, mc.getFramebuffer());
-
         JsonObject json = new JsonObject();
-        File written = ScreenshotOutcome.getFile();
-        if (!ScreenshotOutcome.wasCancelled() && written != null && written.isFile()
-            && !canonical(written).equals(target)) {
-            json.addProperty("path", written.getAbsolutePath());
-            json.addProperty("redirected", true);
-            return json;
+        String why = null;
+        if (notifyMods) {
+            ScreenshotOutcome.reset();
+            ITextComponent reply = ScreenShotHelper.saveScreenshot(gameDirectory, fileName,
+                mc.displayWidth, mc.displayHeight, mc.getFramebuffer());
+            File written = ScreenshotOutcome.getFile();
+            if (!ScreenshotOutcome.wasCancelled() && written != null && written.isFile()
+                && !canonical(written).equals(target)) {
+                json.addProperty("path", written.getAbsolutePath());
+                json.addProperty("redirected", true);
+                return json;
+            }
+            json.addProperty("path", target.getAbsolutePath());
+            if (target.isFile()
+                && !(leftover && target.lastModified() == leftoverModified && target.length() == leftoverLength)) {
+                return json;
+            }
+
+            if (ScreenshotOutcome.wasCancelled()) {
+                String message = ScreenshotOutcome.getCancelMessage();
+                why = "a mod cancelled the save" + (message == null ? "" : " (\"" + message + "\")");
+            } else if (!ScreenshotOutcome.wasSeen()) {
+                why = "the capture failed before it could be saved"
+                    + (reply == null ? "" : " (\"" + reply.getUnformattedText() + "\")");
+            } else {
+                why = "the game reported \"" + (reply == null ? "nothing" : reply.getUnformattedText())
+                    + "\"";
+            }
         }
+
         json.addProperty("path", target.getAbsolutePath());
-        if (target.isFile()
-            && !(leftover && target.lastModified() == leftoverModified && target.length() == leftoverLength)) {
-            return json;
-        }
-
-        String why;
-        if (ScreenshotOutcome.wasCancelled()) {
-            String message = ScreenshotOutcome.getCancelMessage();
-            why = "a mod cancelled the save" + (message == null ? "" : " (\"" + message + "\")");
-        } else if (!ScreenshotOutcome.wasSeen()) {
-            why = "the capture failed before it could be saved"
-                + (reply == null ? "" : " (\"" + reply.getUnformattedText() + "\")");
-        } else {
-            why = "the game reported \"" + (reply == null ? "nothing" : reply.getUnformattedText())
-                + "\"";
-        }
-
+        String before = why == null ? "" : "Saving it through the game failed: " + why + ". ";
         try {
-            BufferedImage image = ScreenShotHelper.createScreenshot(mc.displayWidth,
-                mc.displayHeight, mc.getFramebuffer());
+            BufferedImage image = FrameCapture.read();
             target.getParentFile().mkdirs();
             ImageIO.write(image, "png", target);
         } catch (Exception | LinkageError e) {
-            json.addProperty("reason", "Saving it through the game failed: " + why + ". Writing "
-                + "the frame directly failed too: " + e + ".");
+            json.addProperty("reason", before + "Writing the frame failed: " + e + ".");
             return json;
         }
         if (!target.isFile()) {
-            json.addProperty("reason", "Saving it through the game failed: " + why + ", and the "
-                + "direct write produced no file either.");
+            json.addProperty("reason", before + "Writing the frame produced no file.");
             return json;
         }
         if (leftover && target.lastModified() == leftoverModified && target.length() == leftoverLength) {
             // The earlier file of this name is still there, unchanged: say so rather than return it.
             json.addProperty("stale", true);
-            json.addProperty("reason", "Saving it through the game failed: " + why + ", and the file already "
-                + "there under this name could be neither replaced nor deleted, so it is an EARLIER frame. Use "
-                + "another name.");
+            json.addProperty("reason", before + "The file already there under this name could be neither replaced "
+                + "nor deleted, so it is an EARLIER frame. Use another name.");
             return json;
         }
-        json.addProperty("fallback", why);
+        if (why != null) {
+            json.addProperty("fallback", why);
+        }
         return json;
     }
 
@@ -874,6 +880,9 @@ public final class ClientDebugTools {
             JsonObject args = new JsonObject();
             for (java.util.Map.Entry<String, JsonElement> entry : view.getAsJsonObject().entrySet()) {
                 args.add(entry.getKey(), entry.getValue());
+            }
+            if (context.has("notifyMods") && !args.has("notifyMods")) {
+                args.add("notifyMods", context.getArguments().get("notifyMods"));
             }
             shots.add(args);
         }

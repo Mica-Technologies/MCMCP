@@ -79,7 +79,10 @@ public final class ClientHumanInput {
 
         @SubscribeEvent(priority = EventPriority.HIGHEST)
         public void onMouse(InputEvent.MouseInputEvent event) {
-            seen();
+            // A raw click comes through the game's own queue, so nothing brackets it as synthetic.
+            if (!RawMouse.isOwnEvent()) {
+                seen();
+            }
         }
 
         @SubscribeEvent(priority = EventPriority.HIGHEST)

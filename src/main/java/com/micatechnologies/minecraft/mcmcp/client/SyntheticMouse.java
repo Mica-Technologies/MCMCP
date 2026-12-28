@@ -590,6 +590,21 @@ public final class SyntheticMouse {
         }
     }
 
+    /** Whether what {@code Mouse.isButtonDown} reads can be written, for {@link RawMouse}. */
+    static boolean canHoldButtons() {
+        return FIELD_BUTTONS != null && FIELD_BUTTONS.getType() == ByteBuffer.class && Mouse.isCreated();
+    }
+
+    /** Sets what {@code Mouse.isButtonDown} answers until the next poll. Client thread only. */
+    static void writeButton(int button, boolean down) {
+        try {
+            setButton(button, down);
+        }
+        catch (IllegalAccessException | RuntimeException e) {
+            Mcmcp.LOGGER.warn("MCMCP could not set LWJGL's mouse button state", e);
+        }
+    }
+
     private static void setButton(int button, boolean down) throws IllegalAccessException {
         if (FIELD_BUTTONS == null) {
             return;

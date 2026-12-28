@@ -53,6 +53,7 @@ public final class ClientInputScheduler {
             return;
         }
         MinecraftForge.EVENT_BUS.register(new ClientInputScheduler.Events());
+        MinecraftForge.EVENT_BUS.register(new RawMouse.Events());
         registered = true;
     }
 
@@ -90,7 +91,10 @@ public final class ClientInputScheduler {
      * Holds a keyboard key down where LWJGL reports it ({@link RawKeyboard}), for mods that poll
      * {@code Keyboard.isKeyDown} and never see a keybinding. No keybinding is pressed.
      *
-     * @param keyCode an LWJGL key code, 1 to 255
+     * <p>A negative code is a mouse button, as in a {@link KeyBinding}, and is a real click to the
+     * game ({@link RawMouse}), keybinding included. Its hold ends early when a screen opens.
+     *
+     * @param keyCode an LWJGL key code, 1 to 255, or a mouse button's keybinding code, -100 and up
      */
     public static CompletableFuture<Void> holdRaw(int keyCode, int delayTicks, int ticks) {
         return schedule(new PendingRelease(null, keyCode, Math.max(0, delayTicks), Math.max(1, ticks),
@@ -232,6 +236,7 @@ public final class ClientInputScheduler {
         public void onClientTickStart(TickEvent.ClientTickEvent event) {
             if (event.phase == TickEvent.Phase.START) {
                 RawKeyboard.reassert();
+                RawMouse.reassert();
                 SyntheticMouse.reassert();
             }
         }
@@ -241,6 +246,7 @@ public final class ClientInputScheduler {
         public void onRenderTickStart(TickEvent.RenderTickEvent event) {
             if (event.phase == TickEvent.Phase.START) {
                 RawKeyboard.reassert();
+                RawMouse.reassert();
                 SyntheticMouse.onFrame();
             }
         }
@@ -273,7 +279,7 @@ public final class ClientInputScheduler {
                         }
                         continue;
                     }
-                    if (--pending.remainingTicks > 0) {
+                    if (--pending.remainingTicks > 0 && !pending.cutShort()) {
                         continue;
                     }
                     pending.release();
@@ -310,6 +316,8 @@ public final class ClientInputScheduler {
         boolean direct;
         /** What scheduled it, for {@link #releaseTagged}; null for an ordinary hold. */
         Object tag;
+        /** The press of a raw mouse button, once it is down. */
+        RawMouseState.Press mousePress;
 
         PendingRelease(KeyBinding binding, int rawKeyCode, int delayTicks, int remainingTicks,
                        CompletableFuture<Void> future) {
@@ -320,8 +328,17 @@ public final class ClientInputScheduler {
             this.future = future;
         }
 
+        /** Whether this is a raw mouse button the game let go of already. */
+        boolean cutShort() {
+            return mousePress != null && mousePress.cut() != null;
+        }
+
         void press() {
             pressed = true;
+            if (binding == null && rawKeyCode < 0) {
+                mousePress = RawMouse.down(RawMouse.buttonOf(rawKeyCode));
+                return;
+            }
             if (binding == null) {
                 RawKeyboard.down(rawKeyCode);
                 return;
@@ -343,7 +360,10 @@ public final class ClientInputScheduler {
         }
 
         void release() {
-            if (binding == null) {
+            if (mousePress != null) {
+                RawMouse.up(mousePress);
+            }
+            else if (binding == null) {
                 RawKeyboard.up(rawKeyCode);
             }
             else if (direct) {

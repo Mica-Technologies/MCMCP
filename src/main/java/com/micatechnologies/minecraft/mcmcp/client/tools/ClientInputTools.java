@@ -10,6 +10,7 @@ import com.micatechnologies.minecraft.mcmcp.client.ClientHumanInput;
 import com.micatechnologies.minecraft.mcmcp.client.ClientKeepAwake;
 import com.micatechnologies.minecraft.mcmcp.client.KeyBindingPress;
 import com.micatechnologies.minecraft.mcmcp.client.RawKeyboard;
+import com.micatechnologies.minecraft.mcmcp.client.RawMouse;
 import com.micatechnologies.minecraft.mcmcp.client.WindowFocus;
 import com.micatechnologies.minecraft.mcmcp.json.ArgumentNames;
 import com.micatechnologies.minecraft.mcmcp.json.Json;
@@ -197,7 +198,8 @@ public final class ClientInputTools {
 
     /**
      * client_key with 'raw': holds keyboard keys in LWJGL's own state (#83). Named bindings resolve to
-     * the key they are bound to now; 'rawKeys' are LWJGL key names. Every key goes down together.
+     * the key or mouse button they are bound to now; 'rawKeys' are LWJGL key names, or MOUSE0 to MOUSE2.
+     * Every key goes down together. A mouse button's code is negative, as in a keybinding.
      */
     private static ToolResult holdRaw(ToolContext context, Set<String> bindingNames, List<String> rawNames)
         throws Exception {
@@ -217,13 +219,22 @@ public final class ClientInputTools {
         final Map<String, Integer> codes = new LinkedHashMap<>();
         for (String name : rawNames) {
             String upper = name.trim().toUpperCase(java.util.Locale.ROOT);
+            Integer button = RawMouse.parseName(name);
+            if (button != null) {
+                if (button < 0) {
+                    return ToolResult.error("'" + name + "' is not a mouse button. Use MOUSE0 (left), MOUSE1 "
+                        + "(right) or MOUSE2 (middle).");
+                }
+                codes.put(upper, RawMouse.keyCodeOf(button));
+                continue;
+            }
             if (upper.startsWith("KEY_")) {
                 upper = upper.substring(4);
             }
             int code = Keyboard.getKeyIndex(upper);
             if (code == Keyboard.KEY_NONE) {
                 return ToolResult.error("'" + name + "' is not an LWJGL key name. Examples: W, A, S, D, SPACE, "
-                    + "LSHIFT, LCONTROL, RETURN, UP, NUMPAD8, F, 1.");
+                    + "LSHIFT, LCONTROL, RETURN, UP, NUMPAD8, F, 1; or MOUSE0, MOUSE1, MOUSE2.");
             }
             codes.put(upper, code);
         }
@@ -235,17 +246,26 @@ public final class ClientInputTools {
             @Override
             public String call() {
                 ClientStateTools.requireInWorld();
-                if (!RawKeyboard.available()) {
-                    return "LWJGL's key state cannot be reached in this game, so raw holds are unavailable; "
-                        + "the game log says why.";
-                }
                 for (String name : bindingList) {
                     int code = binding(name).getKeyCode();
-                    if (code <= 0 || code >= 256) {
-                        return "'" + name + "' is bound to " + (code < 0 ? "a mouse button" : "no key")
-                            + ", which cannot be held raw. Name the keyboard key in 'rawKeys' instead.";
+                    if (code == 0 || code >= 256) {
+                        return "'" + name + "' is bound to no key, so it cannot be held raw. Name the key in "
+                            + "'rawKeys' instead.";
                     }
-                    codes.put(name + "=" + Keyboard.getKeyName(code), code);
+                    codes.put(name + "=" + (code < 0 ? "MOUSE" + RawMouse.buttonOf(code)
+                        : Keyboard.getKeyName(code)), code);
+                }
+                for (int code : codes.values()) {
+                    if (code < 0) {
+                        String why = RawMouse.refusal(RawMouse.buttonOf(code));
+                        if (why != null) {
+                            return why;
+                        }
+                    }
+                    else if (!RawKeyboard.available()) {
+                        return "LWJGL's key state cannot be reached in this game, so raw holds are unavailable; "
+                            + "the game log says why.";
+                    }
                 }
                 return null;
             }
@@ -265,10 +285,27 @@ public final class ClientInputTools {
                 });
             }
         });
+        final Set<Integer> buttons = new LinkedHashSet<>();
+        final Map<String, Integer> keyCodes = new LinkedHashMap<>();
+        for (Map.Entry<String, Integer> entry : codes.entrySet()) {
+            if (entry.getValue() < 0) {
+                buttons.add(RawMouse.buttonOf(entry.getValue()));
+            }
+            else {
+                keyCodes.put(entry.getKey(), entry.getValue());
+            }
+        }
         if (tag != null) {
-            return openHold(context, "raw " + String.join(" + ", codes.keySet()), ticks);
+            ToolResult open = openHold(context, "raw " + String.join(" + ", codes.keySet()), ticks);
+            if (!buttons.isEmpty()) {
+                open.getStructuredContent().add("mouse", rawMouseReports(context, buttons));
+            }
+            return open;
         }
         awaitHold(hold, ticks);
+        if (!buttons.isEmpty()) {
+            return rawMouseResult(context, codes.keySet(), keyCodes, buttons, ticks);
+        }
         List<String> unseen = context.onGameThread(new Callable<List<String>>() {
             @Override
             public List<String> call() {
@@ -288,6 +325,66 @@ public final class ClientInputTools {
         }
         return ToolResult.text(held + "Keyboard.isKeyDown never reported " + String.join(", ", unseen)
             + " down; a one-tick hold can end before the first check, so hold it longer.");
+    }
+
+    /** The reply to a finished raw hold that had a mouse button in it. */
+    private static ToolResult rawMouseResult(ToolContext context, Set<String> names,
+                                             final Map<String, Integer> keyCodes, Set<Integer> buttons, int ticks)
+        throws Exception {
+        awaitRawRelease();
+        JsonObject json = new JsonObject();
+        json.addProperty("ticks", ticks);
+        JsonArray reports = rawMouseReports(context, buttons);
+        json.add("mouse", reports);
+        if (!keyCodes.isEmpty()) {
+            json.add("keysSeenHeld", context.onGameThread(new Callable<JsonObject>() {
+                @Override
+                public JsonObject call() {
+                    JsonObject seen = new JsonObject();
+                    for (Map.Entry<String, Integer> entry : keyCodes.entrySet()) {
+                        seen.addProperty(entry.getKey(), RawKeyboard.seen(entry.getValue()));
+                    }
+                    return seen;
+                }
+            }));
+        }
+        StringBuilder text = new StringBuilder("Held raw " + String.join(" + ", names) + " for up to " + ticks
+            + " tick(s). A raw mouse button is a real click to the game, so a keybinding on it was pressed too.");
+        for (int i = 0; i < reports.size(); i++) {
+            text.append(' ').append(describeRawMouse(reports.get(i).getAsJsonObject()));
+        }
+        return ToolResult.text(text.toString()).withStructured(json);
+    }
+
+    private static JsonArray rawMouseReports(ToolContext context, final Set<Integer> buttons) throws Exception {
+        return context.onGameThread(new Callable<JsonArray>() {
+            @Override
+            public JsonArray call() {
+                JsonArray reports = new JsonArray();
+                for (int button : buttons) {
+                    reports.add(RawMouse.report(button));
+                }
+                return reports;
+            }
+        });
+    }
+
+    /** One raw button's report as a sentence. */
+    private static String describeRawMouse(JsonObject report) {
+        return report.get("button").getAsString()
+            + (!report.get("pressDelivered").getAsBoolean() ? ": the game never read the press."
+                : report.has("cancelledByMod") ? ": press delivered; a mod took it (cancelled MouseEvent)."
+                : ": press delivered as a mouse event.")
+            + (report.get("seenHeld").getAsBoolean() ? "" : " Mouse.isButtonDown never reported it held.")
+            + (report.has("cutShort") ? " Let go early: " + report.get("cutShort").getAsString() + "." : "");
+    }
+
+    /**
+     * Lets the tick after a raw button's hold finish, which is the one that delivers its release. Two,
+     * because the first counted can be the one the hold ended in.
+     */
+    private static void awaitRawRelease() throws InterruptedException {
+        ClientFrameClock.await(0, 2, 1000L);
     }
 
     /** client_key with listBindings: every registered binding id, its category and current key. */
@@ -918,7 +1015,8 @@ public final class ClientInputTools {
                 + "'raw' holds keyboard keys where LWJGL reports them (Keyboard.isKeyDown) and presses no "
                 + "keybinding: for mods that read the keyboard themselves, such as Immersive Vehicles' "
                 + "driving controls, which never see a keybinding hold. Named keys map to the key they are "
-                + "bound to; 'rawKeys' names any other key.\n\n"
+                + "bound to; 'rawKeys' names any other key, or a mouse button (MOUSE0 left, MOUSE1 right, "
+                + "MOUSE2 middle), which clicks in the world as client_interact raw does.\n\n"
                 + "'bindings' presses any registered keybinding by its id, a mod's included (such as "
                 + "key.jei.showRecipe): the binding itself goes down, whatever key it is bound to or "
                 + "whether it is bound at all, so both isKeyDown and isPressed see it, and nothing "
@@ -937,8 +1035,8 @@ public final class ClientInputTools {
                 .string("filter", "With listBindings: only ids or categories containing this text.")
                 .integer("ticks", "How long to hold them, in ticks (20 per second).", 1, 1200)
                 .bool("raw", "Hold the keys at the LWJGL level instead of pressing keybindings.")
-                .array("rawKeys", "LWJGL key names to hold raw, such as W, SPACE, LSHIFT, NUMPAD8 or F; "
-                    + "implies raw. At most " + MAX_RAW_KEYS + ".", Json.obj("type", "string"))
+                .array("rawKeys", "LWJGL key names to hold raw, such as W, SPACE, LSHIFT, NUMPAD8 or F, or "
+                    + "MOUSE0-MOUSE2; implies raw. At most " + MAX_RAW_KEYS + ".", Json.obj("type", "string"))
                 .bool("hold", "Press and return at once, leaving the keys down so other calls can observe "
                     + "the game while they are held. They let go after 'ticks' (default and most: the "
                     + "config's maxInputTicks), at client_key release, or on leaving the world.")
@@ -1036,7 +1134,9 @@ public final class ClientInputTools {
                 + "Held attack additionally needs the game to have input focus, which an unattended "
                 + "client does not have. Without it the input is applied and nothing happens; the "
                 + "reply flags that rather than leaving you to conclude the block is unbreakable. "
-                + "Fix it with client_view grabInputFocus, or client_gui_close.")
+                + "Fix it with client_view grabInputFocus, or client_gui_close.\n\n"
+                + "'raw' presses the mouse button itself, for mods that read the mouse and ignore the "
+                + "keybinding; the reply's 'raw' says whether the game read the press and it was seen held.")
             .schema(JsonSchema.object()
                 .enumeration("action", "'attack' is left click: hit an entity, or mine a block. "
                     + "'use' is right click: place a block, open a container, use an item.",
@@ -1045,6 +1145,7 @@ public final class ClientInputTools {
                     + "holds mine continuously.", 1, 1200)
                 .bool("sneak", "Sneak while clicking. With 'use', this places a block or uses the "
                     + "held item against a block that would otherwise open or activate.")
+                .bool("raw", "Press the real mouse button, not just the keybinding. Default false.")
                 .required("action")
                 .build())
             .clientOnly()
@@ -1059,6 +1160,26 @@ public final class ClientInputTools {
                 final int ticks = context.getBoundedInt("ticks", 1, 1, McmcpConfig.getMaxInputTicks());
                 final boolean sneak = context.getBoolean("sneak", false);
                 final String keyName = "attack".equals(action) ? "attack" : "use";
+                final boolean raw = context.getBoolean("raw", false);
+                final int[] rawCode = new int[1];
+                if (raw) {
+                    String refusal = context.onGameThread(new Callable<String>() {
+                        @Override
+                        public String call() {
+                            ClientStateTools.requireInWorld();
+                            rawCode[0] = binding(keyName).getKeyCode();
+                            if (rawCode[0] >= 0) {
+                                return "'" + keyName + "' is not bound to a mouse button, so there is no button to "
+                                    + "press raw. Nothing was pressed. client_key rawKeys MOUSE0 or MOUSE1 presses "
+                                    + "one anyway.";
+                            }
+                            return RawMouse.refusal(RawMouse.buttonOf(rawCode[0]));
+                        }
+                    });
+                    if (refusal != null) {
+                        return ToolResult.error(refusal);
+                    }
+                }
 
                 final JsonObject targetBefore = context.onGameThread(new Callable<JsonObject>() {
                     @Override
@@ -1076,11 +1197,23 @@ public final class ClientInputTools {
                 CompletableFuture<Void> hold = context.onGameThread(new Callable<CompletableFuture<Void>>() {
                     @Override
                     public CompletableFuture<Void> call() {
-                        return holdTogether(keys, ticks);
+                        if (!raw) {
+                            return holdTogether(keys, ticks);
+                        }
+                        int lead = comboLeadTicks(keys);
+                        // Down until the tick that delivers the button's release, one after its hold.
+                        CompletableFuture<Void> modifier = sneak
+                            ? ClientInputScheduler.hold(binding("sneak"), 0, ticks + lead + 1)
+                            : CompletableFuture.<Void>completedFuture(null);
+                        return CompletableFuture.allOf(modifier,
+                            ClientInputScheduler.holdRaw(rawCode[0], lead, ticks));
                     }
                 });
 
-                awaitHold(hold, ticks + comboLeadTicks(keys));
+                awaitHold(hold, ticks + comboLeadTicks(keys) + 1);
+                if (raw) {
+                    awaitRawRelease();
+                }
 
                 JsonObject result = context.onGameThread(new Callable<JsonObject>() {
                     @Override
@@ -1091,6 +1224,9 @@ public final class ClientInputTools {
                         json.addProperty("ticks", ticks);
                         if (sneak) {
                             json.addProperty("sneak", true);
+                        }
+                        if (raw) {
+                            json.add("raw", RawMouse.report(RawMouse.buttonOf(rawCode[0])));
                         }
                         json.add("targetBefore", targetBefore);
                         json.add("targetAfter", ClientStateTools.freshLookTarget(mc));
