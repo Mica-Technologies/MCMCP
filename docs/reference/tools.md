@@ -4079,6 +4079,13 @@ player correctly after a far view of the same call: a contact sheet's frame at h
 frame was a strip of terrain in a void. A sheet's view without `from`, after a remote view, waits for
 the same round the player.
 
+Nor does the queue hold a section that is being compiled at that moment (#275). With OptiFine that is
+every section near the camera, so a room of slow blocks settled at once with nothing built round it,
+and the frame was sky only from some points and complete from others, whatever `settle_ms` was. The
+view now also waits until no section it can build is without a mesh. One that stays so for two seconds with
+nothing queued is queued again. If some never finish, `view.meshesSettled` is `false` and
+`view.sectionsUnfinished` says how many.
+
 `hideHud: true` does the same for an ordinary shot from the player's eyes, as F1 does. Setting
 `hideGUI` alone is not enough: vanilla still draws the whole in-game overlay, chat included, whenever
 a screen is open. So for the capture the overlay and the open screen's drawing are cancelled outright,
@@ -4095,6 +4102,14 @@ settled). The file is kept; a camera aimed at open sky on purpose gets the same 
 where the renderer's count cannot be read, `sectionsDrawn` is left out and no frame is called blank. This is read
 from the renderer after the frame, rather than guessed from the picture: a sky is a gradient, not one
 colour.
+
+Before a `from` view is given up as blank it is drawn once more with every section in front of the
+camera shown, not only those the renderer reaches from it through open air (`view.cullingOff`). If that
+draws nothing too, `view.cameraSection` says how the section the camera stands in was: `chunkLoaded`,
+`mesh` (`built`, `empty` when it has nothing to draw, `queued`, `unbuilt`, or `none` outside the
+renderer's grid) and `inView`, whether the renderer had it on its list to draw. An `empty` mesh with
+the chunk loaded is a camera in open air, looking at sky. A contact sheet's `blankViews` entries carry
+the same `cameraSection`.
 
 A settled mesh can still lack the blocks a tile entity renderer draws (signal heads, chests, signs):
 a chunk the client was just sent can compile before its tile entities exist, and then draws without

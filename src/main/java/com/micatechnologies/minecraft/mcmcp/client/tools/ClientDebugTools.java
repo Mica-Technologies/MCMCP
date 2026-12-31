@@ -360,6 +360,7 @@ public final class ClientDebugTools {
                                     : java.util.Collections.<Long>emptySet();
                                 settleChunkMeshes(context, settleMillis, view, from, streamed, notComing);
                                 settleTileEntities(context, settleMillis, view, from, notComing);
+                                retakeIfNothingDrawn(context, settleMillis, view, from, streamed, notComing);
                             }
                             else {
                                 settleAtPlayerIfGridMoved(context, view);
@@ -394,6 +395,10 @@ public final class ClientDebugTools {
                                         }
                                         if (drawn == 0) {
                                             view.addProperty("blank", true);
+                                            if (from != null) {
+                                                view.add("cameraSection", ChunkRenderHealth.describeSection(
+                                                    Minecraft.getMinecraft(), from[0], from[1], from[2]));
+                                            }
                                         }
                                         return captureScreenshot(fileName, notifyMods);
                                     }
@@ -696,6 +701,17 @@ public final class ClientDebugTools {
         }
         if (!Json.getBoolean(view, "meshesSettled", true)) {
             why.add("the meshes had not settled");
+        }
+        JsonObject section = Json.getObject(view, "cameraSection");
+        String mesh = section == null ? null : Json.getString(section, "mesh", null);
+        if (section != null && !Json.getBoolean(section, "chunkLoaded", true)) {
+            why.add("the camera's own chunk is not on this client");
+        }
+        else if ("unbuilt".equals(mesh) || "queued".equals(mesh)) {
+            why.add("the camera's own section had no mesh yet");
+        }
+        else if ("none".equals(mesh)) {
+            why.add("the camera is outside the sections the renderer draws");
         }
         if (!why.isEmpty()) {
             text.append(" (").append(String.join("; ", why)).append(")");
@@ -1014,6 +1030,11 @@ public final class ClientDebugTools {
                     JsonObject entry = new JsonObject();
                     entry.addProperty("view", i + 1);
                     entry.addProperty("why", blank);
+                    JsonObject section = shotView == null ? null : Json.getObject(shotView, "cameraSection");
+                    if (section != null) {
+                        // Whether the camera's own section was here, had a mesh and was in view (#275).
+                        entry.add("cameraSection", section);
+                    }
                     blankViews.add(entry);
                 }
             }
@@ -1476,7 +1497,9 @@ public final class ClientDebugTools {
                         // -1: the grid has not followed the camera yet; asked again on the next poll.
                         queued = ChunkRenderHealth.remeshStranded(mc, camera[0], camera[2]);
                     }
-                    return new long[] {absent, mc.renderGlobal.hasNoChunkUpdates() ? 1 : 0, grid, queued};
+                    // An empty queue says nothing of the sections being compiled now (#275).
+                    return new long[] {absent, mc.renderGlobal.hasNoChunkUpdates() ? 1 : 0, grid, queued,
+                        ChunkRenderHealth.unfinishedSections(mc)};
                 }
             });
             missing = (int) state[0];
@@ -1485,7 +1508,13 @@ public final class ClientDebugTools {
                 com.micatechnologies.minecraft.mcmcp.Mcmcp.LOGGER.info("MCMCP screenshot settle queued " + queued + " render sections the grid's move "
                     + "left unbuilt, for a view from " + MathHelper.floor(camera[0]) + ", " + MathHelper.floor(camera[2]));
             }
-            settled = settle.poll(state[2], queued, missing, state[1] == 1, System.currentTimeMillis());
+            settled = settle.poll(state[2], queued, missing, state[1] == 1, (int) state[4],
+                System.currentTimeMillis());
+            if (!settled && settle.requeueDue(System.currentTimeMillis())) {
+                // Nothing queued and nothing landing: a build that was dropped, which nobody repeats.
+                settle.rebuilding(context.onGameThread(() ->
+                    ChunkRenderHealth.remeshStranded(Minecraft.getMinecraft(), camera[0], camera[2])));
+            }
             if (settle.queuedInAll() > 0) {
                 view.addProperty("remeshedSections", settle.queuedInAll());
             }
@@ -1522,7 +1551,14 @@ public final class ClientDebugTools {
         }
         // One more frame after the last mesh lands, so it is in the frame that is read.
         ClientFrameClock.await(2, 0, 2000L);
-        view.addProperty("meshesSettled", settled);
+        view.addProperty("meshesSettled", settled && settle.unfinished() == 0);
+        if (settle.unfinished() > 0) {
+            view.addProperty("sectionsUnfinished", settle.unfinished());
+        }
+        else {
+            // A view can settle twice (its tile entities, a retake): the last one is what the frame shows.
+            view.remove("sectionsUnfinished");
+        }
         if (missing > 0) {
             int side = CAMERA_CHUNK_RADIUS * 2 + 1;
             view.addProperty("chunksMissingAtCamera", missing + " of " + side * side);
@@ -1530,6 +1566,29 @@ public final class ClientDebugTools {
         if (neverSent > 0) {
             // Said, so a frame with a gap at the edge of the generated world is not a mystery.
             view.addProperty("chunksNotSentAtCamera", neverSent);
+        }
+    }
+
+    /**
+     * A 'from' view about to come out as sky and nothing else is drawn once more with every section in
+     * front of the camera shown, not only those the renderer's search reaches from it (#275). A
+     * camera that does look at open sky costs one short settle more. Records {@code cullingOff}.
+     */
+    private static void retakeIfNothingDrawn(ToolContext context, int settleMillis, JsonObject view,
+                                             final double[] camera, boolean remote, java.util.Set<Long> notComing)
+        throws Exception {
+        boolean nothing = context.onGameThread(() -> {
+            if (ChunkRenderHealth.sectionsDrawn(Minecraft.getMinecraft()) != 0) {
+                return false;
+            }
+            ClientCamera.showHiddenSections();
+            return true;
+        });
+        if (nothing) {
+            view.addProperty("cullingOff", true);
+            // The search finds the sections it had not reached on the next frame, and only then queues them.
+            ClientFrameClock.await(2, 0, 1000L);
+            settleChunkMeshes(context, Math.min(settleMillis, DEFAULT_SETTLE_MILLIS), view, camera, remote, notComing);
         }
     }
 

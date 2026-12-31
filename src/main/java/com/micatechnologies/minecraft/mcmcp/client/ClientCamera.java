@@ -98,6 +98,7 @@ public final class ClientCamera {
         previous.fov = mc.gameSettings.fovSetting;
         previous.thirdPersonView = mc.gameSettings.thirdPersonView;
         previous.hideGui = mc.gameSettings.hideGUI;
+        previous.renderChunksMany = mc.renderChunksMany;
         previous.appliedAt = System.currentTimeMillis();
         saved = previous;
 
@@ -188,6 +189,7 @@ public final class ClientCamera {
         mc.gameSettings.fovSetting = previous.fov;
         mc.gameSettings.thirdPersonView = previous.thirdPersonView;
         mc.gameSettings.hideGUI = previous.hideGui;
+        mc.renderChunksMany = previous.renderChunksMany;
         Entity view = previous.viewEntity;
         // The player may have died, respawned or changed dimension since: a stale player entity as
         // the render view would freeze the camera on a corpse.
@@ -195,6 +197,21 @@ public final class ClientCamera {
             view = mc.player;
         }
         setRenderView(view);
+    }
+
+    /**
+     * Draws every section in front of the camera until {@link #restore}, rather than only those the
+     * renderer's search reaches through open air (#275): for a view that drew nothing. Client thread
+     * only; nothing when no override stands.
+     */
+    public static void showHiddenSections() {
+        if (saved == null) {
+            return;
+        }
+        Minecraft mc = Minecraft.getMinecraft();
+        mc.renderChunksMany = false;
+        // The search is redone only when something says so, and the camera stands still.
+        mc.renderGlobal.setDisplayListEntitiesDirty();
     }
 
     public static boolean isApplied() {
@@ -285,6 +302,8 @@ public final class ClientCamera {
         float fov;
         int thirdPersonView;
         boolean hideGui;
+        /** Whether hidden sections were being left out ({@code Minecraft.renderChunksMany}). */
+        boolean renderChunksMany;
         boolean addedNightVision;
         /** Whether the overlay and the open screen are being kept out of the frame. */
         boolean hidingHud;

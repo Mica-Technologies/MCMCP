@@ -287,6 +287,104 @@ public final class ChunkRenderHealth {
         return queued;
     }
 
+    /**
+     * Sections with no mesh, not marked for building, that the builder would accept (#275): being
+     * compiled at this moment, or left without a mesh by a build that was dropped. The build queue says
+     * nothing of either. 0 when the grid cannot be read. Client thread.
+     *
+     * <p>Not counted: a section still marked, which the renderer has not reached because something hides
+     * it; and one the builder refuses, being over 24 blocks from the player with a side neighbour's chunk
+     * not here ({@code ChunkRenderWorker.processTask}), which would never finish.
+     */
+    public static int unfinishedSections(Minecraft mc) {
+        ViewFrustum frustum = mc.world == null || mc.player == null ? null : frustum(mc.renderGlobal);
+        if (frustum == null || frustum.renderChunks == null) {
+            return 0;
+        }
+        BlockPos player = new BlockPos(mc.player);
+        int unfinished = 0;
+        for (RenderChunk renderChunk : frustum.renderChunks) {
+            if (renderChunk == null || renderChunk.needsUpdate()
+                || renderChunk.getCompiledChunk() != CompiledChunk.DUMMY) {
+                continue;
+            }
+            BlockPos at = renderChunk.getPosition();
+            int x = at.getX() >> 4;
+            int z = at.getZ() >> 4;
+            if (isHere(mc, x, z) && (at.add(8, 8, 8).distanceSq(player) <= 576.0D
+                || isHere(mc, x - 1, z) && isHere(mc, x + 1, z) && isHere(mc, x, z - 1) && isHere(mc, x, z + 1))) {
+                unfinished++;
+            }
+        }
+        return unfinished;
+    }
+
+    private static boolean isHere(Minecraft mc, int chunkX, int chunkZ) {
+        Chunk chunk = mc.world.getChunkProvider().getLoadedChunk(chunkX, chunkZ);
+        return chunk != null && !chunk.isEmpty();
+    }
+
+    /**
+     * How the render section a camera stands in is: what a frame with nothing drawn is explained by
+     * (#275). {@code chunkLoaded}: its chunk is on this client. {@code mesh}: {@code built},
+     * {@code empty} (built, with nothing to draw), {@code queued} (marked for building),
+     * {@code unbuilt} (no mesh and nothing coming), or {@code none} (outside the renderer's grid).
+     * {@code inView}: the renderer's last search listed it to draw; left out for an empty
+     * one, and when it cannot be read. Client thread.
+     */
+    public static JsonObject describeSection(Minecraft mc, double x, double y, double z) {
+        JsonObject json = new JsonObject();
+        int sx = MathHelper.floor(x) >> 4;
+        int sy = MathHelper.floor(y) >> 4;
+        int sz = MathHelper.floor(z) >> 4;
+        json.addProperty("chunkLoaded", mc.world != null && isHere(mc, sx, sz));
+        ViewFrustum frustum = frustum(mc.renderGlobal);
+        if (frustum == null || frustum.renderChunks == null) {
+            return json;
+        }
+        RenderChunk section = null;
+        for (RenderChunk renderChunk : frustum.renderChunks) {
+            BlockPos at = renderChunk == null ? null : renderChunk.getPosition();
+            if (at != null && at.getX() >> 4 == sx && at.getY() >> 4 == sy && at.getZ() >> 4 == sz) {
+                section = renderChunk;
+                break;
+            }
+        }
+        CompiledChunk compiled = section == null ? null : section.getCompiledChunk();
+        String mesh = section == null ? "none" : section.needsUpdate() ? "queued"
+            : compiled == CompiledChunk.DUMMY ? "unbuilt" : compiled.isEmpty() ? "empty" : "built";
+        json.addProperty("mesh", mesh);
+        // OptiFine leaves a section with nothing to draw off its list, which says nothing of the view.
+        Boolean inView = section == null || "empty".equals(mesh) ? null : isListed(mc.renderGlobal, section);
+        if (inView != null) {
+            json.addProperty("inView", inView);
+        }
+        return json;
+    }
+
+    /** Whether the renderer's list of sections to draw holds this one; null when it cannot be read. */
+    @Nullable
+    private static Boolean isListed(RenderGlobal renderGlobal, RenderChunk section) {
+        try {
+            // Both by SRG name, which findField maps in a dev client. The entries' class is not public.
+            java.util.List<?> listed = (java.util.List<?>) ObfuscationReflectionHelper
+                .findField(RenderGlobal.class, "field_72755_R").get(renderGlobal);
+            Field of = null;
+            for (Object entry : listed) {
+                if (of == null) {
+                    of = ObfuscationReflectionHelper.findField(entry.getClass(), "field_178036_a");
+                }
+                if (of.get(entry) == section) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch (ReflectiveOperationException | RuntimeException e) {
+            return null;
+        }
+    }
+
     /** What {@link #gridOrigin} returns when the renderer's grid cannot be read. */
     public static final long GRID_UNREADABLE = Long.MIN_VALUE;
 
