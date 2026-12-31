@@ -85,8 +85,9 @@ final class CompanionForwarder extends McpDispatcher {
         long activity = 0L;
         if (McpProtocol.METHOD_TOOLS_CALL.equals(method)) {
             ToolActivity.noteCall(McmcpSide.CLIENT);
-            activity = ToolActivity.callStarted(McmcpSide.SERVER,
-                Json.getString(Json.getObjectOrEmpty(message, "params"), "name", "server tool"));
+            JsonObject params = Json.getObjectOrEmpty(message, "params");
+            activity = ToolActivity.callStarted(McmcpSide.SERVER, Json.getString(params, "name", "server tool"));
+            ToolActivity.calledBy(activity, com.micatechnologies.minecraft.mcmcp.mcp.CallerId.stampedId(params));
         }
         sender.accept(CompanionHandshake.bytes(envelope(session.getId(), message)));
         if (reply == null) {

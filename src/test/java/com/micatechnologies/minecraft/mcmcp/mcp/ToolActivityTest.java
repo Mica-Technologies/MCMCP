@@ -80,4 +80,23 @@ class ToolActivityTest {
         ToolActivity.callEnded(id);
         assertSame(null, ToolActivity.newestRunning());
     }
+
+    @Test
+    void aPipelinesCallIsToldApartFromAnotherAgentsNewerOne() {
+        // #274: the line put an agent's server_set_blocks beside a pipeline that had not made it.
+        long own = ToolActivity.callStarted(McmcpSide.SERVER, "server_verify");
+        long other = ToolActivity.callStarted(McmcpSide.SERVER, "server_set_blocks");
+        try {
+            ToolActivity.calledBy(own, CallerId.stampedId(com.micatechnologies.minecraft.mcmcp.json.Json.parse(
+                "{\"_meta\":{\"mcmcp/caller\":{\"id\":\"pipeline-p1\"}}}").getAsJsonObject()));
+            assertEquals("server_verify", ToolActivity.newestRunning("pipeline-p1").getTool());
+            assertNull(ToolActivity.newestRunning("pipeline-p2"));
+            assertEquals("server_set_blocks", ToolActivity.newestRunning().getTool());
+        }
+        finally {
+            ToolActivity.callEnded(own);
+            ToolActivity.callEnded(other);
+        }
+        assertNull(CallerId.stampedId(null));
+    }
 }

@@ -28,14 +28,26 @@ public final class LinkActivity {
         private final String progress;
         private final String title;
         private final String status;
+        @Nullable
+        private final String caller;
 
         private final long receivedMillis = System.currentTimeMillis();
 
-        Task(String list, String progress, String title, String status) {
+        Task(String list, String progress, String title, String status, @Nullable String caller) {
             this.list = list;
             this.progress = progress;
             this.title = title;
             this.status = status;
+            this.caller = caller;
+        }
+
+        /**
+         * The caller id of whoever does this work, a pipeline's; null when the orchestrator does not
+         * say, as for a list an agent keeps.
+         */
+        @Nullable
+        public String getCaller() {
+            return caller;
         }
 
         public String getList() {
@@ -116,6 +128,7 @@ public final class LinkActivity {
             Json.getString(object, LinkProtocol.FIELD_LIST, ""),
             Json.getString(object, LinkProtocol.FIELD_PROGRESS, ""),
             title,
-            Json.getString(object, LinkProtocol.FIELD_STATUS, "todo"));
+            Json.getString(object, LinkProtocol.FIELD_STATUS, "todo"),
+            Json.getString(object, LinkProtocol.FIELD_CALLER));
     }
 }

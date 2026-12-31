@@ -94,8 +94,15 @@ public final class ClientActivityBanner {
             return false;
         }
 
-        ToolActivity.RunningCall call = ToolActivity.newestRunning();
         LinkActivity.Task task = LinkActivity.current();
+        // A pipeline's task names whose work it is, and only that pipeline's calls go beside it (#274).
+        String caller = task == null ? null : task.getCaller();
+        ToolActivity.RunningCall call = ToolActivity.newestRunning(caller);
+        if (caller != null && call == null && !task.isInProgress()) {
+            // Nothing of the pipeline's is running: another agent's call is shown as its own.
+            call = ToolActivity.newestRunning();
+            task = call == null ? task : null;
+        }
         long now = System.currentTimeMillis();
         boolean active = call != null || (task != null && task.isInProgress());
         if (active) {

@@ -71,4 +71,11 @@ class LinkActivityTest {
         LinkActivity.clear(McmcpSide.CLIENT);
         assertNull(LinkActivity.current());
     }
+
+    @Test
+    void aPipelinesTaskNamesWhoseWorkItIsAndAnAgentsListDoesNot() {
+        assertEquals("pipeline-p1", LinkActivity.parse(frame("{\"type\":\"activity\",\"task\":{"
+            + "\"title\":\"F22\",\"caller\":\"pipeline-p1\"}}")).getCaller());
+        assertNull(LinkActivity.parse(frame("{\"type\":\"activity\",\"task\":{\"title\":\"F22\"}}")).getCaller());
+    }
 }

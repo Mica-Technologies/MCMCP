@@ -195,6 +195,17 @@ impl Pipelines {
         self.inner.lock().expect("pipelines lock").runs.get(id).cloned()
     }
 
+    /// The pipeline a task list mirrors, and its state: `None` for a list an agent or a person keeps.
+    pub fn mirrored_by(&self, task_list: &str) -> Option<(String, State)> {
+        self.inner
+            .lock()
+            .expect("pipelines lock")
+            .runs
+            .values()
+            .find(|run| run.task_list.as_deref() == Some(task_list))
+            .map(|run| (run.id.clone(), run.state))
+    }
+
     /// Every run, newest first.
     pub fn all(&self) -> Vec<Run> {
         let mut runs: Vec<Run> = self
@@ -1521,7 +1532,7 @@ impl Pipelines {
         };
         // The same id on every resume: a lease belongs to the caller that took it, and the game's
         // per-agent caps should count one pipeline as one agent however often it restarts.
-        let caller = Arc::new(Caller::with_id(format!("pipeline-{id}")));
+        let caller = Arc::new(Caller::with_id(caller_id(id)));
         caller.observe(&json!({
             "method": "initialize",
             "params": {"clientInfo": {"name": format!("{CLIENT_NAME} {id}")}},
@@ -1684,6 +1695,11 @@ impl Pipelines {
             }
         }
     }
+}
+
+/// The caller id a pipeline's calls are stamped with.
+pub(crate) fn caller_id(id: &str) -> String {
+    format!("pipeline-{id}")
 }
 
 #[derive(Default)]
@@ -4775,6 +4791,136 @@ mod end_to_end {
         arguments.insert("id".into(), json!(id));
         let answer = Arc::clone(&reloaded).tool(&arguments, "test").await;
         assert!(text_of(&answer).contains("rerun: true"), "{answer}");
+    }
+
+    /// A game on the bench's router, and what the orchestrator sends it.
+    fn game(bench: &Bench, id: &str) -> (Arc<crate::instance::Instance>, tokio::sync::mpsc::Receiver<Value>) {
+        let (sender, outbound) = tokio::sync::mpsc::channel(32);
+        let instance = Arc::new(crate::instance::Instance::new(
+            crate::instance::InstanceInfo {
+                id: id.into(),
+                approval_id: id.into(),
+                label: id.into(),
+                side: crate::link::protocol::Side::Client,
+                game_directory: None,
+                mod_version: "test".into(),
+                minecraft_version: "1.12.2".into(),
+                endpoint_url: None,
+                pid: None,
+                started_at: None,
+                via: None,
+            },
+            sender,
+        ));
+        bench._router.registry().insert(Arc::clone(&instance));
+        (instance, outbound)
+    }
+
+    /// The next `activity` frame's task, passing over anything else sent.
+    async fn next_task(outbound: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(30), outbound.recv())
+                .await
+                .expect("an activity frame in time")
+                .expect("the link is open");
+            if frame["type"] == "activity" {
+                return frame["task"].clone();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pipeline_that_ended_with_failed_items_leaves_the_game_line_by_itself() {
+        // #274: 'pa0vy' failed with items blocked, was archived, and stayed on the game's line for days.
+        let bench = bench("banner-failed");
+        let (_alpha, mut outbound) = game(&bench, "alpha");
+        tokio::spawn(Arc::clone(&bench._router).watch_tasks());
+        let mut step = bench
+            .shell("if \"%1\"==\"bad\" exit /b 1", "[ \"$1\" != bad ]")
+            .as_array()
+            .unwrap()
+            .clone();
+        step.push(json!("${pid}"));
+        let id = bench
+            .submit(json!({
+                "label": "clear shells",
+                "instance": "alpha",
+                "foreach": {"items": ["a", "bad", "c"], "as": "pid"},
+                "onItemFail": "next",
+                "steps": [{"id": "run", "run": step}],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bench.settle(&id).await.state, State::Failed);
+
+        // Whatever was shown while it ran, the last word is that nothing is running.
+        let mut shown = Vec::new();
+        loop {
+            let task = next_task(&mut outbound).await;
+            if task.is_null() {
+                break;
+            }
+            shown.push(task);
+        }
+        assert!(
+            shown
+                .iter()
+                .any(|task| task["caller"] == format!("pipeline-{id}")),
+            "{shown:?}"
+        );
+
+        // A game that connects afterwards is not told of it either, archived or not.
+        let (_beta, mut fresh) = game(&bench, "alpha");
+        for archived in [false, true] {
+            bench.pipelines.set_archived(&id, archived).unwrap();
+            bench
+                ._router
+                .handle_upstream(crate::instance::UpstreamEvent::Connected {
+                    instance: "alpha".into(),
+                })
+                .await;
+            while let Ok(frame) = fresh.try_recv() {
+                assert!(frame["type"] != "activity" || frame["task"].is_null(), "{frame}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ended_pipeline_hides_neither_a_running_one_nor_behind_an_agents_leftovers() {
+        let bench = bench("banner-order");
+        let (_alpha, mut outbound) = game(&bench, "alpha");
+        let tasks = bench._router.tasks();
+        tasks
+            .create(
+                "Abandoned",
+                &["left doing".to_string()],
+                &["alpha".to_string()],
+                Authority::Model,
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut spec = bench.long();
+        spec["instance"] = json!("alpha");
+        spec["label"] = json!("running");
+        let running = bench.submit(spec.clone()).await.unwrap();
+        bench.until(&running, State::Running).await;
+        spec["label"] = json!("over");
+        let over = bench.submit(spec).await.unwrap();
+        bench.until(&over, State::Running).await;
+        bench.op("cancel", &over, json!({})).await;
+        bench.until(&over, State::Cancelled).await;
+
+        // The ended one changed last; the running one behind it is what the game shows.
+        bench._router.announce_tasks().await;
+        let task = next_task(&mut outbound).await;
+        assert!(task["list"].as_str().unwrap().ends_with(": running"), "{task}");
+        assert_eq!(task["caller"], format!("pipeline-{running}"));
+
+        // With both over, the line clears rather than reviving the agent's old list (#63).
+        bench.op("cancel", &running, json!({})).await;
+        bench.until(&running, State::Cancelled).await;
+        bench._router.announce_tasks().await;
+        assert!(next_task(&mut outbound).await.is_null());
     }
 
     impl Bench {

@@ -464,6 +464,7 @@ public class McpDispatcher {
         long activity = tool.isPassive() ? 0L : ToolActivity.callStarted(side, name);
         context.trackActivity(activity);
         ToolActivity.own(activity, session.getPrincipal(), cancellation);
+        ToolActivity.calledBy(activity, com.micatechnologies.minecraft.mcmcp.mcp.CallerId.stampedId(params));
         context.setMutating(!tool.isReadOnly() && !ESTOP_EXEMPT.contains(name) && !isRelease(name, arguments));
         ToolActivity.describe(activity, session.getPrincipal().isCompanion()
             ? session.getPrincipal().getPlayerName() + " (companion)"

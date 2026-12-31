@@ -492,7 +492,9 @@ changes the next time it reads the list. Each change, by you or the agent, is a 
 The game shows the task too. While an agent works, a small line at the top of the game's screen
 names the list, its progress, the current task and the tool running. It shows the game's most recently
 changed open list only: once that list is finished the line clears, rather than bringing back a task
-left open on an older list. The orchestrator sends the task
+left open on an older list. A pipeline's list counts only while the pipeline is running or paused:
+one that failed, was cancelled or finished leaves the line at once, whatever items it left open. While
+a pipeline's task is shown, only that pipeline's own calls appear beside it. The orchestrator sends the task
 over the link, and `/mcmcp link` prints it. The line is left out of agent screenshots, and
 `display.showActivityBanner` turns it off.
 

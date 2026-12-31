@@ -32,6 +32,7 @@ use crate::events::{Actor, Event, EventKind, EventLog, Level};
 use crate::instance::{self, Catalogue, Instance, InstanceInfo, UpstreamEvent};
 use crate::jsonrpc;
 use crate::orchestrator_tools;
+use crate::pipeline::record::State;
 use crate::policy::{Decision, Policy};
 use crate::registry::{FocusResolution, Registry};
 use crate::store::ApprovalStore;
@@ -254,13 +255,23 @@ impl Router {
         Arc::clone(&self.registry)
     }
 
-    /// Tells every game its current task whenever a list changes, for as long as the store lives.
+    /// Tells every game its current task whenever a list or a pipeline changes, for as long as the
+    /// stores live. A pipeline's too, because its list says nothing when it ends: the items it never
+    /// reached stay as they were (#274).
     ///
     /// Spawned once by whatever runs the router. A watch keeps only the latest change, so a burst of
     /// updates is announced once.
     pub async fn watch_tasks(self: Arc<Self>) {
-        let mut changes = self.tasks.subscribe();
-        while changes.changed().await.is_ok() {
+        let mut lists = self.tasks.subscribe();
+        let mut pipelines = self.pipelines.subscribe();
+        loop {
+            let changed = tokio::select! {
+                changed = lists.changed() => changed,
+                changed = pipelines.changed() => changed,
+            };
+            if changed.is_err() {
+                return;
+            }
             self.announce_tasks().await;
         }
     }
@@ -292,6 +303,10 @@ impl Router {
 
     /// The task a game should show: from the most recently changed open list that names this
     /// endpoint or the other half of its game, if that list has anything left to do.
+    ///
+    /// A list mirroring a pipeline counts only while the pipeline is running or paused. One that ended
+    /// leaves failed and never-reached items unsettled, and nobody goes back to settle them: five days
+    /// after a pipeline failed, the game's line still said it was 17 of 29 done (#274).
     fn task_for(&self, info: &InstanceInfo) -> Option<crate::link::protocol::ActivityTask> {
         let belongs = |named: &str| {
             named == info.id
@@ -300,17 +315,33 @@ impl Router {
         // Only the newest list counts. Falling through to an older one when the newest is finished
         // put an abandoned list's leftover task on the game's line, and a leftover 'doing' kept the
         // line up for good (#63).
-        let list = self
+        //
+        // A pipeline that is over is not a list anyone keeps, so it is passed over. Behind it, though,
+        // only another live pipeline is shown: an agent's older list may be one of those leftovers.
+        let mut passed_over = false;
+        let (list, caller) = self
             .tasks
             .all(false)
             .into_iter()
-            .find(|list| list.instances.iter().any(|named| belongs(named)))?;
+            .filter(|list| list.instances.iter().any(|named| belongs(named)))
+            .find_map(|list| match self.pipelines.mirrored_by(&list.id) {
+                None => Some((!passed_over).then_some((list, None))),
+                Some((id, State::Running | State::Paused)) => {
+                    Some(Some((list, Some(crate::pipeline::runner::caller_id(&id)))))
+                }
+                Some(_) => {
+                    passed_over = true;
+                    None
+                }
+            })
+            .flatten()?;
         let current = list.current()?;
         Some(crate::link::protocol::ActivityTask {
             list: list.title.clone(),
             progress: list.progress(),
             title: current.title.clone(),
             status: current.status.name().to_string(),
+            caller,
         })
     }
 

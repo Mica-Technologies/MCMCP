@@ -33,6 +33,8 @@ public final class ToolActivity {
         private volatile String who;
         @Nullable
         private volatile String sessionId;
+        @Nullable
+        private volatile String caller;
         /** Whose call it is and how to stop it, for a caller cancelling its own call (#229). */
         @Nullable
         private volatile Principal principal;
@@ -77,6 +79,12 @@ public final class ToolActivity {
         @Nullable
         public String getSessionId() {
             return sessionId;
+        }
+
+        /** The orchestrator's id for the agent or pipeline that made the call, or null. */
+        @Nullable
+        public String getCaller() {
+            return caller;
         }
 
         public McmcpSide getSide() {
@@ -156,6 +164,14 @@ public final class ToolActivity {
         }
     }
 
+    /** Records which agent or pipeline made a call ({@link CallerId#stampedId}). */
+    public static void calledBy(long id, @Nullable String caller) {
+        RunningCall call = RUNNING.get(id);
+        if (call != null) {
+            call.caller = caller;
+        }
+    }
+
     /** Every call running, on every side, oldest first. */
     public static java.util.List<RunningCall> running() {
         java.util.List<RunningCall> calls = new java.util.ArrayList<>(RUNNING.values());
@@ -219,8 +235,17 @@ public final class ToolActivity {
      */
     @Nullable
     public static RunningCall newestRunning() {
+        return newestRunning(null);
+    }
+
+    /** The most recently started call still running that {@code caller} made; anyone's for null. */
+    @Nullable
+    public static RunningCall newestRunning(@Nullable String caller) {
         RunningCall newest = null;
         for (RunningCall call : RUNNING.values()) {
+            if (caller != null && !caller.equals(call.caller)) {
+                continue;
+            }
             if (newest == null || call.id > newest.id) {
                 newest = call;
             }

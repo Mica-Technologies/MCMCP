@@ -58,6 +58,17 @@ public final class CallerId {
         return new CallerId(base.id + "/agent:" + name, name + " via " + base.label, base.name, base.stamp);
     }
 
+    /**
+     * The connection id the orchestrator stamped on a call, unprefixed ({@code c3},
+     * {@code pipeline-p1x2}), or null. For showing whose call it is, never for deciding what it may do.
+     */
+    @Nullable
+    public static String stampedId(@Nullable JsonObject params) {
+        JsonObject meta = params == null ? null : Json.getObject(params, "_meta");
+        JsonObject stamped = meta == null ? null : Json.getObject(meta, META_KEY);
+        return stamped == null ? null : Json.getString(stamped, "id", null);
+    }
+
     private static CallerId connectionOf(McpSession session, @Nullable JsonObject params) {
         JsonObject meta = params == null ? null : Json.getObject(params, "_meta");
         JsonObject stamped = meta == null ? null : Json.getObject(meta, META_KEY);

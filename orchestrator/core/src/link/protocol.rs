@@ -170,6 +170,10 @@ pub struct ActivityTask {
     /// The task being worked on, or the next one not yet settled.
     pub title: String,
     pub status: String,
+    /// Who is doing the work, when that is known: a pipeline's caller id, as its calls are stamped
+    /// ([`crate::caller`]). The game then shows a call beside the task only when this caller made it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
 }
 
 /// Builds an `activity` frame. `None` clears what the game shows.
@@ -229,14 +233,17 @@ mod tests {
 
     #[test]
     fn an_activity_frame_carries_the_task_the_mod_reads_or_null_to_clear_it() {
-        // Field names are LinkProtocol.java's FIELD_LIST, FIELD_PROGRESS, FIELD_TITLE, FIELD_STATUS.
+        // Field names are LinkProtocol.java's FIELD_LIST, FIELD_PROGRESS, FIELD_TITLE, FIELD_STATUS,
+        // FIELD_CALLER.
         let task = ActivityTask {
             list: "Signal tests".into(),
             progress: "2/5 done".into(),
             title: "test each".into(),
             status: "doing".into(),
+            caller: Some("pipeline-p1".into()),
         };
         let frame = activity(Some(&task));
+        assert_eq!(frame["task"]["caller"], "pipeline-p1");
         assert_eq!(frame["type"], "activity");
         assert_eq!(frame["task"]["list"], "Signal tests");
         assert_eq!(frame["task"]["progress"], "2/5 done");

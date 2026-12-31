@@ -60,6 +60,8 @@ public final class LinkProtocol {
     public static final String FIELD_PROGRESS = "progress";
     public static final String FIELD_TITLE = "title";
     public static final String FIELD_STATUS = "status";
+    /** Whose work the task is, as their calls are stamped ({@code mcmcp/caller}); absent when not known. */
+    public static final String FIELD_CALLER = "caller";
 
     // Shared control fields
     public static final String FIELD_LINK_PROTOCOL = "linkProtocol";
