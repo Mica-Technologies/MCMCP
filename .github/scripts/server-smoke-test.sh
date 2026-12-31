@@ -2054,6 +2054,9 @@ assert got == text, (len(got), len(text))
 
 # 4. The halves of a door in two calls keep the hinge, and a half on its own is reported (#271).
 door = {"x": x + 4, "y": y + 3, "z": zz, "block": "minecraft:wooden_door"}
+# A world kept from an earlier run still has the lower half, and then the upper one is not on its own.
+ok(call("server_set_blocks", {"mode": "fill", "block": "minecraft:air", "x": x + 4, "y": y + 3, "z": zz,
+                              "toX": x + 4, "toY": y + 4, "toZ": zz}), "no door yet")
 lone = ok(call("server_set_blocks", {"mode": "list", "blocks": [dict(door, y=y + 4, metadata=9)]}), "upper")
 assert lone["pairs"]["loneSecondHalves"] == 1, lone
 ok(call("server_set_blocks", {"mode": "list", "blocks": [dict(door, metadata=1)]}), "lower")
